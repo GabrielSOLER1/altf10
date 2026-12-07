@@ -1,0 +1,714 @@
+//! Low-fragmentation chunked ring buffer for always-on replay storage.
+//!
+//! Stores compressed video and multi-track audio payloads inside lazily allocated
+//! 1 MiB slab chunks managed in a `VecDeque`, avoiding tens of thousands of rotating
+//! per-packet heap allocations over a 2m30 (150 s) replay window.
+
+use std::collections::VecDeque;
+
+use crate::clock::SECOND;
+use crate::types::{Clip, EncodedPacket, VideoFormat};
+
+/// Backing size for standard slab chunks (1 MiB).
+const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Maximum number of empty 1 MiB chunks retained for immediate reuse during steady-state rotation.
+/// Excess chunks are dropped promptly so process RSS shrinks during idle/VFR periods.
+const MAX_RECYCLE_CHUNKS: usize = 2;
+
+/// Compact metadata describing a single packet stored inside `ChunkedSlab`.
+#[derive(Clone, Copy, Debug)]
+struct StoredPacket {
+    pts: i64,
+    chunk_id: u64,
+    offset: u32,
+    len: u32,
+    is_keyframe: bool,
+}
+
+struct Chunk {
+    id: u64,
+    data: Vec<u8>,
+    live_count: u32,
+    is_oversized: bool,
+}
+
+/// Chunked byte arena with O(1) indexed reads, lazy growth, and front-to-back reclamation.
+struct ChunkedSlab {
+    chunks: VecDeque<Chunk>,
+    /// Strictly consecutive chunk IDs: `chunks[idx].id == base_id + idx as u64`.
+    base_id: u64,
+    next_id: u64,
+    recycle_pool: Vec<Vec<u8>>,
+}
+
+impl ChunkedSlab {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            base_id: 0,
+            next_id: 0,
+            recycle_pool: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, bytes: &[u8]) -> (u64, u32, u32) {
+        if bytes.is_empty() {
+            return (0, 0, 0);
+        }
+
+        let len = bytes.len();
+        let len_u32 = u32::try_from(len).expect("encoded packet exceeds 4 GiB");
+
+        // Packets larger than CHUNK_SIZE get a dedicated chunk so they never fail or fragment.
+        if len > CHUNK_SIZE {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.chunks.push_back(Chunk {
+                id,
+                data: bytes.to_vec(),
+                live_count: 1,
+                is_oversized: true,
+            });
+            return (id, 0, len_u32);
+        }
+
+        // Append to the active back chunk if it is a standard chunk with enough remaining room.
+        if let Some(back) = self.chunks.back_mut() {
+            if !back.is_oversized && back.data.capacity().saturating_sub(back.data.len()) >= len {
+                let offset = back.data.len() as u32;
+                back.data.extend_from_slice(bytes);
+                back.live_count += 1;
+                return (back.id, offset, len_u32);
+            }
+        }
+
+        // Otherwise pop a recycled 1 MiB chunk or allocate a fresh one lazily.
+        let mut buf = self
+            .recycle_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(CHUNK_SIZE));
+        buf.clear();
+        buf.extend_from_slice(bytes);
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.chunks.push_back(Chunk {
+            id,
+            data: buf,
+            live_count: 1,
+            is_oversized: false,
+        });
+        (id, 0, len_u32)
+    }
+
+    #[inline]
+    fn read(&self, pkt: StoredPacket) -> &[u8] {
+        if pkt.len == 0 {
+            return &[];
+        }
+        let idx = (pkt.chunk_id - self.base_id) as usize;
+        let start = pkt.offset as usize;
+        let end = start + pkt.len as usize;
+        &self.chunks[idx].data[start..end]
+    }
+
+    fn release(&mut self, pkt: StoredPacket) {
+        if pkt.len == 0 {
+            return;
+        }
+        let idx = (pkt.chunk_id - self.base_id) as usize;
+        let live = {
+            let chunk = &mut self.chunks[idx];
+            debug_assert!(chunk.live_count > 0);
+            chunk.live_count -= 1;
+            chunk.live_count
+        };
+
+        if live == 0 {
+            if idx == 0 {
+                self.reclaim_front();
+            } else if idx + 1 < self.chunks.len() {
+                // Sealed interior chunk became empty before an older pinned chunk:
+                // release its backing buffer immediately so RSS does not wait.
+                let is_oversized = self.chunks[idx].is_oversized;
+                let buf = std::mem::take(&mut self.chunks[idx].data);
+                self.recycle_or_drop(buf, is_oversized);
+            }
+        }
+    }
+
+    fn reclaim_front(&mut self) {
+        while self.chunks.front().is_some_and(|c| c.live_count == 0) {
+            let chunk = self.chunks.pop_front().unwrap();
+            self.base_id += 1;
+            self.recycle_or_drop(chunk.data, chunk.is_oversized);
+        }
+    }
+
+    fn recycle_or_drop(&mut self, mut buf: Vec<u8>, is_oversized: bool) {
+        if !is_oversized
+            && buf.capacity() == CHUNK_SIZE
+            && self.recycle_pool.len() < MAX_RECYCLE_CHUNKS
+        {
+            buf.clear();
+            self.recycle_pool.push(buf);
+        }
+        // Otherwise `buf` drops here, returning memory to the allocator.
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.recycle_pool.clear();
+        self.base_id = self.next_id;
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        let active: usize = self.chunks.iter().map(|c| c.data.capacity()).sum();
+        let pooled: usize = self.recycle_pool.iter().map(Vec::capacity).sum();
+        active + pooled
+    }
+}
+
+/// GOP-aligned, memory-bounded replay ring buffer for video + multi-track audio.
+pub struct RingBuffer {
+    keep_seconds: u32,
+    max_bytes: usize,
+    format: Option<VideoFormat>,
+    slab: ChunkedSlab,
+    video: VecDeque<StoredPacket>,
+    audio: Vec<VecDeque<StoredPacket>>,
+    audio_names: Vec<String>,
+    bytes_used: usize,
+}
+
+impl RingBuffer {
+    /// Create an empty replay ring buffer targeting `keep_seconds` retention and `max_bytes` ceiling.
+    pub fn new(keep_seconds: u32, max_bytes: usize) -> Self {
+        Self {
+            keep_seconds,
+            max_bytes,
+            format: None,
+            slab: ChunkedSlab::new(),
+            video: VecDeque::new(),
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+            bytes_used: 0,
+        }
+    }
+
+    /// Update retention duration, memory cap, and audio track layout at runtime.
+    pub fn reconfigure(&mut self, keep_seconds: u32, max_bytes: usize, audio_names: Vec<String>) {
+        self.keep_seconds = keep_seconds;
+        self.max_bytes = max_bytes;
+
+        if self.audio_names != audio_names {
+            for track in &mut self.audio {
+                while let Some(pkt) = track.pop_front() {
+                    self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                    self.slab.release(pkt);
+                }
+            }
+            self.audio
+                .resize_with(audio_names.len(), VecDeque::new);
+            self.audio_names = audio_names;
+        }
+
+        self.trim_video();
+        self.trim_audio();
+    }
+
+    /// Set or update the active video format.
+    ///
+    /// Clears existing buffered packets if codec, dimensions, or FPS changed.
+    /// If only `extradata` was previously empty (or updated on the same stream format),
+    /// updates `extradata` in place without discarding buffered footage.
+    pub fn set_format(&mut self, format: VideoFormat) {
+        if let Some(existing) = &mut self.format {
+            let same_stream = existing.codec == format.codec
+                && existing.width == format.width
+                && existing.height == format.height
+                && existing.fps == format.fps;
+            if same_stream {
+                if !format.extradata.is_empty() {
+                    existing.extradata = format.extradata;
+                }
+                return;
+            }
+            self.clear();
+        }
+        self.format = Some(format);
+    }
+
+    /// Clear all buffered video and audio packets and release all slab memory.
+    pub fn clear(&mut self) {
+        self.video.clear();
+        for track in &mut self.audio {
+            track.clear();
+        }
+        self.slab.clear();
+        self.bytes_used = 0;
+    }
+
+    /// Push a compressed video frame into the ring buffer.
+    ///
+    /// Leading non-keyframes arriving before the first keyframe are ignored so the
+    /// buffer always begins on a decodable GOP boundary.
+    pub fn push_video(&mut self, pkt: EncodedPacket) {
+        if self.video.is_empty() && !pkt.is_keyframe {
+            return;
+        }
+
+        let (chunk_id, offset, len) = self.slab.alloc(&pkt.data);
+        self.video.push_back(StoredPacket {
+            pts: pkt.pts,
+            chunk_id,
+            offset,
+            len,
+            is_keyframe: pkt.is_keyframe,
+        });
+        self.bytes_used += len as usize;
+
+        self.trim_video();
+        self.trim_audio();
+    }
+
+    /// Push a compressed AAC audio packet onto `track` (track 0 = full mix).
+    pub fn push_audio(&mut self, track: usize, pkt: EncodedPacket) {
+        if track >= self.audio.len() {
+            self.audio.resize_with(track + 1, VecDeque::new);
+        }
+
+        let (chunk_id, offset, len) = self.slab.alloc(&pkt.data);
+        self.audio[track].push_back(StoredPacket {
+            pts: pkt.pts,
+            chunk_id,
+            offset,
+            len,
+            is_keyframe: pkt.is_keyframe,
+        });
+        self.bytes_used += len as usize;
+
+        self.trim_audio();
+        // If audio pushed total bytes over `max_bytes`, drop oldest video GOPs too.
+        if self.max_bytes > 0 && self.bytes_used > self.max_bytes {
+            self.trim_video();
+            self.trim_audio();
+        }
+    }
+
+    /// Snapshot the last `seconds` of buffered video + aligned audio tracks into an immutable `Clip`.
+    ///
+    /// Starts at the latest keyframe at or before `newest - seconds * SECOND`, falling back to
+    /// the earliest keyframe if less than `seconds` is buffered. Returns `None` if no video format
+    /// has been set or no keyframe exists in the buffer yet.
+    pub fn snapshot(&self, seconds: u32) -> Option<Clip> {
+        let format = self.format.clone()?;
+        let newest = self.video.back()?.pts;
+        let target = newest.saturating_sub(i64::from(seconds) * SECOND);
+
+        let mut start_idx: Option<usize> = None;
+        let mut earliest_kf: Option<usize> = None;
+
+        for (i, pkt) in self.video.iter().enumerate() {
+            if pkt.is_keyframe {
+                if earliest_kf.is_none() {
+                    earliest_kf = Some(i);
+                }
+                if pkt.pts <= target {
+                    start_idx = Some(i);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let start_idx = start_idx.or(earliest_kf)?;
+        let t0 = self.video[start_idx].pts;
+
+        let video_count = self.video.len() - start_idx;
+        let mut video = Vec::with_capacity(video_count);
+        for &sp in self.video.range(start_idx..) {
+            video.push(EncodedPacket {
+                pts: sp.pts,
+                is_keyframe: sp.is_keyframe,
+                data: self.slab.read(sp).to_vec(),
+            });
+        }
+
+        let mut audio = Vec::with_capacity(self.audio.len());
+        let mut audio_names = Vec::with_capacity(self.audio.len());
+        for (i, track) in self.audio.iter().enumerate() {
+            let first = track.partition_point(|p| p.pts < t0);
+            let mut pkts = Vec::new();
+            for &sp in track.range(first..) {
+                if sp.pts > newest {
+                    break;
+                }
+                pkts.push(EncodedPacket {
+                    pts: sp.pts,
+                    is_keyframe: sp.is_keyframe,
+                    data: self.slab.read(sp).to_vec(),
+                });
+            }
+            audio.push(pkts);
+
+            let name = self
+                .audio_names
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if i == 0 {
+                        "Mix".to_string()
+                    } else {
+                        format!("Track {}", i + 1)
+                    }
+                });
+            audio_names.push(name);
+        }
+
+        Some(Clip {
+            format,
+            video,
+            audio,
+            audio_names,
+        })
+    }
+
+    /// Approximate duration of video currently buffered, in whole seconds.
+    pub fn buffered_seconds(&self) -> u32 {
+        let (Some(first), Some(last)) = (self.video.front(), self.video.back()) else {
+            return 0;
+        };
+        let span = last.pts.saturating_sub(first.pts);
+        if span <= 0 {
+            0
+        } else {
+            (span / SECOND) as u32
+        }
+    }
+
+    /// Total compressed payload bytes currently retained across video and audio tracks.
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    /// Total backing chunk bytes currently allocated by the slab (active chunks + recycle pool).
+    pub fn allocated_bytes(&self) -> usize {
+        self.slab.allocated_bytes()
+    }
+
+    /// Active video format, if configured.
+    pub fn format(&self) -> Option<&VideoFormat> {
+        self.format.as_ref()
+    }
+
+    fn trim_video(&mut self) {
+        if self.video.is_empty() {
+            return;
+        }
+
+        // 1. Time-based trim at GOP boundaries: advance front to the latest keyframe <= cutoff.
+        let newest = self.video.back().unwrap().pts;
+        let cutoff = newest.saturating_sub(i64::from(self.keep_seconds) * SECOND);
+
+        let mut drop_count = 0usize;
+        for (i, pkt) in self.video.iter().enumerate() {
+            if pkt.pts > cutoff {
+                break;
+            }
+            if pkt.is_keyframe {
+                drop_count = i;
+            }
+        }
+        if drop_count > 0 {
+            self.drop_video_front(drop_count);
+        }
+
+        // 2. Hard memory ceiling enforcement: drop oldest GOPs while always retaining >= 1 GOP.
+        if self.max_bytes > 0 {
+            while self.bytes_used > self.max_bytes {
+                let next_kf = self
+                    .video
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(i, p)| p.is_keyframe.then_some(i));
+                let Some(next_kf) = next_kf else {
+                    break;
+                };
+                self.drop_video_front(next_kf);
+                // Reclaim corresponding audio bytes immediately so `bytes_used` reflects the drop.
+                self.trim_audio_to_video_front();
+            }
+        }
+    }
+
+    fn drop_video_front(&mut self, count: usize) {
+        for _ in 0..count {
+            if let Some(pkt) = self.video.pop_front() {
+                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                self.slab.release(pkt);
+            }
+        }
+    }
+
+    fn trim_audio_to_video_front(&mut self) {
+        let Some(first_video) = self.video.front() else {
+            return;
+        };
+        let cutoff = first_video.pts;
+        for track in &mut self.audio {
+            while track.front().is_some_and(|p| p.pts < cutoff) {
+                let pkt = track.pop_front().unwrap();
+                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                self.slab.release(pkt);
+            }
+        }
+    }
+
+    fn trim_audio(&mut self) {
+        if self.video.front().is_some() {
+            self.trim_audio_to_video_front();
+            return;
+        }
+
+        // No video packets yet: trim each audio track against its own newest timestamp.
+        let keep_ticks = i64::from(self.keep_seconds) * SECOND;
+        for track in &mut self.audio {
+            let Some(newest) = track.back().map(|p| p.pts) else {
+                continue;
+            };
+            let cutoff = newest.saturating_sub(keep_ticks);
+            while track.front().is_some_and(|p| p.pts < cutoff) {
+                let pkt = track.pop_front().unwrap();
+                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                self.slab.release(pkt);
+            }
+        }
+
+        // Also respect `max_bytes` when only audio is present.
+        if self.max_bytes > 0 {
+            while self.bytes_used > self.max_bytes {
+                let oldest_track = self
+                    .audio
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| t.front().map(|p| (i, p.pts)))
+                    .min_by_key(|&(_, pts)| pts)
+                    .map(|(i, _)| i);
+                let Some(idx) = oldest_track else { break };
+                let pkt = self.audio[idx].pop_front().unwrap();
+                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                self.slab.release(pkt);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::VideoCodec;
+
+    fn sample_format(codec: VideoCodec, extradata: Vec<u8>) -> VideoFormat {
+        VideoFormat {
+            codec,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            extradata,
+        }
+    }
+
+    fn make_pkt(pts_ms: i64, is_keyframe: bool, size: usize, fill: u8) -> EncodedPacket {
+        EncodedPacket {
+            pts: pts_ms * (SECOND / 1000),
+            is_keyframe,
+            data: vec![fill; size],
+        }
+    }
+
+    #[test]
+    fn gop_alignment_and_leading_non_keyframes() {
+        let mut ring = RingBuffer::new(10, 64 * 1024 * 1024);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![1, 2, 3]));
+
+        // Leading non-keyframes before first keyframe are ignored.
+        ring.push_video(make_pkt(0, false, 1000, 1));
+        ring.push_video(make_pkt(100, false, 1000, 2));
+        assert!(ring.snapshot(10).is_none());
+        assert_eq!(ring.bytes_used(), 0);
+
+        // Push 16 seconds of 2-second GOPs (10 fps for quick test).
+        for sec in 0..16 {
+            for f in 0..10 {
+                let pts_ms = sec * 1000 + f * 100;
+                let is_kf = (sec % 2 == 0) && f == 0;
+                ring.push_video(make_pkt(pts_ms, is_kf, 500, (sec as u8).wrapping_add(1)));
+            }
+        }
+
+        // Newest frame is at 15.9s, keep_seconds = 10 -> cutoff = 5.9s -> latest KF <= 5.9s is 4.0s!
+        let clip = ring.snapshot(10).expect("clip should be available");
+        assert!(clip.video[0].is_keyframe);
+        assert_eq!(clip.video[0].pts, 4 * SECOND);
+        assert_eq!(clip.video.last().unwrap().pts, 15_900 * (SECOND / 1000));
+        assert!(ring.buffered_seconds() >= 10);
+
+        // Requesting 5s snapshot starts at latest KF <= 10.9s -> 10.0s.
+        let short_clip = ring.snapshot(5).expect("short clip");
+        assert!(short_clip.video[0].is_keyframe);
+        assert_eq!(short_clip.video[0].pts, 10 * SECOND);
+
+        // Requesting 60s (more than buffered) falls back to earliest keyframe (4.0s).
+        let full_clip = ring.snapshot(60).expect("full clip");
+        assert_eq!(full_clip.video[0].pts, 4 * SECOND);
+    }
+
+    #[test]
+    fn retention_150s_and_chunk_reclamation_stability() {
+        // Simulate 200 seconds at 10 fps (2s GOPs) with 150s retention and ~25 KB/frame
+        // (~250 KB/s => ~37.5 MiB retained at steady state).
+        let mut ring = RingBuffer::new(150, 256 * 1024 * 1024);
+        ring.reconfigure(150, 256 * 1024 * 1024, vec!["Mix".to_string()]);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0xAA]));
+
+        let mut alloc_at_160s = 0usize;
+        let mut alloc_at_200s = 0usize;
+
+        for sec in 0..200 {
+            for f in 0..10 {
+                let pts_ms = sec * 1000 + f * 100;
+                let is_kf = (sec % 2 == 0) && f == 0;
+                ring.push_video(make_pkt(pts_ms, is_kf, 25_000, (sec & 0xFF) as u8));
+                ring.push_audio(0, make_pkt(pts_ms, true, 512, 0x77));
+            }
+            if sec == 159 {
+                alloc_at_160s = ring.allocated_bytes();
+            }
+            if sec == 199 {
+                alloc_at_200s = ring.allocated_bytes();
+            }
+        }
+
+        assert!(ring.buffered_seconds() >= 150);
+        // Allocated bytes must stay bounded close to bytes_used (+ small chunk & recycle slack)
+        // and NOT grow linearly from 160s to 200s.
+        let slack = (MAX_RECYCLE_CHUNKS + 4) * CHUNK_SIZE;
+        assert!(
+            alloc_at_200s <= ring.bytes_used() + slack,
+            "allocated {} exceeded bytes_used {} + slack {}",
+            alloc_at_200s,
+            ring.bytes_used(),
+            slack
+        );
+        assert!(
+            alloc_at_200s <= alloc_at_160s + 2 * CHUNK_SIZE,
+            "allocated grew from {} to {}",
+            alloc_at_160s,
+            alloc_at_200s
+        );
+
+        let clip = ring.snapshot(150).expect("150s clip");
+        assert!(clip.video[0].is_keyframe);
+        let dur_ticks = clip.video.last().unwrap().pts - clip.video[0].pts;
+        assert!(dur_ticks >= 150 * SECOND - 200 * (SECOND / 1000));
+        assert!(!clip.audio[0].is_empty());
+
+        // Clear releases all slab memory.
+        ring.clear();
+        assert_eq!(ring.bytes_used(), 0);
+        assert_eq!(ring.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn max_bytes_enforcement_drops_oldest_gops_keeping_latest() {
+        let max_bytes = 50_000;
+        let mut ring = RingBuffer::new(150, max_bytes);
+        ring.set_format(sample_format(VideoCodec::H264, vec![1, 2]));
+
+        // Push 10 GOPs of 10,000 bytes each (2 frames of 5,000 bytes per GOP).
+        for gop in 0..10 {
+            let base_ms = gop * 2000;
+            ring.push_video(make_pkt(base_ms, true, 5_000, gop as u8));
+            ring.push_video(make_pkt(base_ms + 1000, false, 5_000, gop as u8));
+        }
+
+        assert!(
+            ring.bytes_used() <= max_bytes,
+            "bytes_used {} > max_bytes {}",
+            ring.bytes_used(),
+            max_bytes
+        );
+
+        let clip = ring.snapshot(150).expect("should retain latest GOPs");
+        assert!(clip.video[0].is_keyframe);
+        assert_eq!(clip.video.last().unwrap().pts, 19 * SECOND);
+
+        // Even if a single huge GOP exceeds max_bytes, the latest GOP is still preserved.
+        ring.push_video(make_pkt(20_000, true, 80_000, 0xEE));
+        let clip = ring.snapshot(150).expect("latest GOP must remain");
+        assert_eq!(clip.video.len(), 1);
+        assert_eq!(clip.video[0].data.len(), 80_000);
+    }
+
+    #[test]
+    fn multi_track_audio_sync_and_oversized_packet() {
+        let mut ring = RingBuffer::new(30, 64 * 1024 * 1024);
+        ring.reconfigure(
+            30,
+            64 * 1024 * 1024,
+            vec!["Mix".into(), "System".into(), "Microphone".into()],
+        );
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x01]));
+
+        // Push 10 seconds of video (2s GOPs) and 3 audio tracks.
+        for sec in 0..10 {
+            let is_kf = sec % 2 == 0;
+            // Include an oversized packet (> 1 MiB) at sec == 4 to verify dedicated chunk handling.
+            let size = if sec == 4 { CHUNK_SIZE + 4096 } else { 4096 };
+            ring.push_video(make_pkt(sec * 1000, is_kf, size, sec as u8));
+            for track in 0..3 {
+                ring.push_audio(track, make_pkt(sec * 1000 + 20, true, 256, (track + 10) as u8));
+            }
+        }
+        // Push an audio packet slightly AFTER newest video to verify `[t0..=newest]` upper bound.
+        ring.push_audio(0, make_pkt(9500, true, 256, 0xFF));
+
+        let clip = ring.snapshot(5).expect("snapshot should succeed");
+        // Newest video is 9s, target is 4s -> starts at KF 4s (the oversized packet!).
+        assert_eq!(clip.video[0].pts, 4 * SECOND);
+        assert_eq!(clip.video[0].data.len(), CHUNK_SIZE + 4096);
+        assert_eq!(clip.audio_names, vec!["Mix", "System", "Microphone"]);
+        assert_eq!(clip.audio.len(), 3);
+
+        let t0 = clip.video[0].pts;
+        let newest = clip.video.last().unwrap().pts;
+        for (t_idx, track) in clip.audio.iter().enumerate() {
+            assert!(!track.is_empty(), "track {t_idx} should have packets");
+            for pkt in track {
+                assert!(pkt.pts >= t0 && pkt.pts <= newest);
+                assert_eq!(pkt.data[0], (t_idx + 10) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn set_format_updates_extradata_without_clearing_and_clears_on_change() {
+        let mut ring = RingBuffer::new(30, 16 * 1024 * 1024);
+        ring.set_format(sample_format(VideoCodec::H264, Vec::new()));
+        ring.push_video(make_pkt(0, true, 1024, 1));
+        assert_eq!(ring.bytes_used(), 1024);
+
+        // Supplying extradata for the same codec/width/height/fps preserves buffered packets.
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67, 0x64]));
+        assert_eq!(ring.bytes_used(), 1024);
+        assert_eq!(ring.format().unwrap().extradata, vec![0x67, 0x64]);
+
+        // Changing codec clears buffered packets.
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40, 0x01]));
+        assert_eq!(ring.bytes_used(), 0);
+        assert_eq!(ring.format().unwrap().codec, VideoCodec::Hevc);
+    }
+}

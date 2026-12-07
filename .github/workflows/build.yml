@@ -1,0 +1,58 @@
+name: Build altf10 (Windows)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Report binary size
+        shell: pwsh
+        run: |
+          $bin = Get-Item target\release\altf10.exe
+          Write-Host ("altf10.exe size: {0:N0} bytes ({1:N1} KB)" -f $bin.Length, ($bin.Length / 1KB))
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: altf10-windows-x64
+          path: target/release/altf10.exe
+
+      - name: Publish latest release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "latest"
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $notes = "Automated Windows x64 release build from commit ``$sha``.`n`nDownload ``altf10.exe`` and run it (no installer, no overlay)."
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag target\release\altf10.exe --clobber
+            gh release edit $tag --notes "$notes"
+          } else {
+            gh release create $tag target\release\altf10.exe --title "altf10 (latest)" --notes "$notes"
+          }

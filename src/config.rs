@@ -1,0 +1,577 @@
+//! Zero-dependency TOML configuration for altf10.
+//! Default configuration targets a 2m30 (150s) replay buffer with low RAM/CPU/GPU footprint.
+
+use std::path::{Path, PathBuf};
+
+use crate::types::{AudioCaptureConfig, VideoCaptureConfig};
+
+/// Win32 modifier bit for Alt (`MOD_ALT`).
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+/// Win32 virtual-key code for F10 (`VK_F10`).
+pub const VK_F10: u32 = 0x79;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodecPref {
+    Auto,
+    Hevc,
+    H264,
+}
+
+impl VideoCodecPref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hevc => "hevc",
+            Self::H264 => "h264",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hevc" | "h265" | "h.265" => Self::Hevc,
+            "h264" | "h.264" | "avc" => Self::H264,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateControlMode {
+    Vbr,
+    Quality,
+    Cbr,
+}
+
+impl RateControlMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vbr => "vbr",
+            Self::Quality => "quality",
+            Self::Cbr => "cbr",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quality" | "cqp" => Self::Quality,
+            "cbr" => Self::Cbr,
+            _ => Self::Vbr,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityPreset {
+    Performance,
+    Balanced,
+    Quality,
+}
+
+impl QualityPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Performance => "performance",
+            Self::Balanced => "balanced",
+            Self::Quality => "quality",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "performance" | "fast" => Self::Performance,
+            "quality" | "high" => Self::Quality,
+            _ => Self::Balanced,
+        }
+    }
+
+    /// Maps to Media Foundation `CODECAPI_AVEncCommonQualityVsSpeed` (0 = fastest, 100 = best quality).
+    pub fn quality_vs_speed(self) -> u32 {
+        match self {
+            Self::Performance => 25,
+            Self::Balanced => 60,
+            Self::Quality => 90,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureBackendPref {
+    Auto,
+    Wgc,
+    Dxgi,
+}
+
+impl CaptureBackendPref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wgc => "wgc",
+            Self::Dxgi => "dxgi",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wgc" => Self::Wgc,
+            "dxgi" => Self::Dxgi,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Replay buffer duration in seconds (default: 150s = 2m30).
+    pub replay_seconds: u32,
+    pub hotkey_mods: u32,
+    pub hotkey_vk: u32,
+    pub monitor: u32,
+    /// Target height (0 = native, or 720, 1080, 1440, 2160).
+    pub resolution: u32,
+    pub fps: u32,
+    pub codec: VideoCodecPref,
+    pub rate_control: RateControlMode,
+    /// Target video bitrate in Mbps (1..=100).
+    pub bitrate_mbps: u32,
+    pub quality_preset: QualityPreset,
+    /// Quality level (1..=100) used when `rate_control == Quality`.
+    pub quality_level: u32,
+    /// Keyframe interval in seconds (1..=5, default 2).
+    pub gop_seconds: u32,
+    pub capture_cursor: bool,
+    pub idle_frame_skip: bool,
+    pub capture_backend: CaptureBackendPref,
+    pub record_system_audio: bool,
+    pub system_audio_device: String,
+    pub record_mic: bool,
+    pub mic_device: String,
+    pub mic_volume: u32,
+    pub separate_audio_tracks: bool,
+    pub output_dir: String,
+    pub sort_by_game_folder: bool,
+    pub play_sound: bool,
+    pub show_notification: bool,
+    pub theme: ThemePref,
+    pub autostart: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            replay_seconds: 150, // 2m30
+            hotkey_mods: MOD_ALT,
+            hotkey_vk: VK_F10,
+            monitor: 0,
+            resolution: 1080,
+            fps: 60,
+            codec: VideoCodecPref::Auto, // HEVC with automatic H.264 fallback
+            rate_control: RateControlMode::Vbr,
+            bitrate_mbps: 12, // High quality in HEVC (~225 MB ceiling over 150s)
+            quality_preset: QualityPreset::Balanced,
+            quality_level: 75,
+            gop_seconds: 2,
+            capture_cursor: true,
+            idle_frame_skip: true,
+            capture_backend: CaptureBackendPref::Auto,
+            record_system_audio: true,
+            system_audio_device: String::new(),
+            record_mic: true,
+            mic_device: String::new(),
+            mic_volume: 100,
+            separate_audio_tracks: true,
+            output_dir: String::new(),
+            sort_by_game_folder: true,
+            play_sound: true,
+            show_notification: true,
+            theme: ThemePref::System,
+            autostart: false,
+        }
+    }
+}
+
+impl Config {
+    /// Directory where `config.toml` and `altf10.log` live (`%APPDATA%\altf10` on Windows).
+    pub fn dir() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("altf10");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(".config").join("altf10");
+            }
+        }
+        PathBuf::from("altf10_data")
+    }
+
+    pub fn path() -> PathBuf {
+        Self::dir().join("config.toml")
+    }
+
+    pub fn load_or_default() -> (Self, bool) {
+        let p = Self::path();
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            (Self::from_toml(&text), false)
+        } else {
+            (Self::default(), true)
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = Self::dir();
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(Self::path(), self.to_toml())
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_toml())
+    }
+
+    pub fn video_config(&self) -> VideoCaptureConfig {
+        VideoCaptureConfig {
+            monitor: self.monitor as usize,
+            height: self.resolution,
+            fps: self.fps.clamp(15, 360),
+            codec: self.codec,
+            rate_control: self.rate_control,
+            bitrate_bps: self.bitrate_mbps.clamp(1, 100) * 1_000_000,
+            quality_preset: self.quality_preset,
+            quality_level: self.quality_level.clamp(1, 100),
+            gop_seconds: self.gop_seconds.clamp(1, 5),
+            capture_cursor: self.capture_cursor,
+            idle_frame_skip: self.idle_frame_skip,
+            backend: self.capture_backend,
+        }
+    }
+
+    pub fn audio_config(&self) -> AudioCaptureConfig {
+        AudioCaptureConfig {
+            record_system: self.record_system_audio,
+            system_device_id: self.system_audio_device.clone(),
+            record_mic: self.record_mic,
+            mic_device_id: self.mic_device.clone(),
+            mic_volume: self.mic_volume.clamp(0, 200),
+            separate_tracks: self.separate_audio_tracks,
+        }
+    }
+
+    /// Estimated peak RAM for the replay buffer in MiB (worst-case active gameplay).
+    /// Under VBR + idle frame skip, actual desktop/menu usage is typically much lower.
+    pub fn estimate_ram_mb(&self) -> u32 {
+        let secs = self.replay_seconds as u64 + self.gop_seconds as u64;
+        let video_bytes = (self.bitrate_mbps as u64 * 1_000_000 / 8) * secs;
+        let audio_tracks = self.audio_config().track_names().len() as u64;
+        let audio_bytes = audio_tracks * (crate::types::AUDIO_BITRATE as u64 / 8) * secs;
+        let total_mb = (video_bytes + audio_bytes) / (1024 * 1024);
+        total_mb.max(1) as u32
+    }
+
+    /// Hard safety ceiling in bytes for the ring buffer slab (~1.5x peak estimate + 16 MiB slack).
+    pub fn ring_max_bytes(&self) -> usize {
+        let est = self.estimate_ram_mb() as usize;
+        ((est * 3 / 2) + 16) * 1024 * 1024
+    }
+
+    pub fn to_toml(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("# altf10 configuration\n");
+        out.push_str(&format!("replay_seconds = {}\n", self.replay_seconds));
+        out.push_str(&format!("hotkey_mods = {}\n", self.hotkey_mods));
+        out.push_str(&format!("hotkey_vk = {}\n", self.hotkey_vk));
+        out.push_str(&format!("monitor = {}\n", self.monitor));
+        out.push_str(&format!("resolution = {}\n", self.resolution));
+        out.push_str(&format!("fps = {}\n", self.fps));
+        out.push_str(&format!("codec = \"{}\"\n", self.codec.as_str()));
+        out.push_str(&format!("rate_control = \"{}\"\n", self.rate_control.as_str()));
+        out.push_str(&format!("bitrate_mbps = {}\n", self.bitrate_mbps));
+        out.push_str(&format!("quality_preset = \"{}\"\n", self.quality_preset.as_str()));
+        out.push_str(&format!("quality_level = {}\n", self.quality_level));
+        out.push_str(&format!("gop_seconds = {}\n", self.gop_seconds));
+        out.push_str(&format!("capture_cursor = {}\n", self.capture_cursor));
+        out.push_str(&format!("idle_frame_skip = {}\n", self.idle_frame_skip));
+        out.push_str(&format!("capture_backend = \"{}\"\n", self.capture_backend.as_str()));
+        out.push_str(&format!("record_system_audio = {}\n", self.record_system_audio));
+        out.push_str(&format!("system_audio_device = \"{}\"\n", escape_toml(&self.system_audio_device)));
+        out.push_str(&format!("record_mic = {}\n", self.record_mic));
+        out.push_str(&format!("mic_device = \"{}\"\n", escape_toml(&self.mic_device)));
+        out.push_str(&format!("mic_volume = {}\n", self.mic_volume));
+        out.push_str(&format!("separate_audio_tracks = {}\n", self.separate_audio_tracks));
+        out.push_str(&format!("output_dir = \"{}\"\n", escape_toml(&self.output_dir)));
+        out.push_str(&format!("sort_by_game_folder = {}\n", self.sort_by_game_folder));
+        out.push_str(&format!("play_sound = {}\n", self.play_sound));
+        out.push_str(&format!("show_notification = {}\n", self.show_notification));
+        out.push_str(&format!("theme = \"{}\"\n", self.theme.as_str()));
+        out.push_str(&format!("autostart = {}\n", self.autostart));
+        out
+    }
+
+    pub fn from_toml(text: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim();
+            let val = strip_inline_comment(v.trim());
+
+            match key {
+                "replay_seconds" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.replay_seconds = n.clamp(10, 1200);
+                    }
+                }
+                "hotkey_mods" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hotkey_mods = n;
+                    }
+                }
+                "hotkey_vk" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hotkey_vk = n;
+                    }
+                }
+                "monitor" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.monitor = n;
+                    }
+                }
+                "resolution" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.resolution = n;
+                    }
+                }
+                "fps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.fps = n.clamp(15, 360);
+                    }
+                }
+                "codec" => cfg.codec = VideoCodecPref::parse(&unquote_toml(val)),
+                "rate_control" => cfg.rate_control = RateControlMode::parse(&unquote_toml(val)),
+                "bitrate_mbps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.bitrate_mbps = n.clamp(1, 100);
+                    }
+                }
+                "quality_preset" => cfg.quality_preset = QualityPreset::parse(&unquote_toml(val)),
+                "quality_level" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.quality_level = n.clamp(1, 100);
+                    }
+                }
+                "gop_seconds" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.gop_seconds = n.clamp(1, 5);
+                    }
+                }
+                "capture_cursor" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.capture_cursor = b;
+                    }
+                }
+                "idle_frame_skip" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.idle_frame_skip = b;
+                    }
+                }
+                "capture_backend" => cfg.capture_backend = CaptureBackendPref::parse(&unquote_toml(val)),
+                "record_system_audio" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_system_audio = b;
+                    }
+                }
+                "system_audio_device" => cfg.system_audio_device = unquote_toml(val),
+                "record_mic" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.record_mic = b;
+                    }
+                }
+                "mic_device" => cfg.mic_device = unquote_toml(val),
+                "mic_volume" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.mic_volume = n.clamp(0, 200);
+                    }
+                }
+                "separate_audio_tracks" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.separate_audio_tracks = b;
+                    }
+                }
+                "output_dir" => cfg.output_dir = unquote_toml(val),
+                "sort_by_game_folder" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.sort_by_game_folder = b;
+                    }
+                }
+                "play_sound" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.play_sound = b;
+                    }
+                }
+                "show_notification" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.show_notification = b;
+                    }
+                }
+                "theme" => cfg.theme = ThemePref::parse(&unquote_toml(val)),
+                "autostart" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.autostart = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+}
+
+fn escape_toml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unquote_toml(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn strip_inline_comment(s: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return s[..idx].trim();
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_toml_preserves_all_fields() {
+        let cfg = Config {
+            replay_seconds: 150,
+            hotkey_mods: MOD_CONTROL | MOD_ALT,
+            hotkey_vk: 0x78,
+            monitor: 1,
+            resolution: 1080,
+            fps: 120,
+            codec: VideoCodecPref::Hevc,
+            rate_control: RateControlMode::Quality,
+            bitrate_mbps: 16,
+            quality_preset: QualityPreset::Quality,
+            quality_level: 82,
+            gop_seconds: 3,
+            capture_cursor: false,
+            idle_frame_skip: true,
+            capture_backend: CaptureBackendPref::Wgc,
+            record_system_audio: true,
+            system_audio_device: r"Speakers (USB\Audio)".to_string(),
+            record_mic: true,
+            mic_device: "Shure \"MV7\"".to_string(),
+            mic_volume: 135,
+            separate_audio_tracks: true,
+            output_dir: r"D:\Clips\altf10".to_string(),
+            sort_by_game_folder: false,
+            play_sound: false,
+            show_notification: true,
+            theme: ThemePref::Dark,
+            autostart: true,
+        };
+
+        let toml = cfg.to_toml();
+        let parsed = Config::from_toml(&toml);
+        assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn default_estimates_reasonable_ram_for_2m30() {
+        let cfg = Config::default();
+        assert_eq!(cfg.replay_seconds, 150);
+        // 12 Mbps * 152s / 8 = ~217 MiB + ~3.5 MiB audio ≈ 220 MiB
+        let est = cfg.estimate_ram_mb();
+        assert!((210..=235).contains(&est), "unexpected estimate: {est} MiB");
+    }
+}
