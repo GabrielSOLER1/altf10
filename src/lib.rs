@@ -17,6 +17,8 @@ pub mod audio;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
+pub mod cursor_gpu;
+#[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
 pub mod pipeline;

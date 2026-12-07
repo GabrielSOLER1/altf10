@@ -59,7 +59,8 @@ src/
 ├── app.rs       # Win32 tray icon, global hotkey, live tooltip, async clip save
 ├── settings.rs  # On-demand Win32 settings window (dark/light, live RAM estimate)
 ├── pipeline.rs  # Video & audio worker thread lifecycle
-├── capture.rs   # WGC (Win11) + DXGI (Win10) capture, D3D11 VideoProcessor, VFR
+├── capture.rs    # DXGI (primary) + WGC (fallback) capture, D3D11 VideoProcessor, VFR
+├── cursor_gpu.rs # Zero-CPU-readback D3D11 HLSL cursor overlay (color, masked, monochrome XOR)
 ├── encoder.rs   # Async Media Foundation hardware MFT (HEVC / H.264)
 ├── audio.rs     # Event-driven WASAPI loopback + mic, QPC mixer, AAC-LC MFT
 ├── ring.rs      # Chunked 1 MiB slab ring buffer, GOP trimming, RAM cap

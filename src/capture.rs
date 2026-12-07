@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
@@ -63,6 +64,7 @@ use windows::core::{Error, IInspectable, Interface, PCWSTR, Result};
 
 use crate::clock::{self, MILLISECOND, SECOND};
 use crate::config::CaptureBackendPref;
+use crate::cursor_gpu::GpuCursorOverlay;
 use crate::encoder::{EncoderParams, HardwareEncoder};
 use crate::log_info;
 use crate::ring::RingBuffer;
@@ -881,6 +883,7 @@ struct DxgiBackend {
     capture_cursor: bool,
     desktop_bgra: Option<ID3D11Texture2D>,
     composited_bgra: Option<ID3D11Texture2D>,
+    gpu_cursor: Option<GpuCursorOverlay>,
     patch_staging: Option<ID3D11Texture2D>,
     patch_staging_w: u32,
     patch_staging_h: u32,
@@ -902,6 +905,17 @@ impl DxgiBackend {
         let output1: IDXGIOutput1 = output.cast()?;
         let duplication = unsafe { output1.DuplicateOutput(device)? };
         let desc = unsafe { duplication.GetDesc() };
+        let gpu_cursor = if capture_cursor {
+            match GpuCursorOverlay::new(device, context) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    log_info!("GPU cursor shader unavailable ({e}); using CPU patch fallback");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             device: device.clone(),
@@ -912,6 +926,7 @@ impl DxgiBackend {
             capture_cursor,
             desktop_bgra: None,
             composited_bgra: None,
+            gpu_cursor,
             patch_staging: None,
             patch_staging_w: 0,
             patch_staging_h: 0,
@@ -979,6 +994,11 @@ impl DxgiBackend {
                     self.cursor_shape_buf.truncate(required as usize);
                     self.cursor_shape_info = shape_info;
                     self.has_cursor_shape = true;
+                    if let Some(gpu) = self.gpu_cursor.as_mut() {
+                        if let Err(e) = gpu.upload_shape(&self.cursor_shape_info, &self.cursor_shape_buf) {
+                            log_info!("GPU cursor upload failed ({e})");
+                        }
+                    }
                 }
             }
         }
@@ -993,6 +1013,9 @@ impl DxgiBackend {
                         self.height = desc.Height;
                         self.desktop_bgra = None;
                         self.composited_bgra = None;
+                        if let Some(gpu) = self.gpu_cursor.as_mut() {
+                            gpu.invalidate_surface_views();
+                        }
                     }
                     if let Err(e) = self.copy_to_desktop_cache(&tex) {
                         return CaptureEvent::NeedReset(format!(
@@ -1073,6 +1096,19 @@ impl DxgiBackend {
         let desk_res: ID3D11Resource = desktop.cast()?;
         unsafe {
             self.context.CopyResource(&comp_res, &desk_res);
+        }
+
+        // Fast path: 100% GPU quad shader (zero CPU readback, zero Map(READ) stall).
+        if let Some(gpu) = self.gpu_cursor.as_mut() {
+            gpu.draw(
+                desktop,
+                composited,
+                self.width,
+                self.height,
+                self.cursor_pos.x,
+                self.cursor_pos.y,
+            )?;
+            return Ok(composited.clone());
         }
 
         let shape_type = self.cursor_shape_info.Type as i32;
@@ -1314,7 +1350,7 @@ fn create_bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> Result
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
