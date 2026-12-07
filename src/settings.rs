@@ -574,7 +574,7 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
     // Capture Backend
     create_static(hwnd, hinst, "Capture Backend", left_x, y + 3, label_w, 20, 0, font_ui, s);
     let cb_be = create_combo(hwnd, hinst, left_x + label_w, y, ctrl_w, combo_drop_h, IDC_BACKEND, font_ui, s);
-    combo_add(cb_be, "Auto (WGC Win11 / DXGI Win10)");
+    combo_add(cb_be, "Auto (DXGI -> WGC)");
     combo_add(cb_be, "WGC");
     combo_add(cb_be, "DXGI");
     combo_set_sel(

@@ -1338,15 +1338,17 @@ impl CaptureBackend {
     ) -> Result<Self> {
         match pref {
             CaptureBackendPref::Auto => {
-                match WgcBackend::new(device, target.hmonitor, capture_cursor, true) {
-                    Ok(wgc) => Ok(Self::Wgc(wgc)),
+                match DxgiBackend::new(device, context, &target.output, capture_cursor) {
+                    Ok(dxgi) => Ok(Self::Dxgi(dxgi)),
                     Err(e) => {
-                        log_info!("WGC unavailable ({e}); activating DXGI Desktop Duplication");
-                        Ok(Self::Dxgi(DxgiBackend::new(
+                        log_info!(
+                            "DXGI Desktop Duplication unavailable ({e}); falling back to WGC"
+                        );
+                        Ok(Self::Wgc(WgcBackend::new(
                             device,
-                            context,
-                            &target.output,
+                            target.hmonitor,
                             capture_cursor,
+                            false,
                         )?))
                     }
                 }
