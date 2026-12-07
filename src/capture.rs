@@ -18,8 +18,8 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
     QueryDisplayConfig,
 };
@@ -374,94 +374,106 @@ fn utf16_cstr_eq(a: &[u16], b: &[u16]) -> bool {
     a[..a_len] == b[..b_len]
 }
 
-/// Detect when a landscape monitor is running a non-native stretched fullscreen resolution
+/// Detect when a landscape monitor is running a non-native stretched resolution
 /// (e.g. 4:3 1280x960 or 1440x1080 stretched onto a 16:9 1920x1080 or 2560x1440 panel)
 /// and return the effective panel-aspect desktop dimensions so `VideoProcessorConverter`
 /// stretches the video output to match what the player sees on screen.
+///
+/// Works even when the Generic PnP Monitor driver is disabled in Device Manager (the common
+/// Valorant/CS2 "True Stretched" setup) via a 4-level fallback cascade:
+///   1. `DISPLAYCONFIG_TARGET_PREFERRED_MODE` (panel EDID when monitor driver is active)
+///   2. `targetVideoSignalInfo.activeSize` (physical GPU DP/HDMI output signal — survives disabled monitor driver)
+///   3. `ENUM_REGISTRY_SETTINGS` (Windows desktop resolution)
+///   4. 16:9 fallback for classic 4:3/5:4 stretched sources (`aspect < 1.55`) under display scaling
 fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option<(u32, u32)> {
     if src_w == 0 || src_h == 0 || src_w <= src_h {
         return None;
     }
 
+    let src_ar = src_w as f64 / src_h as f64;
+
+    // Query DisplayConfig for (1) panel preferred EDID mode and (2) active GPU signal mode.
+    let mut preferred_size: Option<(u32, u32)> = None;
+    let mut signal_size: Option<(u32, u32)> = None;
+
     let mut num_paths = 0u32;
     let mut num_modes = 0u32;
     if unsafe {
         GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
-    } != ERROR_SUCCESS
-        || num_paths == 0
+    } == ERROR_SUCCESS
+        && num_paths > 0
     {
-        return None;
-    }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        if unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        } == ERROR_SUCCESS
+        {
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
 
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut num_paths,
-            paths.as_mut_ptr(),
-            &mut num_modes,
-            modes.as_mut_ptr(),
-            None,
-        )
-    } != ERROR_SUCCESS
-    {
-        return None;
-    }
-    paths.truncate(num_paths as usize);
+            for path in &paths {
+                let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) }
+                    != ERROR_SUCCESS.0 as i32
+                    || !utf16_cstr_eq(&src_name.viewGdiDeviceName, gdi_name)
+                {
+                    continue;
+                }
 
-    let mut panel_size: Option<(u32, u32)> = None;
-    for path in &paths {
-        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
-            continue;
+                // Level 1: EDID preferred panel mode.
+                let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                        size: size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) }
+                    == ERROR_SUCCESS.0 as i32
+                    && pref.width > pref.height
+                {
+                    preferred_size = Some((pref.width, pref.height));
+                }
+
+                // Level 2: Active GPU physical output signal (`targetVideoSignalInfo.activeSize`).
+                let target_idx = unsafe { path.targetInfo.Anonymous.modeInfoIdx } as usize;
+                if let Some(m) = modes.get(target_idx)
+                    && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                {
+                    let active = unsafe { m.Anonymous.targetMode.targetVideoSignalInfo.activeSize };
+                    if active.cx > active.cy && active.cy > 0 {
+                        signal_size = Some((active.cx, active.cy));
+                    }
+                }
+                break;
+            }
         }
-        if !utf16_cstr_eq(&src_name.viewGdiDeviceName, gdi_name) {
-            continue;
-        }
-
-        let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
-                size: size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
-                adapterId: path.targetInfo.adapterId,
-                id: path.targetInfo.id,
-            },
-            ..Default::default()
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) } != ERROR_SUCCESS.0 as i32 {
-            continue;
-        }
-        if pref.width > 0 && pref.height > 0 {
-            panel_size = Some((pref.width, pref.height));
-            break;
-        }
     }
 
-    let (panel_w, panel_h) = panel_size?;
-    if panel_w <= panel_h {
-        return None;
-    }
-
-    let src_ar = src_w as f64 / src_h as f64;
-    let panel_ar = panel_w as f64 / panel_h as f64;
-    if (src_ar - panel_ar).abs() < 0.05 {
-        return None;
-    }
-
+    // Level 3: Registered Windows desktop resolution.
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    let (_desk_w, desk_h) = if unsafe {
+    let desktop_size = if unsafe {
         EnumDisplaySettingsW(
             PCWSTR(gdi_name.as_ptr()),
             ENUM_REGISTRY_SETTINGS,
@@ -469,16 +481,42 @@ fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option
         )
     }
     .as_bool()
-        && mode.dmPelsWidth > 0
+        && mode.dmPelsWidth > mode.dmPelsHeight
         && mode.dmPelsHeight > 0
     {
-        (mode.dmPelsWidth, mode.dmPelsHeight)
+        Some((mode.dmPelsWidth, mode.dmPelsHeight))
     } else {
-        (panel_w, panel_h)
+        None
     };
 
-    let stretched_h = (desk_h & !1).max(2);
-    let stretched_w = (((desk_h as u64 * panel_w as u64) / panel_h as u64) as u32 & !1).max(2);
+    // Pick the first candidate whose aspect ratio differs meaningfully from the captured source.
+    let panel_candidate = [preferred_size, signal_size, desktop_size]
+        .into_iter()
+        .flatten()
+        .find(|&(pw, ph)| {
+            let ar = pw as f64 / ph as f64;
+            (src_ar - ar).abs() >= 0.05
+        });
+
+    let (panel_w, panel_h, base_h) = if let Some((pw, ph)) = panel_candidate {
+        let base_h = desktop_size.map(|(_, dh)| dh).unwrap_or(ph);
+        // If desktop itself was switched to the 4:3 resolution (True Stretched desktop),
+        // prefer the physical panel/signal height (e.g. 1080/1440) when larger than src_h.
+        let eff_h = if base_h == src_h && ph > src_h { ph } else { base_h };
+        (pw, ph, eff_h)
+    } else if src_ar < 1.55 {
+        // Level 4: Classic 4:3 / 5:4 stretched source with display scaling & disabled monitor driver.
+        let eff_h = desktop_size.map(|(_, dh)| dh).unwrap_or(src_h).max(src_h);
+        (16u32, 9u32, eff_h)
+    } else {
+        return None;
+    };
+
+    let stretched_h = (base_h & !1).max(2);
+    let stretched_w = (((base_h as u64 * panel_w as u64) / panel_h as u64) as u32 & !1).max(2);
+    if stretched_w == src_w && stretched_h == src_h {
+        return None;
+    }
     Some((stretched_w, stretched_h))
 }
 
