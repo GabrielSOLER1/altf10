@@ -1,41 +1,50 @@
 //! Native Win32 system tray application, global hotkey handler, non-blocking replay saver,
+//! auto-pause (Lock/Sleep & Games Only mode), clipboard integration, update checker,
 //! and lifecycle owner for the capture pipeline and ring buffer.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     HICON, HMENU, IsWindow, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::clock::SECOND;
-use crate::config::Config;
+use crate::config::{Config, LanguagePref};
 use crate::pipeline::Pipeline;
 use crate::ring::RingBuffer;
 use crate::settings;
-use crate::util::{self, TrayIconState};
+use crate::util::{self, TrayIconState, UpdateCheckResult};
 
 pub const WINDOW_CLASS: PCWSTR = w!("altf10.TrayWindow");
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
@@ -43,6 +52,7 @@ pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_SAVE_DONE: u32 = WM_APP + 2;
 const WM_APPLY_CONFIG: u32 = WM_APP + 3;
+const WM_UPDATE_RESULT: u32 = WM_APP + 4;
 
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
@@ -54,15 +64,24 @@ const IDM_SAVE: usize = 2001;
 const IDM_PAUSE_RESUME: usize = 2002;
 const IDM_MUTE_MIC: usize = 2003;
 const IDM_OPEN_LAST_CLIP: usize = 2004;
+const IDM_COPY_LAST_CLIP: usize = 2009;
 const IDM_OPEN_FOLDER: usize = 2005;
 const IDM_SETTINGS: usize = 2006;
+const IDM_CHECK_UPDATES: usize = 2008;
 const IDM_QUIT: usize = 2007;
+
+/// Grace period before auto-pausing in Games Only mode (allows quick Alt+Tab without losing buffer).
+const GAMES_ONLY_GRACE_SECS: u64 = 15;
+
+/// Warn user when available free space on the output drive falls below 1 GiB.
+const LOW_DISK_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 
 enum SaveResult {
     Saved {
         path: PathBuf,
         duration_secs: u32,
         file_bytes: u64,
+        low_disk_free_bytes: Option<u64>,
     },
     Empty,
     Error(String),
@@ -85,7 +104,11 @@ struct AppState {
     cfg: Config,
     ring: Arc<Mutex<RingBuffer>>,
     pipeline: Option<Pipeline>,
-    paused: bool,
+    manual_paused: bool,
+    session_locked: bool,
+    system_suspended: bool,
+    games_only_paused: bool,
+    non_game_since: Option<Instant>,
     icon_active: HICON,
     icon_saving: HICON,
     icon_paused: HICON,
@@ -93,6 +116,7 @@ struct AppState {
     taskbar_created_msg: u32,
     hotkey_registered: bool,
     saving_in_progress: bool,
+    checking_updates: bool,
     flash_saving: bool,
     last_icon_state: TrayIconState,
     last_tooltip: String,
@@ -100,6 +124,17 @@ struct AppState {
 }
 
 impl AppState {
+    fn is_fr(&self) -> bool {
+        self.cfg.language == LanguagePref::Fr
+    }
+
+    fn is_effectively_paused(&self) -> bool {
+        self.manual_paused
+            || self.session_locked
+            || self.system_suspended
+            || self.games_only_paused
+    }
+
     fn icon_for(&self, state: TrayIconState) -> HICON {
         match state {
             TrayIconState::Active => self.icon_active,
@@ -163,6 +198,9 @@ pub fn run(first_run: bool) {
             return;
         };
 
+        // Subscribe to Windows Lock/Unlock session notifications (`C1`).
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
         let (cfg, loaded_default) = Config::load_or_default();
         if (first_run || loaded_default)
             && let Err(e) = cfg.save()
@@ -174,7 +212,16 @@ pub fn run(first_run: bool) {
             cfg.replay_seconds,
             cfg.ring_max_bytes(),
         )));
-        let pipeline = Pipeline::start(&cfg, Arc::clone(&ring));
+
+        // If Games Only mode is enabled at launch and no fullscreen game is active,
+        // start paused cleanly with 0% GPU until a fullscreen game takes focus.
+        let start_games_paused = cfg.games_only && !util::is_fullscreen_game_active();
+        let pipeline = if start_games_paused {
+            crate::log_info!("Games Only mode enabled — waiting for fullscreen game (0% GPU)");
+            None
+        } else {
+            Some(Pipeline::start(&cfg, Arc::clone(&ring)))
+        };
 
         let icon_active = util::create_tray_icon(TrayIconState::Active);
         let icon_saving = util::create_tray_icon(TrayIconState::Saving);
@@ -186,8 +233,12 @@ pub fn run(first_run: bool) {
             hwnd,
             cfg,
             ring,
-            pipeline: Some(pipeline),
-            paused: false,
+            pipeline,
+            manual_paused: false,
+            session_locked: false,
+            system_suspended: false,
+            games_only_paused: start_games_paused,
+            non_game_since: None,
             icon_active,
             icon_saving,
             icon_paused,
@@ -195,6 +246,7 @@ pub fn run(first_run: bool) {
             taskbar_created_msg,
             hotkey_registered: false,
             saving_in_progress: false,
+            checking_updates: false,
             flash_saving: false,
             last_icon_state: TrayIconState::Active,
             last_tooltip: String::new(),
@@ -208,14 +260,25 @@ pub fn run(first_run: bool) {
         if first_run {
             let hk = util::format_hotkey(state.cfg.hotkey_mods, state.cfg.hotkey_vk);
             let dur = util::format_duration_short(state.cfg.replay_seconds);
-            show_balloon(
-                hwnd,
-                "altf10 is running",
-                &format!(
-                    "Press {hk} anytime to save the last {dur}. Right-click the tray icon for Settings."
-                ),
-                NIIF_INFO,
-            );
+            if state.is_fr() {
+                show_balloon(
+                    hwnd,
+                    "altf10 est actif",
+                    &format!(
+                        "Appuyez sur {hk} pour enregistrer les {dur} dernières secondes. Clic droit sur l'icône pour les Paramètres."
+                    ),
+                    NIIF_INFO,
+                );
+            } else {
+                show_balloon(
+                    hwnd,
+                    "altf10 is running",
+                    &format!(
+                        "Press {hk} anytime to save the last {dur}. Right-click the tray icon for Settings."
+                    ),
+                    NIIF_INFO,
+                );
+            }
         }
 
         let ptr = Box::into_raw(state);
@@ -256,6 +319,52 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_WTSSESSION_CHANGE => {
+                if let Some(st) = ptr.as_mut() {
+                    match wparam.0 as u32 {
+                        WTS_SESSION_LOCK if !st.session_locked => {
+                            st.session_locked = true;
+                            crate::log_info!(
+                                "Windows session locked — pausing replay buffer (0% GPU)"
+                            );
+                            sync_pipeline_state(st);
+                            refresh_tray_status(st, true);
+                        }
+                        WTS_SESSION_UNLOCK if st.session_locked => {
+                            st.session_locked = false;
+                            st.non_game_since = None;
+                            crate::log_info!("Windows session unlocked");
+                            sync_pipeline_state(st);
+                            refresh_tray_status(st, true);
+                        }
+                        _ => {}
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_POWERBROADCAST => {
+                if let Some(st) = ptr.as_mut() {
+                    match wparam.0 as u32 {
+                        PBT_APMSUSPEND if !st.system_suspended => {
+                            st.system_suspended = true;
+                            crate::log_info!(
+                                "System suspending — pausing replay buffer cleanly"
+                            );
+                            sync_pipeline_state(st);
+                            refresh_tray_status(st, true);
+                        }
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND if st.system_suspended => {
+                            st.system_suspended = false;
+                            st.non_game_since = None;
+                            crate::log_info!("System resumed from sleep");
+                            sync_pipeline_state(st);
+                            refresh_tray_status(st, true);
+                        }
+                        _ => {}
+                    }
+                }
+                return LRESULT(1);
+            }
             WM_TRAY_ICON => {
                 let event = (lparam.0 & 0xFFFF) as u32;
                 if let Some(st) = ptr.as_mut() {
@@ -290,11 +399,13 @@ unsafe extern "system" fn tray_wnd_proc(
                                 util::reveal_file_in_explorer(&path);
                             }
                         }
+                        IDM_COPY_LAST_CLIP => copy_last_clip(st),
                         IDM_OPEN_FOLDER => {
                             let dir = util::resolve_output_dir(&st.cfg.output_dir);
                             util::open_folder(&dir);
                         }
                         IDM_SETTINGS => open_settings(st),
+                        IDM_CHECK_UPDATES => trigger_update_check(st),
                         IDM_QUIT => {
                             let _ = DestroyWindow(hwnd);
                         }
@@ -306,7 +417,10 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_TIMER => {
                 if let Some(st) = ptr.as_mut() {
                     match wparam.0 {
-                        TIMER_STATUS => refresh_tray_status(st, false),
+                        TIMER_STATUS => {
+                            tick_games_only(st);
+                            refresh_tray_status(st, false);
+                        }
                         TIMER_FLASH_RESET => {
                             let _ = KillTimer(Some(hwnd), TIMER_FLASH_RESET);
                             st.flash_saving = false;
@@ -337,9 +451,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_UPDATE_RESULT => {
+                let res_ptr = lparam.0 as *mut UpdateCheckResult;
+                if !res_ptr.is_null() {
+                    let result = Box::from_raw(res_ptr);
+                    if let Some(st) = ptr.as_mut() {
+                        handle_update_result(st, *result);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER_STATUS);
                 let _ = KillTimer(Some(hwnd), TIMER_FLASH_RESET);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 if let Some(st) = ptr.as_mut() {
                     if st.hotkey_registered {
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
@@ -367,8 +492,51 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+/// Reconcile the live `Pipeline` against all pause flags without ever clobbering `manual_paused`.
+fn sync_pipeline_state(st: &mut AppState) {
+    if st.is_effectively_paused() {
+        if st.pipeline.is_some() {
+            st.flash_saving = false;
+            if let Some(pipeline) = st.pipeline.take() {
+                pipeline.stop();
+            }
+            if let Ok(mut ring) = st.ring.lock() {
+                ring.clear_and_shrink();
+            }
+        }
+    } else if st.pipeline.is_none() {
+        st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+    }
+}
+
+/// Evaluate "Games Only" mode every 2 seconds with a 15-second Alt+Tab grace period (`C2`).
+fn tick_games_only(st: &mut AppState) {
+    if !st.cfg.games_only || st.manual_paused || st.session_locked || st.system_suspended {
+        st.non_game_since = None;
+        return;
+    }
+
+    if util::is_fullscreen_game_active() {
+        st.non_game_since = None;
+        if st.games_only_paused {
+            st.games_only_paused = false;
+            crate::log_info!("Fullscreen game active — resuming replay buffer");
+            sync_pipeline_state(st);
+        }
+    } else if !st.games_only_paused {
+        let since = *st.non_game_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= Duration::from_secs(GAMES_ONLY_GRACE_SECS) {
+            st.games_only_paused = true;
+            crate::log_info!(
+                "Desktop idle for {GAMES_ONLY_GRACE_SECS}s (Games Only) — pausing replay buffer (0% GPU)"
+            );
+            sync_pipeline_state(st);
+        }
+    }
+}
+
 unsafe fn add_tray_icon(st: &mut AppState) {
-    let initial_state = if st.paused {
+    let initial_state = if st.is_effectively_paused() {
         TrayIconState::Paused
     } else {
         TrayIconState::Active
@@ -382,8 +550,20 @@ unsafe fn add_tray_icon(st: &mut AppState) {
         hIcon: st.icon_for(initial_state),
         ..Default::default()
     };
-    let tip = if st.paused {
-        "altf10 — Paused (0% GPU)"
+    let tip = if st.games_only_paused {
+        if st.is_fr() {
+            "altf10 — En pause (mode Jeux, 0% GPU)"
+        } else {
+            "altf10 — Auto-paused (Games Only, 0% GPU)"
+        }
+    } else if st.is_effectively_paused() {
+        if st.is_fr() {
+            "altf10 — En pause (0% GPU)"
+        } else {
+            "altf10 — Paused (0% GPU)"
+        }
+    } else if st.is_fr() {
+        "altf10 — Démarrage..."
     } else {
         "altf10 — Starting..."
     };
@@ -447,14 +627,25 @@ unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
                 let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
                 crate::log_info!("Failed to register hotkey {hk}: {e}");
                 if notify_on_failure && st.cfg.show_notification {
-                    show_balloon(
-                        st.hwnd,
-                        "Hotkey unavailable",
-                        &format!(
-                            "Could not register {hk} (another app may use it). Change it in Settings."
-                        ),
-                        NIIF_ERROR,
-                    );
+                    if st.is_fr() {
+                        show_balloon(
+                            st.hwnd,
+                            "Raccourci indisponible",
+                            &format!(
+                                "Impossible d'enregistrer {hk} (utilisé par une autre application). Modifiez-le dans les Paramètres."
+                            ),
+                            NIIF_ERROR,
+                        );
+                    } else {
+                        show_balloon(
+                            st.hwnd,
+                            "Hotkey unavailable",
+                            &format!(
+                                "Could not register {hk} (another app may use it). Change it in Settings."
+                            ),
+                            NIIF_ERROR,
+                        );
+                    }
                 }
             }
         }
@@ -462,21 +653,16 @@ unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
 }
 
 unsafe fn toggle_pause(st: &mut AppState) {
-    if !st.paused {
-        st.paused = true;
-        st.flash_saving = false;
-        if let Some(pipeline) = st.pipeline.take() {
-            pipeline.stop();
-        }
-        if let Ok(mut ring) = st.ring.lock() {
-            ring.clear_and_shrink();
-        }
-        crate::log_info!("Replay buffer paused — GPU and buffer memory released");
+    if !st.manual_paused {
+        st.manual_paused = true;
+        crate::log_info!("Replay buffer paused manually — GPU and buffer memory released");
     } else {
-        st.paused = false;
-        st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
-        crate::log_info!("Replay buffer resumed");
+        st.manual_paused = false;
+        st.games_only_paused = false;
+        st.non_game_since = None;
+        crate::log_info!("Replay buffer resumed manually");
     }
+    sync_pipeline_state(st);
     unsafe {
         refresh_tray_status(st, true);
     }
@@ -502,6 +688,150 @@ unsafe fn toggle_mic_mute(st: &mut AppState) {
     }
 }
 
+unsafe fn copy_last_clip(st: &AppState) {
+    let Some(ref path) = st.last_saved_path else {
+        return;
+    };
+    let ok = util::copy_file_to_clipboard(path);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip.mp4");
+    unsafe {
+        if ok {
+            if st.is_fr() {
+                show_balloon(
+                    st.hwnd,
+                    "Clip copié",
+                    &format!("{fname} prêt à coller (Ctrl+V)"),
+                    NIIF_INFO | NIIF_NOSOUND,
+                );
+            } else {
+                show_balloon(
+                    st.hwnd,
+                    "Clip copied",
+                    &format!("{fname} ready to paste (Ctrl+V)"),
+                    NIIF_INFO | NIIF_NOSOUND,
+                );
+            }
+        } else if st.is_fr() {
+            show_balloon(
+                st.hwnd,
+                "Échec de la copie",
+                "Impossible de copier le fichier dans le presse-papiers.",
+                NIIF_ERROR,
+            );
+        } else {
+            show_balloon(
+                st.hwnd,
+                "Copy failed",
+                "Could not copy clip file to the Windows clipboard.",
+                NIIF_ERROR,
+            );
+        }
+    }
+}
+
+unsafe fn trigger_update_check(st: &mut AppState) {
+    if st.checking_updates {
+        return;
+    }
+    st.checking_updates = true;
+    let hwnd_raw = st.hwnd.0 as usize;
+
+    let res = thread::Builder::new()
+        .name("altf10-update".to_string())
+        .spawn(move || {
+            let outcome = util::check_for_updates();
+            let target = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(Some(target)).as_bool() {
+                    let raw = Box::into_raw(Box::new(outcome));
+                    if PostMessageW(
+                        Some(target),
+                        WM_UPDATE_RESULT,
+                        WPARAM(0),
+                        LPARAM(raw as isize),
+                    )
+                    .is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+        });
+
+    if let Err(e) = res {
+        st.checking_updates = false;
+        crate::log_info!("Failed to spawn update check thread: {e}");
+    }
+}
+
+unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
+    st.checking_updates = false;
+    unsafe {
+        match result {
+            UpdateCheckResult::UpToDate { current_sha } => {
+                crate::log_info!("Update check: up to date ({current_sha})");
+                if st.is_fr() {
+                    show_balloon(
+                        st.hwnd,
+                        "altf10 est à jour",
+                        &format!("Vous utilisez déjà la dernière version ({current_sha})."),
+                        NIIF_INFO | NIIF_NOSOUND,
+                    );
+                } else {
+                    show_balloon(
+                        st.hwnd,
+                        "altf10 is up to date",
+                        &format!("You are already running the latest build ({current_sha})."),
+                        NIIF_INFO | NIIF_NOSOUND,
+                    );
+                }
+            }
+            UpdateCheckResult::UpdateAvailable { latest_sha, url } => {
+                crate::log_info!("Update check: newer build {latest_sha} available at {url}");
+                util::open_url(&url);
+                if st.is_fr() {
+                    show_balloon(
+                        st.hwnd,
+                        "Mise à jour disponible",
+                        &format!(
+                            "Nouvelle version ({latest_sha}) disponible — page GitHub ouverte."
+                        ),
+                        NIIF_INFO,
+                    );
+                } else {
+                    show_balloon(
+                        st.hwnd,
+                        "Update available",
+                        &format!("Newer build ({latest_sha}) available — opened GitHub release page."),
+                        NIIF_INFO,
+                    );
+                }
+            }
+            UpdateCheckResult::Error(err) => {
+                crate::log_info!("Update check failed: {err}");
+                if st.is_fr() {
+                    show_balloon(
+                        st.hwnd,
+                        "Vérification impossible",
+                        &format!("Impossible de vérifier les mises à jour : {err}"),
+                        NIIF_ERROR,
+                    );
+                } else {
+                    show_balloon(
+                        st.hwnd,
+                        "Update check failed",
+                        &format!("Could not check for updates: {err}"),
+                        NIIF_ERROR,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn truncate_filename(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return name.to_string();
@@ -517,19 +847,31 @@ unsafe fn show_context_menu(st: &AppState) {
             return;
         };
         let _guard = OwnedMenu(hmenu);
+        let fr = st.is_fr();
 
         let dur = util::format_duration_short(st.cfg.replay_seconds);
         let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
-        let save_w = util::wide(&format!("Save replay ({dur}) — {hk}"));
-        let save_flags = if st.paused || st.saving_in_progress {
+        let save_label = if fr {
+            format!("Enregistrer le replay ({dur}) — {hk}")
+        } else {
+            format!("Save replay ({dur}) — {hk}")
+        };
+        let save_w = util::wide(&save_label);
+        let save_flags = if st.is_effectively_paused() || st.saving_in_progress {
             MF_STRING | MF_GRAYED
         } else {
             MF_STRING
         };
         let _ = AppendMenuW(hmenu, save_flags, IDM_SAVE, PCWSTR(save_w.as_ptr()));
 
-        let pause_label = if st.paused {
-            w!("Resume replay buffer")
+        let pause_label = if st.manual_paused {
+            if fr {
+                w!("Reprendre le replay buffer")
+            } else {
+                w!("Resume replay buffer")
+            }
+        } else if fr {
+            w!("Mettre en pause le replay buffer")
         } else {
             w!("Pause replay buffer")
         };
@@ -542,7 +884,12 @@ unsafe fn show_context_menu(st: &AppState) {
                 } else {
                     MF_UNCHECKED
                 };
-            let _ = AppendMenuW(hmenu, mic_flags, IDM_MUTE_MIC, w!("Mute mic in clips"));
+            let mic_label = if fr {
+                w!("Couper le micro dans les clips")
+            } else {
+                w!("Mute mic in clips")
+            };
+            let _ = AppendMenuW(hmenu, mic_flags, IDM_MUTE_MIC, mic_label);
         }
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -552,20 +899,58 @@ unsafe fn show_context_menu(st: &AppState) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("clip.mp4");
-            let short = truncate_filename(fname, 36);
-            let open_last_w = util::wide(&format!("Open last clip ({short})"));
+            let short = truncate_filename(fname, 34);
+            let open_last_label = if fr {
+                format!("Ouvrir le dernier clip ({short})")
+            } else {
+                format!("Open last clip ({short})")
+            };
+            let open_last_w = util::wide(&open_last_label);
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
                 IDM_OPEN_LAST_CLIP,
                 PCWSTR(open_last_w.as_ptr()),
             );
+
+            let copy_label = if fr {
+                w!("Copier le dernier clip")
+            } else {
+                w!("Copy last clip")
+            };
+            let _ = AppendMenuW(hmenu, MF_STRING, IDM_COPY_LAST_CLIP, copy_label);
         }
 
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FOLDER, w!("Open clips folder"));
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS, w!("Settings..."));
+        let folder_label = if fr {
+            w!("Ouvrir le dossier des clips")
+        } else {
+            w!("Open clips folder")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FOLDER, folder_label);
+
+        let settings_label = if fr {
+            w!("Paramètres...")
+        } else {
+            w!("Settings...")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS, settings_label);
+
+        let update_label = if fr {
+            w!("Vérifier les mises à jour...")
+        } else {
+            w!("Check for updates...")
+        };
+        let update_flags = if st.checking_updates {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(hmenu, update_flags, IDM_CHECK_UPDATES, update_label);
+
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_QUIT, w!("Quit"));
+
+        let quit_label = if fr { w!("Quitter") } else { w!("Quit") };
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_QUIT, quit_label);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -584,11 +969,32 @@ unsafe fn show_context_menu(st: &AppState) {
 }
 
 fn live_status_text(st: &AppState) -> String {
+    let fr = st.is_fr();
     let ram_mb = process_ram_mb();
-    if st.paused {
+    let ram_unit = if fr { "Mo RAM" } else { "MB RAM" };
+
+    if st.manual_paused {
         return match ram_mb {
-            Some(mb) => format!("⏸ Paused — GPU & buffer released • {mb} MB RAM"),
+            Some(mb) if fr => format!("⏸ En pause — GPU & buffer libérés • {mb} {ram_unit}"),
+            Some(mb) => format!("⏸ Paused — GPU & buffer released • {mb} {ram_unit}"),
+            None if fr => "⏸ En pause — GPU & buffer libérés".to_string(),
             None => "⏸ Paused — GPU & buffer released".to_string(),
+        };
+    }
+    if st.session_locked || st.system_suspended {
+        return match ram_mb {
+            Some(mb) if fr => format!("⏸ Pause auto (session verrouillée) • {mb} {ram_unit}"),
+            Some(mb) => format!("⏸ Auto-paused (session locked) • {mb} {ram_unit}"),
+            None if fr => "⏸ Pause auto (session verrouillée)".to_string(),
+            None => "⏸ Auto-paused (session locked)".to_string(),
+        };
+    }
+    if st.games_only_paused {
+        return match ram_mb {
+            Some(mb) if fr => format!("⏸ Pause auto (bureau — mode Jeux) • {mb} {ram_unit}"),
+            Some(mb) => format!("⏸ Auto-paused (desktop — Games Only) • {mb} {ram_unit}"),
+            None if fr => "⏸ Pause auto (bureau — mode Jeux)".to_string(),
+            None => "⏸ Auto-paused (desktop — Games Only)".to_string(),
         };
     }
 
@@ -617,11 +1023,16 @@ fn live_status_text(st: &AppState) -> String {
             .codec
             .or_else(|| fmt_opt.as_ref().map(|f| f.codec))
             .map(|c| c.as_str())
-            .unwrap_or("Video");
-        let encoder_tag = if status.backend.is_empty() {
-            codec.to_string()
+            .unwrap_or(if fr { "Vidéo" } else { "Video" });
+        let bit_tag = if status.ten_bit || fmt_opt.as_ref().is_some_and(|f| f.ten_bit) {
+            " 10-bit"
         } else {
-            format!("{codec}, {}", status.backend)
+            ""
+        };
+        let encoder_tag = if status.backend.is_empty() {
+            format!("{codec}{bit_tag}")
+        } else {
+            format!("{codec}{bit_tag}, {}", status.backend)
         };
         let geom = if let Some(fmt) = fmt_opt {
             format!("{}x{} @ {} fps", fmt.width, fmt.height, fmt.fps)
@@ -637,15 +1048,20 @@ fn live_status_text(st: &AppState) -> String {
             format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
         };
         let mic_tag = if st.cfg.record_mic && st.cfg.mic_muted {
-            " • Mic muted"
+            if fr { " • Micro coupé" } else { " • Mic muted" }
         } else {
             ""
         };
-        format!("● Active — {geom} ({encoder_tag}) • {dur_str} • {mem_mb} MB RAM{mic_tag}")
+        let active_word = if fr { "Actif" } else { "Active" };
+        format!(
+            "● {active_word} — {geom} ({encoder_tag}) • {dur_str} • {mem_mb} {ram_unit}{mic_tag}"
+        )
     } else if !status.message.is_empty() {
-        format!("● {} • {mem_mb} MB RAM", status.message)
+        format!("● {} • {mem_mb} {ram_unit}", status.message)
+    } else if fr {
+        format!("● Initialisation de la capture... • {mem_mb} {ram_unit}")
     } else {
-        format!("● Initializing capture pipeline... • {mem_mb} MB RAM")
+        format!("● Initializing capture pipeline... • {mem_mb} {ram_unit}")
     }
 }
 
@@ -653,10 +1069,16 @@ unsafe fn open_settings(st: &AppState) {
     let hwnd_raw = st.hwnd.0 as usize;
     let current = st.cfg.clone();
     let live_status = live_status_text(st);
+    let mic_level = st
+        .pipeline
+        .as_ref()
+        .map(Pipeline::mic_level_handle)
+        .unwrap_or_else(|| Arc::new(AtomicU32::new(0.0f32.to_bits())));
     settings::open_or_focus(
         st.hwnd,
         current,
         live_status,
+        mic_level,
         Box::new(move |new_cfg| {
             let target = HWND(hwnd_raw as *mut c_void);
             unsafe {
@@ -679,11 +1101,41 @@ unsafe fn open_settings(st: &AppState) {
 }
 
 unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
+    let fr = st.is_fr();
     let (tooltip, icon_state) = if st.saving_in_progress {
-        ("altf10 — Saving clip...".to_string(), TrayIconState::Saving)
-    } else if st.paused {
         (
-            "altf10 — Paused (0% GPU)".to_string(),
+            if fr {
+                "altf10 — Enregistrement du clip...".to_string()
+            } else {
+                "altf10 — Saving clip...".to_string()
+            },
+            TrayIconState::Saving,
+        )
+    } else if st.manual_paused {
+        (
+            if fr {
+                "altf10 — En pause (0% GPU)".to_string()
+            } else {
+                "altf10 — Paused (0% GPU)".to_string()
+            },
+            TrayIconState::Paused,
+        )
+    } else if st.session_locked || st.system_suspended {
+        (
+            if fr {
+                "altf10 — Verrouillé (0% GPU)".to_string()
+            } else {
+                "altf10 — Locked (0% GPU)".to_string()
+            },
+            TrayIconState::Paused,
+        )
+    } else if st.games_only_paused {
+        (
+            if fr {
+                "altf10 — Pause auto (bureau, 0% GPU)".to_string()
+            } else {
+                "altf10 — Auto-paused (desktop, 0% GPU)".to_string()
+            },
             TrayIconState::Paused,
         )
     } else {
@@ -700,9 +1152,13 @@ unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
             .unwrap_or((0, 0));
 
         let ram_mb = process_ram_mb().unwrap_or(ring_alloc_mb);
+        let ram_unit = if fr { "Mo RAM" } else { "MB RAM" };
 
         let tip = if status.active {
-            let codec = status.codec.map(|c| c.as_str()).unwrap_or("Video");
+            let codec = status
+                .codec
+                .map(|c| c.as_str())
+                .unwrap_or(if fr { "Vidéo" } else { "Video" });
             let target_dur = util::format_duration_short(st.cfg.replay_seconds);
             let dur_str = if buffered_secs + 2 >= st.cfg.replay_seconds {
                 target_dur
@@ -710,13 +1166,15 @@ unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
                 format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
             };
             let mic_tag = if st.cfg.record_mic && st.cfg.mic_muted {
-                " • Mic muted"
+                if fr { " • Micro coupé" } else { " • Mic muted" }
             } else {
                 ""
             };
-            format!("altf10 — {codec} • {dur_str} • {ram_mb} MB RAM{mic_tag}")
+            format!("altf10 — {codec} • {dur_str} • {ram_mb} {ram_unit}{mic_tag}")
         } else if !status.message.is_empty() {
             format!("altf10 — {}", status.message)
+        } else if fr {
+            "altf10 — Inactif".to_string()
         } else {
             "altf10 — Inactive".to_string()
         };
@@ -764,14 +1222,40 @@ fn process_ram_mb() -> Option<usize> {
 }
 
 unsafe fn trigger_save(st: &mut AppState) {
-    if st.paused {
+    let fr = st.is_fr();
+    if st.is_effectively_paused() {
         unsafe {
-            show_balloon(
-                st.hwnd,
-                "Replay buffer paused",
-                "Replay buffer is paused — resume from the tray icon to save clips",
-                NIIF_INFO | NIIF_NOSOUND,
-            );
+            if st.games_only_paused {
+                if fr {
+                    show_balloon(
+                        st.hwnd,
+                        "Pause auto (mode Jeux)",
+                        "Le replay buffer est en pause sur le bureau et reprend automatiquement en jeu plein écran.",
+                        NIIF_INFO | NIIF_NOSOUND,
+                    );
+                } else {
+                    show_balloon(
+                        st.hwnd,
+                        "Auto-paused (Games Only)",
+                        "Replay buffer is paused on desktop and resumes automatically in fullscreen games.",
+                        NIIF_INFO | NIIF_NOSOUND,
+                    );
+                }
+            } else if fr {
+                show_balloon(
+                    st.hwnd,
+                    "Replay buffer en pause",
+                    "Le replay buffer est en pause — reprenez-le depuis l'icône système pour enregistrer.",
+                    NIIF_INFO | NIIF_NOSOUND,
+                );
+            } else {
+                show_balloon(
+                    st.hwnd,
+                    "Replay buffer paused",
+                    "Replay buffer is paused — resume from the tray icon to save clips.",
+                    NIIF_INFO | NIIF_NOSOUND,
+                );
+            }
         }
         return;
     }
@@ -793,6 +1277,11 @@ unsafe fn trigger_save(st: &mut AppState) {
     let spawn_res = thread::Builder::new()
         .name("altf10-save".to_string())
         .spawn(move || {
+            // Lower worker priority (`C4`) so MP4 muxing & disk flush never cause frame-time spikes in games.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+
             let clip_opt = ring.lock().ok().and_then(|r| r.snapshot(replay_seconds));
             let result = match clip_opt {
                 None => SaveResult::Empty,
@@ -807,10 +1296,14 @@ unsafe fn trigger_save(st: &mut AppState) {
                         Ok(()) => {
                             let file_bytes =
                                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let check_dir = path.parent().unwrap_or(&path);
+                            let low_disk_free_bytes = util::free_disk_space_bytes(check_dir)
+                                .filter(|&b| b < LOW_DISK_THRESHOLD_BYTES);
                             SaveResult::Saved {
                                 path,
                                 duration_secs,
                                 file_bytes,
+                                low_disk_free_bytes,
                             }
                         }
                         Err(e) => SaveResult::Error(e.to_string()),
@@ -848,12 +1341,14 @@ unsafe fn trigger_save(st: &mut AppState) {
 
 unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
     st.saving_in_progress = false;
+    let fr = st.is_fr();
 
     match result {
         SaveResult::Saved {
             path,
             duration_secs,
             file_bytes,
+            low_disk_free_bytes,
         } => {
             let fname = path
                 .file_name()
@@ -862,29 +1357,66 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
                 .to_string();
             let dur = util::format_duration_short(duration_secs);
             let size_str = if file_bytes >= 1024 * 1024 {
-                format!("{} MB", (file_bytes + 524_288) / (1024 * 1024))
+                let mb = (file_bytes + 524_288) / (1024 * 1024);
+                if fr { format!("{mb} Mo") } else { format!("{mb} MB") }
             } else {
-                format!("{} KB", (file_bytes / 1024).max(1))
+                let kb = (file_bytes / 1024).max(1);
+                if fr { format!("{kb} Ko") } else { format!("{kb} KB") }
             };
-            crate::log_info!("Clip saved: {} ({dur}, {size_str})", path.display());
+
+            let copied = if st.cfg.copy_to_clipboard {
+                util::copy_file_to_clipboard(&path)
+            } else {
+                false
+            };
+
+            crate::log_info!(
+                "Clip saved: {} ({dur}, {size_str}{})",
+                path.display(),
+                if copied { ", copied to clipboard" } else { "" }
+            );
+            if let Some(free) = low_disk_free_bytes {
+                crate::log_info!(
+                    "Low disk space warning on output drive: {} MiB remaining",
+                    free / (1024 * 1024)
+                );
+            }
             st.last_saved_path = Some(path);
 
             if st.cfg.play_sound {
                 util::play_save_chime();
             }
-            if st.cfg.show_notification {
-                let flags = if st.cfg.play_sound {
-                    NIIF_INFO | NIIF_NOSOUND
+            if st.cfg.show_notification || low_disk_free_bytes.is_some() {
+                let base_flags = if low_disk_free_bytes.is_some() {
+                    NIIF_WARNING
                 } else {
                     NIIF_INFO
                 };
+                let flags = if st.cfg.play_sound {
+                    base_flags | NIIF_NOSOUND
+                } else {
+                    base_flags
+                };
+
+                let copied_tag = if copied {
+                    if fr { " • Copié (Ctrl+V)" } else { " • Copied (Ctrl+V)" }
+                } else {
+                    ""
+                };
+
+                let mut body = format!("{fname} ({dur}, {size_str}{copied_tag})");
+                if let Some(free) = low_disk_free_bytes {
+                    let free_mb = free / (1024 * 1024);
+                    if fr {
+                        body.push_str(&format!("\n⚠ Espace disque faible ({free_mb} Mo restants)"));
+                    } else {
+                        body.push_str(&format!("\n⚠ Low disk space ({free_mb} MB left)"));
+                    }
+                }
+
+                let title = if fr { "Clip enregistré" } else { "Clip saved" };
                 unsafe {
-                    show_balloon(
-                        st.hwnd,
-                        "Clip saved",
-                        &format!("{fname} ({dur}, {size_str})"),
-                        flags,
-                    );
+                    show_balloon(st.hwnd, title, &body, flags);
                 }
             }
             // Keep emerald flash briefly so the user gets visual feedback on the tray icon.
@@ -897,12 +1429,21 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
             crate::log_info!("Save skipped: replay buffer has no keyframes yet");
             if st.cfg.show_notification {
                 unsafe {
-                    show_balloon(
-                        st.hwnd,
-                        "Nothing to save yet",
-                        "Replay buffer is still warming up.",
-                        NIIF_INFO,
-                    );
+                    if fr {
+                        show_balloon(
+                            st.hwnd,
+                            "Rien à enregistrer",
+                            "Le replay buffer est encore en cours d'initialisation.",
+                            NIIF_INFO,
+                        );
+                    } else {
+                        show_balloon(
+                            st.hwnd,
+                            "Nothing to save yet",
+                            "Replay buffer is still warming up.",
+                            NIIF_INFO,
+                        );
+                    }
                 }
             }
             unsafe {
@@ -913,8 +1454,13 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
             st.flash_saving = false;
             crate::log_info!("Failed to save clip: {err}");
             if st.cfg.show_notification {
+                let title = if fr {
+                    "Échec de l'enregistrement"
+                } else {
+                    "Failed to save clip"
+                };
                 unsafe {
-                    show_balloon(st.hwnd, "Failed to save clip", &err, NIIF_ERROR);
+                    show_balloon(st.hwnd, title, &err, NIIF_ERROR);
                 }
             }
             unsafe {
@@ -938,6 +1484,7 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
         new_cfg.hotkey_mods != old_cfg.hotkey_mods || new_cfg.hotkey_vk != old_cfg.hotkey_vk;
     let pipeline_changed = pipeline_needs_restart(&old_cfg, &new_cfg);
     let mic_mute_changed = new_cfg.mic_muted != old_cfg.mic_muted;
+    let games_only_changed = new_cfg.games_only != old_cfg.games_only;
 
     st.cfg = new_cfg;
 
@@ -947,8 +1494,15 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
         }
     }
 
-    if !st.paused {
-        if pipeline_changed {
+    if games_only_changed {
+        st.non_game_since = None;
+        if !st.cfg.games_only {
+            st.games_only_paused = false;
+        }
+    }
+
+    if !st.is_effectively_paused() {
+        if pipeline_changed || st.pipeline.is_none() {
             crate::log_info!("Configuration changed; restarting capture pipeline");
             if let Some(old_pipeline) = st.pipeline.take() {
                 old_pipeline.stop();
@@ -959,6 +1513,8 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
         {
             pipeline.set_mic_muted(st.cfg.mic_muted);
         }
+    } else {
+        sync_pipeline_state(st);
     }
 
     unsafe {
@@ -977,6 +1533,8 @@ fn pipeline_needs_restart(old: &Config, new: &Config) -> bool {
         || old.quality_preset != new.quality_preset
         || old.quality_level != new.quality_level
         || old.gop_seconds != new.gop_seconds
+        || old.ten_bit != new.ten_bit
+        || old.keep_stretched != new.keep_stretched
         || old.capture_cursor != new.capture_cursor
         || old.idle_frame_skip != new.idle_frame_skip
         || old.capture_backend != new.capture_backend

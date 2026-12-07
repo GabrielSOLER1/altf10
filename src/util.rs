@@ -1,25 +1,41 @@
-//! Native Win32 utility helpers: paths, foreground app detection, autostart registry,
-//! procedural tray icon rendering, in-memory chime synthesis, theme detection, and shell actions.
+//! Native Win32 utility helpers: paths, smarter game detection, fullscreen game detection,
+//! clipboard file copy (`CF_HDROP`), disk space check, WinHTTP GitHub update checker,
+//! autostart registry, procedural tray icon rendering, in-memory chime synthesis,
+//! theme detection, and shell actions.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, HGDIOBJ,
+    DeleteObject, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts,
+};
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    GetDiskFreeSpaceExW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
@@ -33,15 +49,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+    DROPFILES, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, HICON,
-    ICONINFO, SW_SHOWNORMAL,
+    CreateIconIndirect, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, SW_SHOWNORMAL,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, ThemePref};
+
+/// Short 7-character git commit SHA embedded at compile time by `build.rs`.
+pub const BUILD_GIT_SHA: &str = env!("ALTF10_GIT_SHA");
+
+/// Public GitHub release page opened when a newer build is available.
+pub const RELEASE_PAGE_URL: &str = "https://github.com/gabbackx/altf10/releases/tag/latest";
+
+/// Result of checking GitHub Releases for a newer build of `altf10`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckResult {
+    UpToDate { current_sha: String },
+    UpdateAvailable { latest_sha: String, url: String },
+    Error(String),
+}
 
 /// RAII wrapper for a Win32 `HANDLE`.
 struct OwnedHandle(HANDLE);
@@ -77,6 +107,19 @@ impl Drop for OwnedGdiObj {
         if !self.0.is_invalid() {
             unsafe {
                 let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a WinHTTP `HINTERNET` handle (`*mut c_void`).
+struct OwnedWinHttp(*mut c_void);
+
+impl Drop for OwnedWinHttp {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
             }
         }
     }
@@ -147,48 +190,334 @@ pub fn resolve_output_dir(configured: &str) -> PathBuf {
     }
 }
 
+/// Query available free disk space in bytes for `dir` (or its nearest existing ancestor).
+pub fn free_disk_space_bytes(dir: &Path) -> Option<u64> {
+    let probe = dir
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .unwrap_or(dir);
+    let wide_dir = wide(&probe.to_string_lossy());
+    let mut free_avail = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide_dir.as_ptr()),
+            Some(&mut free_avail),
+            None,
+            None,
+        )
+        .ok()?;
+    }
+    Some(free_avail)
+}
+
+/// Copy a file path to the Windows clipboard as `CF_HDROP` so the user can press `Ctrl+V`
+/// directly into Discord, File Explorer, Slack, etc.
+pub fn copy_file_to_clipboard(path: &Path) -> bool {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = abs.to_string_lossy();
+    let clean_str = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw_str.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw_str.into_owned()
+    };
+
+    // Double-null-terminated UTF-16 string list required by `DROPFILES`.
+    let wide_list: Vec<u16> = clean_str
+        .encode_utf16()
+        .chain([0u16, 0u16])
+        .collect();
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let list_bytes = wide_list.len() * std::mem::size_of::<u16>();
+    let total_bytes = header_size + list_bytes;
+
+    unsafe {
+        let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) else {
+            return false;
+        };
+
+        let locked = GlobalLock(hglobal);
+        if locked.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return false;
+        }
+
+        let df = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT::default(),
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, locked as *mut u8, header_size);
+        std::ptr::copy_nonoverlapping(
+            wide_list.as_ptr() as *const u8,
+            (locked as *mut u8).add(header_size),
+            list_bytes,
+        );
+        let _ = GlobalUnlock(hglobal);
+
+        if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(Some(hglobal));
+            return false;
+        }
+
+        let _ = EmptyClipboard();
+        let set_ok = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0))).is_ok();
+        let _ = CloseClipboard();
+
+        // Free `hglobal` ONLY on failure; on success Windows owns the global memory block.
+        if !set_ok {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        set_ok
+    }
+}
+
+/// Return `true` when the active foreground window looks like an exclusive or borderless
+/// fullscreen game (covering >= 95% of its monitor and not a known desktop/browser/chat app).
+pub fn is_fullscreen_game_active() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+
+        if is_shell_window_class(hwnd) {
+            return false;
+        }
+
+        let Some(full_path) = window_process_image_path(hwnd) else {
+            return false;
+        };
+        let lower_stem = Path::new(&full_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if lower_stem.is_empty() || is_known_non_game_exe(&lower_stem) {
+            return false;
+        }
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_err() {
+            return false;
+        }
+
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+
+        let win_w = (win_rc.right - win_rc.left).max(0) as i64;
+        let win_h = (win_rc.bottom - win_rc.top).max(0) as i64;
+        let mon_w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as i64;
+        let mon_h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as i64;
+
+        win_w * 100 >= mon_w * 95 && win_h * 100 >= mon_h * 95
+    }
+}
+
+fn is_known_non_game_exe(lower_stem: &str) -> bool {
+    matches!(
+        lower_stem,
+        "explorer"
+            | "searchhost"
+            | "startmenuexperiencehost"
+            | "shellexperiencehost"
+            | "lockapp"
+            | "altf10"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "discord"
+            | "discordptb"
+            | "discordcanary"
+            | "slack"
+            | "teams"
+            | "ms-teams"
+            | "spotify"
+            | "code"
+            | "devenv"
+            | "windowsterminal"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "notepad"
+            | "vlc"
+            | "mpv"
+            | "obs64"
+            | "taskmgr"
+    )
+}
+
+unsafe fn is_shell_window_class(hwnd: HWND) -> bool {
+    unsafe {
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            return matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            );
+        }
+        false
+    }
+}
+
+unsafe fn window_process_image_path(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let _guard = OwnedHandle(handle);
+
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .ok()?;
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Curated clean display names for popular games whose exe stems or PE metadata are cryptic.
+fn known_game_name(lower_stem: &str) -> Option<&'static str> {
+    let name = match lower_stem {
+        "valorant-win64-shipping" | "valorant" => "VALORANT",
+        "cs2" => "Counter-Strike 2",
+        "league of legends" => "League of Legends",
+        "dota2" => "Dota 2",
+        "r5apex" | "r5apex_dx12" => "Apex Legends",
+        "fortniteclient-win64-shipping" => "Fortnite",
+        "overwatch" => "Overwatch 2",
+        "rocketleague" => "Rocket League",
+        "tslgame" => "PUBG",
+        "rainbowsix" | "rainbowsix_dx11" | "rainbowsix_vulkan" => "Rainbow Six Siege",
+        "escapefromtarkov" => "Escape from Tarkov",
+        "eldenring" => "Elden Ring",
+        "cyberpunk2077" => "Cyberpunk 2077",
+        "gta5" | "gta5_enhanced" => "GTA V",
+        "rustclient" => "Rust",
+        "marvel-win64-shipping" => "Marvel Rivals",
+        "deadbydaylight-win64-shipping" => "Dead by Daylight",
+        "cod" => "Call of Duty",
+        "minecraft.windows" => "Minecraft",
+        "bg3" | "bg3_dx11" => "Baldur's Gate 3",
+        "helldivers2" => "Helldivers 2",
+        "palworld-win64-shipping" => "Palworld",
+        "destiny2" => "Destiny 2",
+        "warframe.x64" => "Warframe",
+        "genshinimpact" => "Genshin Impact",
+        "starrail" => "Honkai Star Rail",
+        "zenlesszonezero" => "Zenless Zone Zero",
+        "worldofwarcraft" | "wow" | "wowclassic" => "World of Warcraft",
+        "ffxiv_dx11" => "Final Fantasy XIV",
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn is_generic_runtime(lower_stem: &str) -> bool {
+    matches!(
+        lower_stem,
+        "javaw"
+            | "java"
+            | "electron"
+            | "python"
+            | "pythonw"
+            | "nw"
+            | "retroarch"
+            | "dolphin"
+            | "ryujinx"
+            | "yuzu"
+            | "cemu"
+            | "pcsx2"
+    )
+}
+
+unsafe fn window_title_game_name(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut title_buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut title_buf);
+        if len <= 0 {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&title_buf[..len as usize]);
+        clean_window_title(&raw)
+    }
+}
+
+fn clean_window_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("minecraft") {
+        return Some("Minecraft".to_string());
+    }
+
+    // Split on common title separators (`" - "`, `" | "`, `" — "`).
+    let mut parts = trimmed
+        .split(" - ")
+        .flat_map(|p| p.split(" | "))
+        .flat_map(|p| p.split(" — "))
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    let first = parts.next()?;
+    let first_lower = first.to_ascii_lowercase();
+
+    // Emulators typically put their own name first (`"Dolphin 5.0 | Super Smash Bros. Melee"`).
+    let chosen = if matches!(
+        first_lower.split_whitespace().next().unwrap_or(""),
+        "retroarch" | "dolphin" | "ryujinx" | "yuzu" | "cemu" | "pcsx2"
+    ) {
+        parts.next().unwrap_or(first)
+    } else {
+        first
+    };
+
+    let cleaned = sanitize_folder_name(chosen);
+    if cleaned == "Bureau" {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 /// Detect the active game/application folder name and filename-safe slug at trigger time.
 /// Returns `("Bureau", "bureau")` when the user is on the Windows desktop or shell UI.
 pub fn foreground_app_folder_and_slug() -> (String, String) {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || is_shell_window_class(hwnd) {
             return ("Bureau".to_string(), "bureau".to_string());
         }
 
-        // Desktop / shell window classes -> always "Bureau".
-        let mut class_buf = [0u16; 128];
-        let class_len = GetClassNameW(hwnd, &mut class_buf);
-        if class_len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return ("Bureau".to_string(), "bureau".to_string());
-            }
-        }
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return ("Bureau".to_string(), "bureau".to_string());
-        }
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        let Some(full_path) = window_process_image_path(hwnd) else {
             return ("Bureau".to_string(), "bureau".to_string());
         };
-        let _guard = OwnedHandle(handle);
 
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-            .is_err()
-            || len == 0
-        {
-            return ("Bureau".to_string(), "bureau".to_string());
-        }
-
-        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
         let stem = Path::new(&full_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -207,11 +536,21 @@ pub fn foreground_app_folder_and_slug() -> (String, String) {
             return ("Bureau".to_string(), "bureau".to_string());
         }
 
-        // Prefer human-readable PE metadata (`ProductName` / `FileDescription`) when non-generic,
-        // falling back to a cleaned executable stem (stripping `-Win64-Shipping`, `_BE`, etc.).
-        let display = pe_display_name(&full_path)
-            .filter(|name| !is_generic_pe_name(name))
-            .unwrap_or_else(|| clean_exe_stem(stem));
+        // 1. Curated popular game lookup table.
+        let display = if let Some(known) = known_game_name(&lower_stem) {
+            known.to_string()
+        } else if is_generic_runtime(&lower_stem) {
+            // 2. Generic runtimes & emulators -> prefer cleaned foreground window title.
+            window_title_game_name(hwnd).unwrap_or_else(|| clean_exe_stem(stem))
+        } else if let Some(pe) =
+            pe_display_name(&full_path).filter(|name| !is_generic_pe_name(name))
+        {
+            // 3. Human-readable non-generic PE metadata (`ProductName` / `FileDescription`).
+            pe
+        } else {
+            // 4. Fallback to foreground window title, then cleaned exe stem.
+            window_title_game_name(hwnd).unwrap_or_else(|| clean_exe_stem(stem))
+        };
 
         let folder = sanitize_folder_name(&display);
         let slug = sanitize_slug(&folder);
@@ -295,6 +634,8 @@ fn is_generic_pe_name(name: &str) -> bool {
         || lower.contains("unreal engine")
         || lower.contains("unrealengine")
         || lower.contains("bootstrappackagedgame")
+        || lower.contains("openjdk")
+        || lower.contains("java(tm)")
         || lower == "unity"
         || lower == "unityplayer"
         || lower == "shipping"
@@ -433,6 +774,191 @@ pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
         }
     }
     first
+}
+
+/// Check GitHub Releases (`latest` tag) over native WinHTTP (zero external crates).
+/// Safe to invoke from a background thread; enforces 5-second timeouts and a 64 KiB read cap.
+pub fn check_for_updates() -> UpdateCheckResult {
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+
+    unsafe {
+        let session = OwnedWinHttp(WinHttpOpen(
+            w!("altf10"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return UpdateCheckResult::Error("WinHttpOpen failed".to_string());
+        }
+
+        let _ = WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000);
+
+        let conn = OwnedWinHttp(WinHttpConnect(session.0, w!("api.github.com"), 443, 0));
+        if conn.0.is_null() {
+            return UpdateCheckResult::Error("WinHttpConnect failed".to_string());
+        }
+
+        let req = OwnedWinHttp(WinHttpOpenRequest(
+            conn.0,
+            w!("GET"),
+            w!("/repos/gabbackx/altf10/releases/tags/latest"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return UpdateCheckResult::Error("WinHttpOpenRequest failed".to_string());
+        }
+
+        let headers = wide("Accept: application/vnd.github+json\r\n");
+        if WinHttpSendRequest(
+            req.0,
+            Some(&headers[..headers.len() - 1]),
+            None,
+            0,
+            0,
+            0,
+        )
+        .is_err()
+        {
+            return UpdateCheckResult::Error("Network request failed".to_string());
+        }
+
+        if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
+            return UpdateCheckResult::Error("No response from GitHub".to_string());
+        }
+
+        let mut status_code = 0u32;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && status_code != 200
+        {
+            return UpdateCheckResult::Error(format!("GitHub HTTP {status_code}"));
+        }
+
+        let mut body = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 4096];
+        while body.len() < MAX_BODY_BYTES {
+            let mut read = 0u32;
+            let to_read = (MAX_BODY_BYTES - body.len()).min(chunk.len()) as u32;
+            if WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, to_read, &mut read)
+                .is_err()
+            {
+                return UpdateCheckResult::Error("Failed to read response".to_string());
+            }
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+        }
+
+        let text = String::from_utf8_lossy(&body);
+        let Some(latest_sha) = extract_release_commit_sha(&text) else {
+            return UpdateCheckResult::Error("Release commit hash not found".to_string());
+        };
+        let url = extract_json_string(&text, "html_url")
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or_else(|| RELEASE_PAGE_URL.to_string());
+
+        if BUILD_GIT_SHA.eq_ignore_ascii_case("dev")
+            || !latest_sha.eq_ignore_ascii_case(BUILD_GIT_SHA)
+        {
+            UpdateCheckResult::UpdateAvailable { latest_sha, url }
+        } else {
+            UpdateCheckResult::UpToDate {
+                current_sha: BUILD_GIT_SHA.to_string(),
+            }
+        }
+    }
+}
+
+/// Extract the 7-char commit SHA from a GitHub Release JSON payload:
+/// prefers ``commit `XXXXXXX` `` inside `"body"`, then falls back to `"target_commitish"`.
+fn extract_release_commit_sha(json: &str) -> Option<String> {
+    if let Some(body) = extract_json_string(json, "body") {
+        let lower = body.to_ascii_lowercase();
+        if let Some(pos) = lower.find("commit `") {
+            let after = &body[pos + "commit `".len()..];
+            if let Some(end) = after.find('`') {
+                let candidate = after[..end].trim();
+                if candidate.len() >= 7
+                    && candidate[..7].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Some(candidate[..7].to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    if let Some(target) = extract_json_string(json, "target_commitish") {
+        let t = target.trim();
+        if t.len() >= 7 && t[..7].chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(t[..7].to_ascii_lowercase());
+        }
+    }
+
+    None
+}
+
+/// Minimal, zero-dependency JSON string field extractor for top-level GitHub API strings.
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        let rest = json[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_rest = after_colon.trim_start();
+            if let Some(after_quote) = val_rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = after_quote.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => return Some(out),
+                        '\\' => match chars.next() {
+                            Some('"') => out.push('"'),
+                            Some('\\') => out.push('\\'),
+                            Some('/') => out.push('/'),
+                            Some('n') => out.push('\n'),
+                            Some('r') => out.push('\r'),
+                            Some('t') => out.push('\t'),
+                            Some(other) => out.push(other),
+                            None => break,
+                        },
+                        other => out.push(other),
+                    }
+                }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+/// Open a URL in the user's default browser via `ShellExecuteW("open")`.
+pub fn open_url(url: &str) {
+    let url_w = wide(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Register or remove `altf10` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

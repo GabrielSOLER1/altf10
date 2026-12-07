@@ -244,7 +244,7 @@ impl RingBuffer {
 
     /// Set or update the active video format.
     ///
-    /// Clears existing buffered packets if codec, dimensions, or FPS changed.
+    /// Clears existing buffered packets if codec, dimensions, FPS, or bit depth changed.
     /// If only `extradata` was previously empty (or updated on the same stream format),
     /// updates `extradata` in place without discarding buffered footage.
     pub fn set_format(&mut self, format: VideoFormat) {
@@ -252,7 +252,8 @@ impl RingBuffer {
             let same_stream = existing.codec == format.codec
                 && existing.width == format.width
                 && existing.height == format.height
-                && existing.fps == format.fps;
+                && existing.fps == format.fps
+                && existing.ten_bit == format.ten_bit;
             if same_stream {
                 if !format.extradata.is_empty() {
                     existing.extradata = format.extradata;
@@ -598,6 +599,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            ten_bit: false,
             extradata,
         }
     }
@@ -791,6 +793,15 @@ mod tests {
         ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40, 0x01]));
         assert_eq!(ring.bytes_used(), 0);
         assert_eq!(ring.format().unwrap().codec, VideoCodec::Hevc);
+
+        // Changing ten_bit also clears buffered packets.
+        ring.push_video(make_pkt(1000, true, 2048, 2));
+        assert_eq!(ring.bytes_used(), 2048);
+        let mut ten_bit_fmt = sample_format(VideoCodec::Hevc, vec![0x40, 0x01]);
+        ten_bit_fmt.ten_bit = true;
+        ring.set_format(ten_bit_fmt);
+        assert_eq!(ring.bytes_used(), 0);
+        assert!(ring.format().unwrap().ten_bit);
     }
 
     #[test]

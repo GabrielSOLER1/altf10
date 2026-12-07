@@ -1,5 +1,5 @@
 //! Hardware video encoder backed by an asynchronous Media Foundation Hardware MFT
-//! (NVENC / AMD AMF / Intel Quick Sync) with zero-copy D3D11 NV12 surface input.
+//! (NVENC / AMD AMF / Intel Quick Sync) with zero-copy D3D11 NV12/P010 surface input.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -17,22 +17,24 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup, MFTEnum2, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
-    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
-    eAVEncH265VProfile_Main_420_8,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup, MFTEnum2,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION, MFSampleExtension_CleanPoint, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
+    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -54,6 +56,7 @@ pub struct EncoderParams {
     pub quality_preset: QualityPreset,
     pub quality_level: u32,
     pub gop_seconds: u32,
+    pub ten_bit: bool,
 }
 
 /// RAII guard pairing `MFStartup` with `MFShutdown`.
@@ -124,6 +127,7 @@ pub struct HardwareEncoder {
     activate: Option<IMFActivate>,
     reusable_output: Option<(IMFSample, IMFMediaBuffer)>,
     codec: VideoCodec,
+    ten_bit: bool,
     name: String,
     extradata: Vec<u8>,
     input_stream_id: u32,
@@ -151,7 +155,33 @@ impl HardwareEncoder {
         let mut last_err: Option<Error> = None;
 
         for &target_codec in codecs_to_try {
-            match Self::try_open_codec(device, adapter_luid, params, target_codec) {
+            let try_ten_bit =
+                params.ten_bit && matches!(target_codec, VideoCodec::Av1 | VideoCodec::Hevc);
+
+            if try_ten_bit {
+                match Self::try_open_codec(device, adapter_luid, params, target_codec, true) {
+                    Ok(enc) => {
+                        log_info!(
+                            "Hardware encoder ready: {} ({} 10-bit P010, {}x{} @ {} fps, {:?})",
+                            enc.name,
+                            enc.codec.as_str(),
+                            params.width,
+                            params.height,
+                            params.fps,
+                            params.rate_control
+                        );
+                        return Ok(enc);
+                    }
+                    Err(e) => {
+                        log_info!(
+                            "10-bit P010 unavailable for {}, falling back to 8-bit NV12 ({e})",
+                            target_codec.as_str()
+                        );
+                    }
+                }
+            }
+
+            match Self::try_open_codec(device, adapter_luid, params, target_codec, false) {
                 Ok(enc) => {
                     log_info!(
                         "Hardware encoder ready: {} ({}, {}x{} @ {} fps, {:?})",
@@ -182,6 +212,7 @@ impl HardwareEncoder {
         adapter_luid: LUID,
         params: &EncoderParams,
         codec: VideoCodec,
+        ten_bit: bool,
     ) -> Result<Self> {
         let mf_guard = MfGuard::new()?;
         let subtype = match codec {
@@ -189,8 +220,13 @@ impl HardwareEncoder {
             VideoCodec::Hevc => MFVideoFormat_HEVC,
             VideoCodec::H264 => MFVideoFormat_H264,
         };
+        let input_subtype = if ten_bit {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        };
 
-        let activates = enumerate_hw_mfts(adapter_luid, subtype)?;
+        let activates = enumerate_hw_mfts(adapter_luid, input_subtype, subtype)?;
         if activates.is_empty() {
             return Err(Error::from_hresult(E_FAIL));
         }
@@ -199,7 +235,15 @@ impl HardwareEncoder {
         for activate in activates {
             let friendly_name = read_friendly_name(&activate)
                 .unwrap_or_else(|| format!("Hardware {} Encoder", codec.as_str()));
-            match Self::init_activate(device, params, codec, subtype, &friendly_name, activate) {
+            match Self::init_activate(
+                device,
+                params,
+                codec,
+                subtype,
+                ten_bit,
+                &friendly_name,
+                activate,
+            ) {
                 Ok(mut enc) => {
                     // Replace the per-attempt guard cleanly (keep single refcount).
                     drop(mf_guard);
@@ -222,6 +266,7 @@ impl HardwareEncoder {
         params: &EncoderParams,
         codec: VideoCodec,
         subtype: GUID,
+        ten_bit: bool,
         friendly_name: &str,
         activate: IMFActivate,
     ) -> Result<Self> {
@@ -240,7 +285,7 @@ impl HardwareEncoder {
             let _ = unsafe { mft_attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
 
-        // Bind IMFDXGIDeviceManager so NV12 D3D11 textures stay 100% on GPU.
+        // Bind IMFDXGIDeviceManager so NV12/P010 D3D11 textures stay 100% on GPU.
         let mut reset_token = 0u32;
         let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
         unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt)? };
@@ -264,21 +309,21 @@ impl HardwareEncoder {
 
         // Configure output media type first (required by Media Foundation video encoders).
         let use_profile = !matches!(codec, VideoCodec::Av1);
-        let out_type = build_output_media_type(params, codec, subtype, use_profile)?;
+        let out_type = build_output_media_type(params, codec, subtype, use_profile, ten_bit)?;
         if let Err(first_err) = unsafe { transform.SetOutputType(output_stream_id, &out_type, 0) } {
             if use_profile {
                 log_info!(
                     "SetOutputType with explicit profile failed on '{friendly_name}' ({first_err}); retrying default profile"
                 );
-                let fallback_out = build_output_media_type(params, codec, subtype, false)?;
+                let fallback_out = build_output_media_type(params, codec, subtype, false, ten_bit)?;
                 unsafe { transform.SetOutputType(output_stream_id, &fallback_out, 0)? };
             } else {
                 return Err(first_err);
             }
         }
 
-        // Configure NV12 progressive input media type.
-        let in_type = build_input_media_type(params)?;
+        // Configure NV12 or P010 progressive input media type.
+        let in_type = build_input_media_type(params, ten_bit)?;
         unsafe { transform.SetInputType(input_stream_id, &in_type, 0)? };
 
         // Apply ICodecAPI rate-control / GOP / low-latency settings after media types are set
@@ -311,6 +356,7 @@ impl HardwareEncoder {
             activate: Some(activate),
             reusable_output: None,
             codec,
+            ten_bit,
             name: friendly_name.to_string(),
             extradata,
             input_stream_id,
@@ -324,6 +370,10 @@ impl HardwareEncoder {
 
     pub fn codec(&self) -> VideoCodec {
         self.codec
+    }
+
+    pub fn is_ten_bit(&self) -> bool {
+        self.ten_bit
     }
 
     pub fn name(&self) -> &str {
@@ -609,7 +659,11 @@ impl Drop for HardwareEncoder {
     }
 }
 
-fn enumerate_hw_mfts(adapter_luid: LUID, output_subtype: GUID) -> Result<Vec<IMFActivate>> {
+fn enumerate_hw_mfts(
+    adapter_luid: LUID,
+    input_subtype: GUID,
+    output_subtype: GUID,
+) -> Result<Vec<IMFActivate>> {
     let mut attrs_opt: Option<IMFAttributes> = None;
     unsafe { MFCreateAttributes(&mut attrs_opt, 1)? };
     let attrs = attrs_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
@@ -619,7 +673,7 @@ fn enumerate_hw_mfts(adapter_luid: LUID, output_subtype: GUID) -> Result<Vec<IMF
 
     let input_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
+        guidSubtype: input_subtype,
     };
     let output_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -681,11 +735,21 @@ fn read_friendly_name(activate: &IMFActivate) -> Option<String> {
     }
 }
 
+fn apply_bt709_vui_attributes(mt: &IMFMediaType) {
+    unsafe {
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+    }
+}
+
 fn build_output_media_type(
     params: &EncoderParams,
     codec: VideoCodec,
     subtype: GUID,
     with_profile: bool,
+    ten_bit: bool,
 ) -> Result<IMFMediaType> {
     let mt = unsafe { MFCreateMediaType()? };
     unsafe {
@@ -698,7 +762,11 @@ fn build_output_media_type(
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         if with_profile {
             let profile = match codec {
-                VideoCodec::Hevc => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+                VideoCodec::Hevc => Some(if ten_bit {
+                    eAVEncH265VProfile_Main_420_10.0 as u32
+                } else {
+                    eAVEncH265VProfile_Main_420_8.0 as u32
+                }),
                 VideoCodec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
                 VideoCodec::Av1 => None,
             };
@@ -707,20 +775,27 @@ fn build_output_media_type(
             }
         }
     }
+    apply_bt709_vui_attributes(&mt);
     Ok(mt)
 }
 
-fn build_input_media_type(params: &EncoderParams) -> Result<IMFMediaType> {
+fn build_input_media_type(params: &EncoderParams, ten_bit: bool) -> Result<IMFMediaType> {
     let mt = unsafe { MFCreateMediaType()? };
+    let subtype = if ten_bit {
+        MFVideoFormat_P010
+    } else {
+        MFVideoFormat_NV12
+    };
     unsafe {
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
         mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(params.width, params.height))?;
         mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(params.fps.max(1), 1))?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
     }
+    apply_bt709_vui_attributes(&mt);
     Ok(mt)
 }
 

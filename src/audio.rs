@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -16,8 +16,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
     EDataFlow, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
-    eRender,
+    IMMNotificationClient, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::MediaFoundation::{
@@ -200,6 +200,128 @@ impl Drop for CaptureThreadsGuard {
     }
 }
 
+struct MicLevelResetGuard<'a>(&'a AtomicU32);
+
+impl Drop for MicLevelResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hot Default Audio Device Tracking (`IMMNotificationClient`)
+// ---------------------------------------------------------------------------
+
+// Scoped module silences `dead_code` on the macro-generated `into_static` helper.
+#[allow(dead_code)]
+mod device_watcher {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
+        eCapture, eConsole, eMultimedia, eRender,
+    };
+    use windows::core::PCWSTR;
+
+    #[windows::core::implement(IMMNotificationClient)]
+    pub(super) struct DefaultDeviceWatcher {
+        pub(super) render_changed: Arc<AtomicBool>,
+        pub(super) capture_changed: Arc<AtomicBool>,
+    }
+
+    impl IMMNotificationClient_Impl for DefaultDeviceWatcher_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _dwnewstate: DEVICE_STATE,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            _pwstrdefaultdeviceid: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            if role == eConsole || role == eMultimedia {
+                if flow == eRender {
+                    self.render_changed.store(true, Ordering::SeqCst);
+                } else if flow == eCapture {
+                    self.capture_changed.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _pwstrdeviceid: &PCWSTR,
+            _key: &PROPERTYKEY,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+use device_watcher::DefaultDeviceWatcher;
+
+struct DeviceWatcherGuard {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl DeviceWatcherGuard {
+    fn register(
+        render_changed: Arc<AtomicBool>,
+        capture_changed: Arc<AtomicBool>,
+    ) -> windows::core::Result<Self> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let client: IMMNotificationClient = DefaultDeviceWatcher {
+            render_changed,
+            capture_changed,
+        }
+        .into();
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
+        Ok(Self { enumerator, client })
+    }
+}
+
+impl Drop for DeviceWatcherGuard {
+    fn drop(&mut self) {
+        let _ = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.client)
+        };
+    }
+}
+
+fn device_id_string(dev: &IMMDevice) -> Option<String> {
+    let id_pwstr = unsafe { dev.GetId() }.ok()?;
+    let _id_guard = CoTaskMemGuard(id_pwstr.0);
+    let id = unsafe { id_pwstr.to_string() }.ok()?;
+    (!id.is_empty()).then_some(id)
+}
+
+fn default_endpoint_id(is_loopback: bool) -> Option<String> {
+    let flow = if is_loopback { eRender } else { eCapture };
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.ok()?;
+    device_id_string(&dev)
+}
+
 // ---------------------------------------------------------------------------
 // Public Device Enumeration API
 // ---------------------------------------------------------------------------
@@ -240,14 +362,9 @@ fn list_devices(flow: EDataFlow) -> Vec<AudioDeviceInfo> {
             continue;
         };
 
-        let Ok(id_pwstr) = (unsafe { dev.GetId() }) else {
+        let Some(id) = device_id_string(&dev) else {
             continue;
         };
-        let _id_guard = CoTaskMemGuard(id_pwstr.0);
-        let id = unsafe { id_pwstr.to_string() }.unwrap_or_default();
-        if id.is_empty() {
-            continue;
-        }
 
         let name = unsafe { dev.OpenPropertyStore(STGM_READ) }
             .and_then(|store| unsafe { store.GetValue(&PKEY_Device_FriendlyName) })
@@ -658,6 +775,7 @@ struct CaptureSession {
     format: WaveFormatInfo,
     event: Option<EventHandle>,
     wait_ms: u32,
+    active_device_id: String,
 }
 
 fn open_device(
@@ -690,6 +808,7 @@ fn open_capture_session(is_loopback: bool, device_id: &str) -> Result<CaptureSes
 
     let device = open_device(&enumerator, is_loopback, device_id)
         .map_err(|e| format!("open_device: {e}"))?;
+    let active_device_id = device_id_string(&device).unwrap_or_default();
 
     let mut client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("Activate(IAudioClient): {e}"))?;
@@ -760,12 +879,16 @@ fn open_capture_session(is_loopback: bool, device_id: &str) -> Result<CaptureSes
         format,
         event: event_handle,
         wait_ms,
+        active_device_id,
     })
 }
 
-fn interruptible_sleep(stop: &AtomicBool, total_ms: u64) {
+fn interruptible_sleep(stop: &AtomicBool, wake_on: Option<&AtomicBool>, total_ms: u64) {
     let mut remaining = total_ms;
     while remaining > 0 && !stop.load(Ordering::Relaxed) {
+        if wake_on.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            break;
+        }
         let step = remaining.min(50);
         thread::sleep(Duration::from_millis(step));
         remaining -= step;
@@ -777,6 +900,7 @@ fn capture_thread_main(
     device_id: String,
     source_buf: Arc<Mutex<SourceBuffer>>,
     stop: Arc<AtomicBool>,
+    device_changed: Option<Arc<AtomicBool>>,
 ) {
     let label = if is_loopback { "system" } else { "mic" };
     let Ok(_com) = ComGuard::new() else {
@@ -788,6 +912,10 @@ fn capture_thread_main(
     let mut resampled_scratch: Vec<f32> = Vec::with_capacity(4096);
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(ref changed) = device_changed {
+            changed.store(false, Ordering::SeqCst);
+        }
+
         let session = match open_capture_session(is_loopback, &device_id) {
             Ok(s) => {
                 log_info!(
@@ -801,7 +929,7 @@ fn capture_thread_main(
             }
             Err(err) => {
                 log_info!("audio({label}): open failed ({err}), retrying");
-                interruptible_sleep(&stop, 500);
+                interruptible_sleep(&stop, device_changed.as_deref(), 500);
                 continue;
             }
         };
@@ -822,6 +950,23 @@ fn capture_thread_main(
 
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+
+            // Hot default device tracking: only active when user chose "Default device".
+            // Leave the ring buffer untouched and immediately reopen the new default endpoint.
+            if let Some(ref changed) = device_changed
+                && changed.swap(false, Ordering::SeqCst)
+            {
+                let new_default = default_endpoint_id(is_loopback);
+                let same_device = !session.active_device_id.is_empty()
+                    && new_default.as_deref() == Some(session.active_device_id.as_str());
+                if !same_device {
+                    log_info!(
+                        "audio: default {} device changed — switching cleanly",
+                        if is_loopback { "output" } else { "input" }
+                    );
+                    break;
+                }
             }
 
             loop {
@@ -920,7 +1065,7 @@ fn capture_thread_main(
 
         drop(session);
         if invalidated && !stop.load(Ordering::Relaxed) {
-            interruptible_sleep(&stop, 250);
+            interruptible_sleep(&stop, device_changed.as_deref(), 250);
         }
     }
 }
@@ -1234,6 +1379,32 @@ fn convert_f32_frame_to_i16(src: &[f32; AAC_FRAME_FLOATS], dst: &mut [i16; AAC_F
     }
 }
 
+/// Compute smoothed perceptual microphone level in `[0.0, 1.0]` (`-54 dB .. 0 dB`).
+/// Instant attack with smooth `0.78` release decay per 21.3 ms AAC frame.
+fn compute_mic_vu_level(frame: &[f32; AAC_FRAME_FLOATS], prev_smoothed: f32) -> f32 {
+    const MIN_DB: f32 = -54.0;
+    const RELEASE_DECAY: f32 = 0.78;
+
+    let mut sum_sq = 0.0f32;
+    for &s in frame {
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / (AAC_FRAME_FLOATS as f32)).sqrt();
+    let normalized = if rms.is_finite() && rms > 1e-6 {
+        let db = 20.0 * rms.log10();
+        ((db - MIN_DB) / (-MIN_DB)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    if normalized >= prev_smoothed {
+        normalized
+    } else {
+        let decayed = (prev_smoothed * RELEASE_DECAY).max(normalized);
+        if decayed < 0.002 { 0.0 } else { decayed }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main Audio Pipeline Entry Point (Mixer + Per-Track AAC Encoders)
 // ---------------------------------------------------------------------------
@@ -1246,17 +1417,21 @@ enum TrackRole {
 }
 
 /// Run the WASAPI capture threads, QPC-synchronized mixer, and AAC-LC encoders until `stop` is set.
+/// Audio threads intentionally stay at default `NORMAL` priority for glitch-free real-time capture.
 pub fn run(
     cfg: AudioCaptureConfig,
     ring: Arc<Mutex<RingBuffer>>,
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
 ) {
+    let _mic_level_guard = MicLevelResetGuard(&mic_level);
+
     if !cfg.record_system && !cfg.record_mic {
         return;
     }
 
-    // Declaration order guarantees encoders drop before MFShutdown and CoUninitialize.
+    // Declaration order guarantees capture threads, watcher, and encoders drop before MFShutdown and CoUninitialize.
     let _com = match ComGuard::new() {
         Ok(g) => g,
         Err(e) => {
@@ -1294,6 +1469,25 @@ pub fn run(
         }
     }
 
+    let watch_render = cfg.record_system && cfg.system_device_id.is_empty();
+    let watch_capture = cfg.record_mic && cfg.mic_device_id.is_empty();
+    let render_changed = Arc::new(AtomicBool::new(false));
+    let capture_changed = Arc::new(AtomicBool::new(false));
+    let _device_watcher = if watch_render || watch_capture {
+        match DeviceWatcherGuard::register(
+            Arc::clone(&render_changed),
+            Arc::clone(&capture_changed),
+        ) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                log_info!("audio: failed to register default device watcher ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut origin_pts = clock::now() - MIX_DELAY_TICKS;
     let mut mix_sample_cursor: i64 = 0;
 
@@ -1312,11 +1506,12 @@ pub fn run(
 
     if let Some(ref buf) = sys_buf {
         let dev_id = cfg.system_device_id.clone();
+        let changed = watch_render.then(|| Arc::clone(&render_changed));
         let buf = Arc::clone(buf);
         let thread_stop = Arc::clone(&local_stop);
         if let Ok(handle) = thread::Builder::new()
             .name("altf10-wasapi-sys".to_string())
-            .spawn(move || capture_thread_main(true, dev_id, buf, thread_stop))
+            .spawn(move || capture_thread_main(true, dev_id, buf, thread_stop, changed))
         {
             thread_guard.handles.push(handle);
         }
@@ -1324,17 +1519,19 @@ pub fn run(
 
     if let Some(ref buf) = mic_buf {
         let dev_id = cfg.mic_device_id.clone();
+        let changed = watch_capture.then(|| Arc::clone(&capture_changed));
         let buf = Arc::clone(buf);
         let thread_stop = Arc::clone(&local_stop);
         if let Ok(handle) = thread::Builder::new()
             .name("altf10-wasapi-mic".to_string())
-            .spawn(move || capture_thread_main(false, dev_id, buf, thread_stop))
+            .spawn(move || capture_thread_main(false, dev_id, buf, thread_stop, changed))
         {
             thread_guard.handles.push(handle);
         }
     }
 
     let mic_gain = cfg.mic_volume as f32 / 100.0;
+    let mut mic_meter_smoothed = 0.0f32;
     let mut sys_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut mic_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut mix_frame = [0.0f32; AAC_FRAME_FLOATS];
@@ -1398,6 +1595,15 @@ pub fn run(
                 mic_frame.fill(0.0);
             }
 
+            // Zero-cost live microphone VU meter updated once per 21.3 ms AAC frame.
+            if !cfg.record_mic || is_mic_muted {
+                mic_meter_smoothed = 0.0;
+                mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+            } else {
+                mic_meter_smoothed = compute_mic_vu_level(&mic_frame, mic_meter_smoothed);
+                mic_level.store(mic_meter_smoothed.to_bits(), Ordering::Relaxed);
+            }
+
             // Build Track 0 (full mix with smooth tanh soft clipping above 0.9).
             match (cfg.record_system, cfg.record_mic) {
                 (true, true) => {
@@ -1455,6 +1661,7 @@ pub fn run(
         thread::sleep(Duration::from_millis(sleep_ms));
     }
 
-    // Explicitly stop and join capture threads before dropping encoders, MF, and COM.
+    // Explicitly stop and join capture threads before dropping watcher, encoders, MF, and COM.
     drop(thread_guard);
+    drop(_device_watcher);
 }

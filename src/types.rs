@@ -33,6 +33,8 @@ pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// True when encoded in 10-bit (P010 / Main10 / AV1 10-bit).
+    pub ten_bit: bool,
     /// Optional codec parameter sets extracted from the stream or encoder.
     /// For H.264: Annex-B SPS + PPS. For HEVC: Annex-B VPS + SPS + PPS.
     /// For AV1: Sequence Header OBU (or av1C bytes).
@@ -148,6 +150,10 @@ pub struct VideoCaptureConfig {
     pub quality_level: u32,
     /// Keyframe interval in seconds (default 2).
     pub gop_seconds: u32,
+    /// Prefer 10-bit P010 input & Main10/AV1-10bit encoding (graceful fallback to 8-bit NV12).
+    pub ten_bit: bool,
+    /// Keep stretched fullscreen resolutions (e.g. 4:3 stretched on 16:9 panel) stretched at native aspect ratio.
+    pub keep_stretched: bool,
     pub capture_cursor: bool,
     /// Skip re-encoding identical frames when desktop is idle (VFR).
     pub idle_frame_skip: bool,
@@ -211,6 +217,7 @@ pub struct PipelineStatus {
     pub backend: String,
     pub encoder_name: String,
     pub codec: Option<VideoCodec>,
+    pub ten_bit: bool,
     pub message: String,
 }
 
@@ -222,6 +229,7 @@ impl Default for PipelineStatus {
             backend: String::new(),
             encoder_name: String::new(),
             codec: None,
+            ten_bit: false,
             message: "Starting...".to_string(),
         }
     }

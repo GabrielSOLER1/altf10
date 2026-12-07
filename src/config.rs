@@ -150,6 +150,28 @@ impl ThemePref {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanguagePref {
+    Fr,
+    En,
+}
+
+impl LanguagePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fr => "fr",
+            Self::En => "en",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" => Self::En,
+            _ => Self::Fr,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Replay buffer duration in seconds (default: 150s = 2m30).
@@ -169,9 +191,15 @@ pub struct Config {
     pub quality_level: u32,
     /// Keyframe interval in seconds (1..=5, default 2).
     pub gop_seconds: u32,
+    /// Optional 10-bit P010 encoding for AV1 / HEVC Main10 (default false for max compatibility).
+    pub ten_bit: bool,
+    /// Keep stretched 4:3/custom fullscreen resolutions stretched to native panel aspect ratio.
+    pub keep_stretched: bool,
     pub capture_cursor: bool,
     pub idle_frame_skip: bool,
     pub capture_backend: CaptureBackendPref,
+    /// Auto-pause replay buffer on desktop (after 15s grace period) and resume in fullscreen games.
+    pub games_only: bool,
     pub record_system_audio: bool,
     pub system_audio_device: String,
     pub record_mic: bool,
@@ -181,9 +209,12 @@ pub struct Config {
     pub separate_audio_tracks: bool,
     pub output_dir: String,
     pub sort_by_game_folder: bool,
+    /// Automatically copy saved clip file to Windows clipboard (`CF_HDROP`, default false).
+    pub copy_to_clipboard: bool,
     pub play_sound: bool,
     pub show_notification: bool,
     pub theme: ThemePref,
+    pub language: LanguagePref,
     pub autostart: bool,
 }
 
@@ -202,9 +233,12 @@ impl Default for Config {
             quality_preset: QualityPreset::Balanced,
             quality_level: 75,
             gop_seconds: 2,
+            ten_bit: false,
+            keep_stretched: true,
             capture_cursor: true,
             idle_frame_skip: true,
             capture_backend: CaptureBackendPref::Auto,
+            games_only: false,
             record_system_audio: true,
             system_audio_device: String::new(),
             record_mic: true,
@@ -214,9 +248,11 @@ impl Default for Config {
             separate_audio_tracks: true,
             output_dir: String::new(),
             sort_by_game_folder: true,
+            copy_to_clipboard: false,
             play_sound: true,
             show_notification: true,
             theme: ThemePref::System,
+            language: LanguagePref::Fr,
             autostart: false,
         }
     }
@@ -275,6 +311,8 @@ impl Config {
             quality_preset: self.quality_preset,
             quality_level: self.quality_level.clamp(1, 100),
             gop_seconds: self.gop_seconds.clamp(1, 5),
+            ten_bit: self.ten_bit,
+            keep_stretched: self.keep_stretched,
             capture_cursor: self.capture_cursor,
             idle_frame_skip: self.idle_frame_skip,
             backend: self.capture_backend,
@@ -324,9 +362,12 @@ impl Config {
         out.push_str(&format!("quality_preset = \"{}\"\n", self.quality_preset.as_str()));
         out.push_str(&format!("quality_level = {}\n", self.quality_level));
         out.push_str(&format!("gop_seconds = {}\n", self.gop_seconds));
+        out.push_str(&format!("ten_bit = {}\n", self.ten_bit));
+        out.push_str(&format!("keep_stretched = {}\n", self.keep_stretched));
         out.push_str(&format!("capture_cursor = {}\n", self.capture_cursor));
         out.push_str(&format!("idle_frame_skip = {}\n", self.idle_frame_skip));
         out.push_str(&format!("capture_backend = \"{}\"\n", self.capture_backend.as_str()));
+        out.push_str(&format!("games_only = {}\n", self.games_only));
         out.push_str(&format!("record_system_audio = {}\n", self.record_system_audio));
         out.push_str(&format!("system_audio_device = \"{}\"\n", escape_toml(&self.system_audio_device)));
         out.push_str(&format!("record_mic = {}\n", self.record_mic));
@@ -336,9 +377,11 @@ impl Config {
         out.push_str(&format!("separate_audio_tracks = {}\n", self.separate_audio_tracks));
         out.push_str(&format!("output_dir = \"{}\"\n", escape_toml(&self.output_dir)));
         out.push_str(&format!("sort_by_game_folder = {}\n", self.sort_by_game_folder));
+        out.push_str(&format!("copy_to_clipboard = {}\n", self.copy_to_clipboard));
         out.push_str(&format!("play_sound = {}\n", self.play_sound));
         out.push_str(&format!("show_notification = {}\n", self.show_notification));
         out.push_str(&format!("theme = \"{}\"\n", self.theme.as_str()));
+        out.push_str(&format!("language = \"{}\"\n", self.language.as_str()));
         out.push_str(&format!("autostart = {}\n", self.autostart));
         out
     }
@@ -403,6 +446,16 @@ impl Config {
                         cfg.gop_seconds = n.clamp(1, 5);
                     }
                 }
+                "ten_bit" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.ten_bit = b;
+                    }
+                }
+                "keep_stretched" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.keep_stretched = b;
+                    }
+                }
                 "capture_cursor" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.capture_cursor = b;
@@ -414,6 +467,11 @@ impl Config {
                     }
                 }
                 "capture_backend" => cfg.capture_backend = CaptureBackendPref::parse(&unquote_toml(val)),
+                "games_only" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.games_only = b;
+                    }
+                }
                 "record_system_audio" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.record_system_audio = b;
@@ -447,6 +505,11 @@ impl Config {
                         cfg.sort_by_game_folder = b;
                     }
                 }
+                "copy_to_clipboard" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.copy_to_clipboard = b;
+                    }
+                }
                 "play_sound" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.play_sound = b;
@@ -458,6 +521,7 @@ impl Config {
                     }
                 }
                 "theme" => cfg.theme = ThemePref::parse(&unquote_toml(val)),
+                "language" => cfg.language = LanguagePref::parse(&unquote_toml(val)),
                 "autostart" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.autostart = b;
@@ -555,9 +619,12 @@ mod tests {
             quality_preset: QualityPreset::Quality,
             quality_level: 82,
             gop_seconds: 3,
+            ten_bit: true,
+            keep_stretched: false,
             capture_cursor: false,
             idle_frame_skip: true,
             capture_backend: CaptureBackendPref::Wgc,
+            games_only: true,
             record_system_audio: true,
             system_audio_device: r"Speakers (USB\Audio)".to_string(),
             record_mic: true,
@@ -567,9 +634,11 @@ mod tests {
             separate_audio_tracks: true,
             output_dir: r"D:\Clips\altf10".to_string(),
             sort_by_game_folder: false,
+            copy_to_clipboard: true,
             play_sound: false,
             show_notification: true,
             theme: ThemePref::Dark,
+            language: LanguagePref::En,
             autostart: true,
         };
 

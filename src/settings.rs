@@ -1,22 +1,25 @@
-//! On-demand native Win32 Settings window with Windows 11 dark mode polish.
-//! Zero RAM in background: the window, controls, GDI fonts, and brushes are created only when
-//! opened and completely destroyed in `WM_NCDESTROY` upon Save, Cancel, or Close.
+//! On-demand native Win32 4-tab bilingual (FR / EN) Settings window with Windows 11 Dark Mode
+//! polish and a real-time 20 Hz microphone VU meter.
+//! Zero RAM in background: the window, controls, timer, GDI fonts, and brushes are created only
+//! when opened and completely destroyed in `WM_DESTROY` / `WM_NCDESTROY`.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DeleteObject, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-    FillRect, GetDC, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, OPAQUE, OUT_DEFAULT_PRECIS,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SetBkColor, SetBkMode,
-    SetTextColor, TEXTMETRICW, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    EndPaint, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC,
+    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
 };
@@ -29,86 +32,206 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CallWindowProcW,
-    CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyIcon, DestroyWindow, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent,
-    GetWindowLongPtrW, GetWindowTextW, HICON, HMENU, IDC_ARROW, IsWindow, LoadCursorW,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WM_SETICON, WM_SYSKEYDOWN, WNDCLASSEXW,
-    WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
+    DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
+    GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowTextW, HICON, HMENU,
+    IDC_ARROW, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::config::{
-    CaptureBackendPref, Config, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, QualityPreset,
-    RateControlMode, ThemePref, VK_F10, VideoCodecPref,
+    CaptureBackendPref, Config, LanguagePref, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    QualityPreset, RateControlMode, ThemePref, VK_F10, VideoCodecPref,
 };
 use crate::types::{AudioDeviceInfo, MonitorInfo};
-use crate::util::{self, TrayIconState};
+use crate::util::{self, BUILD_GIT_SHA, TrayIconState, UpdateCheckResult};
 
 const SETTINGS_CLASS: PCWSTR = w!("altf10.SettingsWindow");
+const VU_METER_CLASS: PCWSTR = w!("altf10.VuMeter");
 
-const CLIENT_W: i32 = 780;
-const CLIENT_H: i32 = 582;
+const CLIENT_W: i32 = 560;
+const CLIENT_H: i32 = 540;
+
+const TIMER_VU: usize = 1;
+const WM_SETTINGS_UPDATE_RESULT: u32 = WM_APP + 30;
 
 // Standard Win32 STATIC control style bits (`WinUser.h`)
 const SS_NOPREFIX: u32 = 0x0080;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 
-// Control IDs
+// --- Always-visible controls ---
 const IDC_STATUS_BANNER: i32 = 1000;
-const IDC_HDR_VIDEO: i32 = 1001;
-const IDC_HDR_AUDIO: i32 = 1002;
-const IDC_HDR_GENERAL: i32 = 1003;
-const IDC_RAM_EST: i32 = 1004;
-const IDC_HINT: i32 = 1005;
-const IDC_LBL_BITRATE: i32 = 1006;
-const IDC_LBL_QUALITY_LEVEL: i32 = 1007;
+const IDC_TAB_VIDEO: i32 = 1010;
+const IDC_TAB_AUDIO: i32 = 1011;
+const IDC_TAB_CLIPS: i32 = 1012;
+const IDC_TAB_SYSTEM: i32 = 1013;
 
-const IDC_HOTKEY_BTN: i32 = 1101;
-const IDC_REPLAY_LEN: i32 = 1102;
+const IDC_RESET_DEFAULTS: i32 = 1404;
+const IDC_CANCEL: i32 = 1402;
+const IDC_SAVE: i32 = 1401;
+
+// --- Tab 0: Video ---
+const IDC_LBL_MONITOR: i32 = 1150;
 const IDC_MONITOR: i32 = 1103;
+const IDC_LBL_RESOLUTION: i32 = 1151;
 const IDC_RESOLUTION: i32 = 1104;
+const IDC_LBL_FPS: i32 = 1152;
 const IDC_FPS: i32 = 1105;
+const IDC_LBL_CODEC: i32 = 1153;
 const IDC_CODEC: i32 = 1106;
+const IDC_LBL_RATE_CONTROL: i32 = 1154;
 const IDC_RATE_CONTROL: i32 = 1107;
+const IDC_LBL_BITRATE: i32 = 1155;
 const IDC_BITRATE: i32 = 1108;
+const IDC_LBL_QUALITY_LEVEL: i32 = 1156;
 const IDC_QUALITY_LEVEL: i32 = 1113;
+const IDC_LBL_QUALITY_PRESET: i32 = 1157;
 const IDC_QUALITY_PRESET: i32 = 1109;
+const IDC_LBL_GOP: i32 = 1158;
 const IDC_GOP: i32 = 1114;
+const IDC_LBL_BACKEND: i32 = 1159;
 const IDC_BACKEND: i32 = 1110;
+const IDC_TEN_BIT: i32 = 1115;
+const IDC_KEEP_STRETCHED: i32 = 1116;
 const IDC_CURSOR: i32 = 1111;
 const IDC_IDLE_SKIP: i32 = 1112;
+const IDC_RAM_EST: i32 = 1160;
 
+// --- Tab 1: Audio ---
 const IDC_SYS_AUDIO: i32 = 1201;
+const IDC_LBL_SYS_DEVICE: i32 = 1250;
 const IDC_SYS_DEVICE: i32 = 1202;
 const IDC_MIC_AUDIO: i32 = 1203;
+const IDC_LBL_MIC_DEVICE: i32 = 1251;
 const IDC_MIC_DEVICE: i32 = 1204;
+const IDC_LBL_MIC_VOL: i32 = 1252;
 const IDC_MIC_VOL: i32 = 1205;
 const IDC_MIC_MUTED: i32 = 1207;
 const IDC_SEPARATE_TRACKS: i32 = 1206;
+const IDC_LBL_VU_METER: i32 = 1253;
+const IDC_VU_METER: i32 = 1208;
+const IDC_VU_HINT: i32 = 1254;
 
+// --- Tab 2: Clips ---
+const IDC_LBL_HOTKEY: i32 = 1350;
+const IDC_HOTKEY_BTN: i32 = 1300;
+const IDC_HINT_HOTKEY: i32 = 1351;
+const IDC_LBL_REPLAY_LEN: i32 = 1352;
+const IDC_REPLAY_LEN: i32 = 1310;
+const IDC_LBL_OUTPUT_DIR: i32 = 1353;
 const IDC_OUTPUT_DIR: i32 = 1301;
 const IDC_BROWSE: i32 = 1302;
 const IDC_SORT_GAME_FOLDERS: i32 = 1307;
+const IDC_COPY_CLIPBOARD: i32 = 1308;
 const IDC_PLAY_SOUND: i32 = 1303;
 const IDC_SHOW_NOTIF: i32 = 1304;
-const IDC_THEME: i32 = 1305;
-const IDC_AUTOSTART: i32 = 1306;
 
+// --- Tab 3: System ---
+const IDC_GAMES_ONLY: i32 = 1320;
+const IDC_GAMES_ONLY_HINT: i32 = 1360;
+const IDC_LBL_THEME: i32 = 1361;
+const IDC_THEME: i32 = 1305;
+const IDC_LBL_LANGUAGE: i32 = 1362;
+const IDC_LANGUAGE: i32 = 1321;
+const IDC_AUTOSTART: i32 = 1306;
+const IDC_HDR_UPDATES: i32 = 1363;
+const IDC_VERSION_LBL: i32 = 1364;
+const IDC_CHECK_UPDATES: i32 = 1322;
 const IDC_OPEN_LOG: i32 = 1403;
-const IDC_RESET_DEFAULTS: i32 = 1404;
-const IDC_SAVE: i32 = 1401;
-const IDC_CANCEL: i32 = 1402;
+const IDC_UPDATE_STATUS: i32 = 1365;
+
+const TAB_BUTTON_IDS: [i32; 4] = [
+    IDC_TAB_VIDEO,
+    IDC_TAB_AUDIO,
+    IDC_TAB_CLIPS,
+    IDC_TAB_SYSTEM,
+];
+
+const TAB_VIDEO_IDS: &[i32] = &[
+    IDC_LBL_MONITOR,
+    IDC_MONITOR,
+    IDC_LBL_RESOLUTION,
+    IDC_RESOLUTION,
+    IDC_LBL_FPS,
+    IDC_FPS,
+    IDC_LBL_CODEC,
+    IDC_CODEC,
+    IDC_LBL_RATE_CONTROL,
+    IDC_RATE_CONTROL,
+    IDC_LBL_BITRATE,
+    IDC_BITRATE,
+    IDC_LBL_QUALITY_LEVEL,
+    IDC_QUALITY_LEVEL,
+    IDC_LBL_QUALITY_PRESET,
+    IDC_QUALITY_PRESET,
+    IDC_LBL_GOP,
+    IDC_GOP,
+    IDC_LBL_BACKEND,
+    IDC_BACKEND,
+    IDC_TEN_BIT,
+    IDC_KEEP_STRETCHED,
+    IDC_CURSOR,
+    IDC_IDLE_SKIP,
+    IDC_RAM_EST,
+];
+
+const TAB_AUDIO_IDS: &[i32] = &[
+    IDC_SYS_AUDIO,
+    IDC_LBL_SYS_DEVICE,
+    IDC_SYS_DEVICE,
+    IDC_MIC_AUDIO,
+    IDC_LBL_MIC_DEVICE,
+    IDC_MIC_DEVICE,
+    IDC_LBL_MIC_VOL,
+    IDC_MIC_VOL,
+    IDC_MIC_MUTED,
+    IDC_SEPARATE_TRACKS,
+    IDC_LBL_VU_METER,
+    IDC_VU_METER,
+    IDC_VU_HINT,
+];
+
+const TAB_CLIPS_IDS: &[i32] = &[
+    IDC_LBL_HOTKEY,
+    IDC_HOTKEY_BTN,
+    IDC_HINT_HOTKEY,
+    IDC_LBL_REPLAY_LEN,
+    IDC_REPLAY_LEN,
+    IDC_LBL_OUTPUT_DIR,
+    IDC_OUTPUT_DIR,
+    IDC_BROWSE,
+    IDC_SORT_GAME_FOLDERS,
+    IDC_COPY_CLIPBOARD,
+    IDC_PLAY_SOUND,
+    IDC_SHOW_NOTIF,
+];
+
+const TAB_SYSTEM_IDS: &[i32] = &[
+    IDC_GAMES_ONLY,
+    IDC_GAMES_ONLY_HINT,
+    IDC_LBL_THEME,
+    IDC_THEME,
+    IDC_LBL_LANGUAGE,
+    IDC_LANGUAGE,
+    IDC_AUTOSTART,
+    IDC_HDR_UPDATES,
+    IDC_VERSION_LBL,
+    IDC_CHECK_UPDATES,
+    IDC_OPEN_LOG,
+    IDC_UPDATE_STATUS,
+];
 
 /// All ComboBox control IDs (styled with `DarkMode_CFD` in dark mode).
 const COMBO_IDS: &[i32] = &[
-    IDC_REPLAY_LEN,
     IDC_MONITOR,
     IDC_RESOLUTION,
     IDC_FPS,
@@ -122,24 +245,31 @@ const COMBO_IDS: &[i32] = &[
     IDC_SYS_DEVICE,
     IDC_MIC_DEVICE,
     IDC_MIC_VOL,
+    IDC_REPLAY_LEN,
     IDC_THEME,
+    IDC_LANGUAGE,
 ];
 
 /// All Button / Checkbox / Edit control IDs (styled with `DarkMode_Explorer` in dark mode).
 const EXPLORER_IDS: &[i32] = &[
-    IDC_HOTKEY_BTN,
+    IDC_TEN_BIT,
+    IDC_KEEP_STRETCHED,
     IDC_CURSOR,
     IDC_IDLE_SKIP,
     IDC_SYS_AUDIO,
     IDC_MIC_AUDIO,
     IDC_MIC_MUTED,
     IDC_SEPARATE_TRACKS,
+    IDC_HOTKEY_BTN,
     IDC_OUTPUT_DIR,
     IDC_BROWSE,
     IDC_SORT_GAME_FOLDERS,
+    IDC_COPY_CLIPBOARD,
     IDC_PLAY_SOUND,
     IDC_SHOW_NOTIF,
+    IDC_GAMES_ONLY,
     IDC_AUTOSTART,
+    IDC_CHECK_UPDATES,
     IDC_OPEN_LOG,
     IDC_RESET_DEFAULTS,
     IDC_CANCEL,
@@ -147,7 +277,7 @@ const EXPLORER_IDS: &[i32] = &[
 ];
 
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
-static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+static CLASSES_REGISTERED: OnceLock<()> = OnceLock::new();
 
 #[inline]
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -164,19 +294,43 @@ struct ThemeColors {
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
     banner_brush: HBRUSH,
+    tab_active_brush: HBRUSH,
+    tab_inactive_brush: HBRUSH,
+    accent_brush: HBRUSH,
     divider_brush: HBRUSH,
+    vu_track_brush: HBRUSH,
+    vu_border_brush: HBRUSH,
+    vu_green_brush: HBRUSH,
+    vu_amber_brush: HBRUSH,
+    vu_red_brush: HBRUSH,
 }
 
 impl ThemeColors {
     fn new(dark: bool) -> Self {
-        let (bg, input_bg, banner_bg, divider, text, accent, muted) = if dark {
+        let (
+            bg,
+            input_bg,
+            banner_bg,
+            tab_active_bg,
+            tab_inactive_bg,
+            divider,
+            vu_track,
+            vu_border,
+            text,
+            accent,
+            muted,
+        ) = if dark {
             (
                 rgb(24, 24, 28),
                 rgb(36, 36, 44),
                 rgb(33, 35, 48),
-                rgb(50, 52, 64),
+                rgb(42, 44, 58),
+                rgb(29, 30, 38),
+                rgb(52, 54, 68),
+                rgb(30, 32, 42),
+                rgb(64, 68, 86),
                 rgb(240, 241, 246),
-                rgb(165, 180, 252),
+                rgb(129, 140, 248),
                 rgb(148, 156, 170),
             )
         } else {
@@ -184,9 +338,13 @@ impl ThemeColors {
                 rgb(245, 246, 250),
                 rgb(255, 255, 255),
                 rgb(233, 237, 248),
-                rgb(216, 220, 232),
+                rgb(255, 255, 255),
+                rgb(235, 238, 246),
+                rgb(214, 218, 230),
+                rgb(228, 232, 242),
+                rgb(196, 202, 218),
                 rgb(24, 24, 28),
-                rgb(67, 56, 202),
+                rgb(79, 70, 229),
                 rgb(100, 116, 139),
             )
         };
@@ -201,7 +359,15 @@ impl ThemeColors {
                 bg_brush: CreateSolidBrush(bg),
                 input_brush: CreateSolidBrush(input_bg),
                 banner_brush: CreateSolidBrush(banner_bg),
+                tab_active_brush: CreateSolidBrush(tab_active_bg),
+                tab_inactive_brush: CreateSolidBrush(tab_inactive_bg),
+                accent_brush: CreateSolidBrush(accent),
                 divider_brush: CreateSolidBrush(divider),
+                vu_track_brush: CreateSolidBrush(vu_track),
+                vu_border_brush: CreateSolidBrush(vu_border),
+                vu_green_brush: CreateSolidBrush(rgb(34, 197, 94)),
+                vu_amber_brush: CreateSolidBrush(rgb(245, 158, 11)),
+                vu_red_brush: CreateSolidBrush(rgb(239, 68, 68)),
             }
         }
     }
@@ -214,7 +380,15 @@ impl Drop for ThemeColors {
                 self.bg_brush,
                 self.input_brush,
                 self.banner_brush,
+                self.tab_active_brush,
+                self.tab_inactive_brush,
+                self.accent_brush,
                 self.divider_brush,
+                self.vu_track_brush,
+                self.vu_border_brush,
+                self.vu_green_brush,
+                self.vu_amber_brush,
+                self.vu_red_brush,
             ] {
                 if !brush.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(brush.0));
@@ -227,6 +401,11 @@ impl Drop for ThemeColors {
 struct SettingsState {
     base_cfg: Config,
     live_status: String,
+    mic_level: Arc<AtomicU32>,
+    vu_smoothed: f32,
+    active_tab: usize,
+    lang: LanguagePref,
+    checking_updates: bool,
     on_apply: Box<dyn Fn(Config) + Send + 'static>,
     dpi: i32,
     hotkey_mods: u32,
@@ -313,11 +492,12 @@ fn preferred_ui_font_face() -> PCWSTR {
     }
 }
 
-/// Open the native Win32 Settings window, or focus it and refresh its status banner if already open.
+/// Open the native Win32 4-tab Settings window, or focus it and refresh its status banner if open.
 pub fn open_or_focus(
     owner: HWND,
     current: Config,
     live_status: String,
+    mic_level: Arc<AtomicU32>,
     on_apply: Box<dyn Fn(Config) + Send + 'static>,
 ) {
     unsafe {
@@ -329,6 +509,10 @@ pub fn open_or_focus(
                     let txt = util::wide(&live_status);
                     let _ = SetWindowTextW(banner, PCWSTR(txt.as_ptr()));
                 }
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+                if let Some(st) = ptr.as_mut() {
+                    st.mic_level = mic_level;
+                }
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 return;
@@ -337,7 +521,7 @@ pub fn open_or_focus(
         }
 
         let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
-        CLASS_REGISTERED.get_or_init(|| {
+        CLASSES_REGISTERED.get_or_init(|| {
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(settings_wnd_proc),
@@ -347,15 +531,30 @@ pub fn open_or_focus(
                 ..Default::default()
             };
             RegisterClassExW(&wc);
+
+            let vu_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(vu_meter_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: VU_METER_CLASS,
+                ..Default::default()
+            };
+            RegisterClassExW(&vu_wc);
         });
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let ex_style = WINDOW_EX_STYLE(0);
+        let title_w = if current.language == LanguagePref::Fr {
+            w!("altf10 — Paramètres")
+        } else {
+            w!("altf10 — Settings")
+        };
 
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
             SETTINGS_CLASS,
-            w!("altf10 — Settings"),
+            title_w,
             style,
             0,
             0,
@@ -372,7 +571,6 @@ pub fn open_or_focus(
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let s = |px: i32| -> i32 { (px * dpi + 48) / 96 };
 
-        // Compute DPI-scaled outer window size and center on primary screen
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -447,7 +645,7 @@ pub fn open_or_focus(
             );
         }
 
-        // Enumerate devices on demand (never held in background)
+        // Enumerate devices on demand (never held in background).
         let monitors = crate::capture::list_monitors();
         let output_devices = crate::audio::list_output_devices();
         let input_devices = crate::audio::list_input_devices();
@@ -490,6 +688,7 @@ pub fn open_or_focus(
         }
 
         let dark = util::effective_dark_mode(current.theme);
+        let lang = current.language;
         util::apply_window_theme(hwnd, current.theme);
 
         let mut state = Box::new(SettingsState {
@@ -499,6 +698,11 @@ pub fn open_or_focus(
             orig_hotkey_proc: None,
             base_cfg: current,
             live_status,
+            mic_level,
+            vu_smoothed: 0.0,
+            active_tab: 0,
+            lang,
+            checking_updates: false,
             on_apply,
             dpi,
             replay_values,
@@ -524,10 +728,10 @@ pub fn open_or_focus(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         ACTIVE_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        // Initial dynamic control states
         if let Some(st) = ptr.as_mut() {
             sync_audio_enabled(hwnd);
             sync_rate_control_enabled(hwnd);
+            switch_tab(hwnd, st, 0);
             update_ram_estimate(hwnd, st);
         }
 
@@ -542,11 +746,12 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         let font_ui = st.font_ui;
         let font_bold = st.font_bold;
 
-        let left_x = 16;
-        let right_x = 400;
-        let label_w = 124;
-        let ctrl_w = 240;
-        let row_h = 28;
+        let pad_x = 18;
+        let content_w = CLIENT_W - pad_x * 2; // 524 px
+        let label_w = 174;
+        let ctrl_x = pad_x + label_w;
+        let ctrl_w = content_w - label_w; // 350 px
+        let row_h = 26;
         let ctrl_h = 23;
         let combo_drop_h = 220;
 
@@ -555,51 +760,145 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
             hwnd,
             hinst,
             &st.live_status,
-            left_x + 10,
+            pad_x + 8,
             15,
-            CLIENT_W - 52,
+            content_w - 16,
             20,
             IDC_STATUS_BANNER,
             font_bold,
             s,
         );
 
-        // --- LEFT COLUMN: CAPTURE & VIDEO ---
-        let mut y = 50;
-        create_static(
-            hwnd,
-            hinst,
-            "CAPTURE & VIDEO",
-            left_x,
-            y,
-            360,
-            20,
-            IDC_HDR_VIDEO,
-            font_bold,
-            s,
-        );
-        y += 24;
+        // --- 4 CUSTOM-THEMED OWNER-DRAW TAB BUTTONS ---
+        let tab_y = 48;
+        let tab_h = 30;
+        let tab_gap = 6;
+        let tab_w = (content_w - tab_gap * 3) / 4; // 126 px each
+        for (idx, &tab_id) in TAB_BUTTON_IDS.iter().enumerate() {
+            let x = pad_x + idx as i32 * (tab_w + tab_gap);
+            create_ownerdraw_tab(hwnd, hinst, "", x, tab_y, tab_w, tab_h, tab_id, font_bold, s);
+        }
 
-        // Hotkey
-        create_static(
-            hwnd,
-            hinst,
-            "Save Hotkey",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
+        // =========================================================================
+        // TAB 0: VIDEO
+        // =========================================================================
+        let mut y = 94;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_MONITOR, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_MONITOR, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_RESOLUTION, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_RESOLUTION, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_FPS, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_FPS, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_CODEC, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_CODEC, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_RATE_CONTROL, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_RATE_CONTROL, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_BITRATE, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_BITRATE, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_QUALITY_LEVEL, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_QUALITY_LEVEL, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_QUALITY_PRESET, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_QUALITY_PRESET, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_GOP, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_GOP, font_ui, s);
+        y += row_h;
+
+        create_static(hwnd, hinst, "", pad_x, y + 3, label_w, 20, IDC_LBL_BACKEND, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, y, ctrl_w, combo_drop_h, IDC_BACKEND, font_ui, s);
+        y += row_h + 4;
+
+        create_checkbox(hwnd, hinst, "", pad_x, y, content_w, 20, IDC_TEN_BIT, font_ui, s);
+        y += 22;
+
+        create_checkbox(hwnd, hinst, "", pad_x, y, content_w, 20, IDC_KEEP_STRETCHED, font_ui, s);
+        y += 22;
+
+        create_checkbox(hwnd, hinst, "", pad_x, y, 224, 20, IDC_CURSOR, font_ui, s);
+        create_checkbox(hwnd, hinst, "", pad_x + 234, y, 290, 20, IDC_IDLE_SKIP, font_ui, s);
+        y += 26;
+
+        create_static(hwnd, hinst, "", pad_x, y, content_w, 34, IDC_RAM_EST, font_bold, s);
+
+        // =========================================================================
+        // TAB 1: AUDIO (with live 20 Hz VU meter)
+        // =========================================================================
+        let mut ay = 98;
+
+        create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_SYS_AUDIO, font_bold, s);
+        ay += 28;
+
+        create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_SYS_DEVICE, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_SYS_DEVICE, font_ui, s);
+        ay += 38;
+
+        create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_MIC_AUDIO, font_bold, s);
+        ay += 28;
+
+        create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_MIC_DEVICE, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_MIC_DEVICE, font_ui, s);
+        ay += 30;
+
+        create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_MIC_VOL, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_MIC_VOL, font_ui, s);
+        ay += 32;
+
+        create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_MIC_MUTED, font_ui, s);
+        ay += 26;
+
+        create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_SEPARATE_TRACKS, font_ui, s);
+        ay += 38;
+
+        create_static(hwnd, hinst, "", pad_x, ay, content_w, 20, IDC_LBL_VU_METER, font_bold, s);
+        ay += 24;
+
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            VU_METER_CLASS,
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE,
+            s(pad_x),
+            s(ay),
+            s(content_w),
+            s(24),
+            Some(hwnd),
+            Some(HMENU(IDC_VU_METER as isize as *mut c_void)),
+            Some(hinst),
+            None,
         );
+        ay += 30;
+
+        create_static(hwnd, hinst, "", pad_x, ay, content_w, 34, IDC_VU_HINT, font_ui, s);
+
+        // =========================================================================
+        // TAB 2: CLIPS
+        // =========================================================================
+        let mut cy = 98;
+
+        create_static(hwnd, hinst, "", pad_x, cy + 3, label_w, 20, IDC_LBL_HOTKEY, font_ui, s);
         let hk_label = util::format_hotkey(st.hotkey_mods, st.hotkey_vk);
         let hk_btn = create_button(
             hwnd,
             hinst,
             &hk_label,
-            left_x + label_w,
-            y,
+            ctrl_x,
+            cy,
             ctrl_w,
             ctrl_h,
             IDC_HOTKEY_BTN,
@@ -613,711 +912,83 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
             hotkey_btn_proc as *const () as usize as isize,
         );
         st.orig_hotkey_proc = std::mem::transmute::<isize, WNDPROC>(prev);
-        y += row_h;
+        cy += 27;
 
-        // Replay Length
-        create_static(
-            hwnd,
-            hinst,
-            "Replay Length",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_len = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_REPLAY_LEN,
-            font_ui,
-            s,
-        );
-        for &secs in &st.replay_values {
-            let label = match secs {
-                15 => "15 seconds".to_string(),
-                30 => "30 seconds".to_string(),
-                60 => "1 minute (60s)".to_string(),
-                150 => "2m30 (150s — Default)".to_string(),
-                300 => "5 minutes (300s)".to_string(),
-                600 => "10 minutes (600s)".to_string(),
-                1200 => "20 minutes (1200s)".to_string(),
-                other => format!("{} ({other}s)", util::format_duration_short(other)),
-            };
-            combo_add(cb_len, &label);
-        }
-        y += row_h;
+        create_static(hwnd, hinst, "", ctrl_x, cy, ctrl_w, 18, IDC_HINT_HOTKEY, font_ui, s);
+        cy += 28;
 
-        // Monitor
-        create_static(
-            hwnd,
-            hinst,
-            "Monitor",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_mon = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_MONITOR,
-            font_ui,
-            s,
-        );
-        if st.monitors.is_empty() {
-            combo_add(cb_mon, "Monitor 1 (Primary)");
-        } else {
-            for m in &st.monitors {
-                let tag = if m.primary { " (Primary)" } else { "" };
-                let label = format!("Monitor {}: {}x{}{tag}", m.index + 1, m.width, m.height);
-                combo_add(cb_mon, &label);
-            }
-        }
-        y += row_h;
+        create_static(hwnd, hinst, "", pad_x, cy + 3, label_w, 20, IDC_LBL_REPLAY_LEN, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, cy, ctrl_w, combo_drop_h, IDC_REPLAY_LEN, font_ui, s);
+        cy += 34;
 
-        // Resolution
-        create_static(
-            hwnd,
-            hinst,
-            "Resolution",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_res = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_RESOLUTION,
-            font_ui,
-            s,
-        );
-        for &h in &st.res_values {
-            let label = if h == 0 {
-                "Native".to_string()
-            } else {
-                format!("{h}p")
-            };
-            combo_add(cb_res, &label);
-        }
-        y += row_h;
-
-        // Max FPS
-        create_static(
-            hwnd,
-            hinst,
-            "Max FPS",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_fps = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_FPS,
-            font_ui,
-            s,
-        );
-        for &fps in &st.fps_values {
-            combo_add(cb_fps, &format!("{fps} FPS"));
-        }
-        y += row_h;
-
-        // Codec (Auto, AV1, HEVC, H.264)
-        create_static(
-            hwnd,
-            hinst,
-            "Video Codec",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_codec = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_CODEC,
-            font_ui,
-            s,
-        );
-        combo_add(cb_codec, "Auto (HEVC -> H.264)");
-        combo_add(cb_codec, "AV1 (Hardware — RTX 40/RX 7000/Arc)");
-        combo_add(cb_codec, "HEVC (H.265)");
-        combo_add(cb_codec, "H.264");
-        y += row_h;
-
-        // Rate Control
-        create_static(
-            hwnd,
-            hinst,
-            "Rate Control",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_rc = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_RATE_CONTROL,
-            font_ui,
-            s,
-        );
-        combo_add(cb_rc, "VBR (Recommended)");
-        combo_add(cb_rc, "Quality (CQP)");
-        combo_add(cb_rc, "CBR");
-        y += row_h;
-
-        // Bitrate
-        create_static(
-            hwnd,
-            hinst,
-            "Bitrate (Mbps)",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            IDC_LBL_BITRATE,
-            font_ui,
-            s,
-        );
-        let cb_br = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_BITRATE,
-            font_ui,
-            s,
-        );
-        for &mbps in &st.bitrate_values {
-            combo_add(cb_br, &format!("{mbps} Mbps"));
-        }
-        y += row_h;
-
-        // Quality Level (CQP)
-        create_static(
-            hwnd,
-            hinst,
-            "Quality Level",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            IDC_LBL_QUALITY_LEVEL,
-            font_ui,
-            s,
-        );
-        let cb_ql = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_QUALITY_LEVEL,
-            font_ui,
-            s,
-        );
-        for &q in &st.quality_values {
-            let label = if q == 75 {
-                "75 (Default)".to_string()
-            } else {
-                q.to_string()
-            };
-            combo_add(cb_ql, &label);
-        }
-        y += row_h;
-
-        // Encoding Quality Preset
-        create_static(
-            hwnd,
-            hinst,
-            "Encoding Quality",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_qp = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_QUALITY_PRESET,
-            font_ui,
-            s,
-        );
-        combo_add(cb_qp, "Performance");
-        combo_add(cb_qp, "Balanced");
-        combo_add(cb_qp, "Quality");
-        y += row_h;
-
-        // Keyframe Interval (GOP)
-        create_static(
-            hwnd,
-            hinst,
-            "Keyframe (GOP)",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_gop = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_GOP,
-            font_ui,
-            s,
-        );
-        for &g in &st.gop_values {
-            let label = if g == 2 {
-                "2s (Recommended)".to_string()
-            } else {
-                format!("{g}s")
-            };
-            combo_add(cb_gop, &label);
-        }
-        y += row_h;
-
-        // Capture Backend
-        create_static(
-            hwnd,
-            hinst,
-            "Capture Backend",
-            left_x,
-            y + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_be = create_combo(
-            hwnd,
-            hinst,
-            left_x + label_w,
-            y,
-            ctrl_w,
-            combo_drop_h,
-            IDC_BACKEND,
-            font_ui,
-            s,
-        );
-        combo_add(cb_be, "Auto (DXGI -> WGC)");
-        combo_add(cb_be, "WGC");
-        combo_add(cb_be, "DXGI");
-        y += row_h + 2;
-
-        // Checkboxes
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Capture mouse cursor",
-            left_x,
-            y,
-            364,
-            22,
-            IDC_CURSOR,
-            font_ui,
-            s,
-        );
-        y += 24;
-
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Idle frame skip (VFR — saves GPU/CPU/RAM)",
-            left_x,
-            y,
-            364,
-            22,
-            IDC_IDLE_SKIP,
-            font_ui,
-            s,
-        );
-        y += 28;
-
-        // Live RAM estimate label
-        create_static(hwnd, hinst, "", left_x, y, 364, 34, IDC_RAM_EST, font_bold, s);
-
-        // --- RIGHT COLUMN: AUDIO & GENERAL ---
-        let mut ry = 50;
-        create_static(
-            hwnd,
-            hinst,
-            "AUDIO",
-            right_x,
-            ry,
-            360,
-            20,
-            IDC_HDR_AUDIO,
-            font_bold,
-            s,
-        );
-        ry += 24;
-
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Record system audio",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_SYS_AUDIO,
-            font_ui,
-            s,
-        );
-        ry += 25;
-
-        create_static(
-            hwnd,
-            hinst,
-            "Output Device",
-            right_x,
-            ry + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_sys_dev = create_combo(
-            hwnd,
-            hinst,
-            right_x + label_w,
-            ry,
-            ctrl_w,
-            combo_drop_h,
-            IDC_SYS_DEVICE,
-            font_ui,
-            s,
-        );
-        combo_add(cb_sys_dev, "Default");
-        for dev in &st.output_devices {
-            combo_add(cb_sys_dev, &dev.name);
-        }
-        ry += row_h + 4;
-
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Record microphone",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_MIC_AUDIO,
-            font_ui,
-            s,
-        );
-        ry += 25;
-
-        create_static(
-            hwnd,
-            hinst,
-            "Input Device",
-            right_x,
-            ry + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_mic_dev = create_combo(
-            hwnd,
-            hinst,
-            right_x + label_w,
-            ry,
-            ctrl_w,
-            combo_drop_h,
-            IDC_MIC_DEVICE,
-            font_ui,
-            s,
-        );
-        combo_add(cb_mic_dev, "Default");
-        for dev in &st.input_devices {
-            combo_add(cb_mic_dev, &dev.name);
-        }
-        ry += row_h;
-
-        create_static(
-            hwnd,
-            hinst,
-            "Mic Volume",
-            right_x,
-            ry + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_mic_vol = create_combo(
-            hwnd,
-            hinst,
-            right_x + label_w,
-            ry,
-            ctrl_w,
-            combo_drop_h,
-            IDC_MIC_VOL,
-            font_ui,
-            s,
-        );
-        for &v in &st.mic_vol_values {
-            combo_add(cb_mic_vol, &format!("{v}%"));
-        }
-        ry += row_h + 2;
-
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Mute mic in clips",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_MIC_MUTED,
-            font_ui,
-            s,
-        );
-        ry += 24;
-
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Separate audio tracks (for editing)",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_SEPARATE_TRACKS,
-            font_ui,
-            s,
-        );
-        ry += 34;
-
-        // --- GENERAL ---
-        create_static(
-            hwnd,
-            hinst,
-            "GENERAL",
-            right_x,
-            ry,
-            360,
-            20,
-            IDC_HDR_GENERAL,
-            font_bold,
-            s,
-        );
-        ry += 24;
-
-        create_static(
-            hwnd,
-            hinst,
-            "Output Folder",
-            right_x,
-            ry + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        create_edit(
-            hwnd,
-            hinst,
-            "",
-            right_x + label_w,
-            ry,
-            164,
-            ctrl_h,
-            IDC_OUTPUT_DIR,
-            font_ui,
-            s,
-        );
+        create_static(hwnd, hinst, "", pad_x, cy + 3, label_w, 20, IDC_LBL_OUTPUT_DIR, font_ui, s);
+        create_edit(hwnd, hinst, "", ctrl_x, cy, ctrl_w - 98, ctrl_h, IDC_OUTPUT_DIR, font_ui, s);
         create_button(
             hwnd,
             hinst,
-            "Browse...",
-            right_x + label_w + 170,
-            ry,
-            70,
+            "",
+            ctrl_x + ctrl_w - 92,
+            cy,
+            92,
             ctrl_h,
             IDC_BROWSE,
             BS_PUSHBUTTON,
             font_ui,
             s,
         );
-        ry += row_h + 2;
+        cy += 38;
 
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Sort clips into game folders (or Bureau)",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_SORT_GAME_FOLDERS,
-            font_ui,
-            s,
-        );
-        ry += 24;
+        create_checkbox(hwnd, hinst, "", pad_x, cy, content_w, 22, IDC_SORT_GAME_FOLDERS, font_ui, s);
+        cy += 28;
 
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Play sound on save",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_PLAY_SOUND,
-            font_ui,
-            s,
-        );
-        ry += 24;
+        create_checkbox(hwnd, hinst, "", pad_x, cy, content_w, 22, IDC_COPY_CLIPBOARD, font_ui, s);
+        cy += 28;
 
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Show notification",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_SHOW_NOTIF,
-            font_ui,
-            s,
-        );
-        ry += 26;
+        create_checkbox(hwnd, hinst, "", pad_x, cy, content_w, 22, IDC_PLAY_SOUND, font_ui, s);
+        cy += 28;
 
-        create_static(
-            hwnd,
-            hinst,
-            "Theme",
-            right_x,
-            ry + 3,
-            label_w,
-            20,
-            0,
-            font_ui,
-            s,
-        );
-        let cb_theme = create_combo(
-            hwnd,
-            hinst,
-            right_x + label_w,
-            ry,
-            ctrl_w,
-            combo_drop_h,
-            IDC_THEME,
-            font_ui,
-            s,
-        );
-        combo_add(cb_theme, "System");
-        combo_add(cb_theme, "Light");
-        combo_add(cb_theme, "Dark");
-        ry += row_h + 2;
+        create_checkbox(hwnd, hinst, "", pad_x, cy, content_w, 22, IDC_SHOW_NOTIF, font_ui, s);
 
-        create_checkbox(
-            hwnd,
-            hinst,
-            "Start with Windows",
-            right_x,
-            ry,
-            364,
-            22,
-            IDC_AUTOSTART,
-            font_ui,
-            s,
-        );
+        // =========================================================================
+        // TAB 3: SYSTEM
+        // =========================================================================
+        let mut sy = 98;
 
-        // --- HINT LINE ABOVE BOTTOM BAR ---
-        create_static(
-            hwnd,
-            hinst,
-            "Hotkey: Click button, press key combo (Backspace resets to Alt+F10).",
-            left_x,
-            504,
-            CLIENT_W - 32,
-            18,
-            IDC_HINT,
-            font_ui,
-            s,
-        );
+        create_checkbox(hwnd, hinst, "", pad_x, sy, content_w, 22, IDC_GAMES_ONLY, font_bold, s);
+        sy += 24;
 
-        // --- BOTTOM ACTION BAR ---
-        let bar_y = 536;
+        create_static(hwnd, hinst, "", pad_x + 20, sy, content_w - 20, 32, IDC_GAMES_ONLY_HINT, font_ui, s);
+        sy += 42;
+
+        create_static(hwnd, hinst, "", pad_x, sy + 3, label_w, 20, IDC_LBL_THEME, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, sy, ctrl_w, combo_drop_h, IDC_THEME, font_ui, s);
+        sy += 32;
+
+        create_static(hwnd, hinst, "", pad_x, sy + 3, label_w, 20, IDC_LBL_LANGUAGE, font_ui, s);
+        let cb_lang = create_combo(hwnd, hinst, ctrl_x, sy, ctrl_w, combo_drop_h, IDC_LANGUAGE, font_ui, s);
+        combo_add(cb_lang, "Français");
+        combo_add(cb_lang, "English");
+        sy += 34;
+
+        create_checkbox(hwnd, hinst, "", pad_x, sy, content_w, 22, IDC_AUTOSTART, font_ui, s);
+        sy += 44;
+
+        create_static(hwnd, hinst, "", pad_x, sy, content_w, 20, IDC_HDR_UPDATES, font_bold, s);
+        sy += 24;
+
+        let ver_text = format!("altf10 v{} • {BUILD_GIT_SHA}", env!("CARGO_PKG_VERSION"));
+        create_static(hwnd, hinst, &ver_text, pad_x, sy, content_w, 20, IDC_VERSION_LBL, font_ui, s);
+        sy += 28;
+
         create_button(
             hwnd,
             hinst,
-            "Open Log",
-            left_x,
-            bar_y,
-            94,
-            30,
-            IDC_OPEN_LOG,
+            "",
+            pad_x,
+            sy,
+            210,
+            28,
+            IDC_CHECK_UPDATES,
             BS_PUSHBUTTON,
             font_ui,
             s,
@@ -1325,10 +996,31 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         create_button(
             hwnd,
             hinst,
-            "Reset Defaults",
-            left_x + 102,
+            "",
+            pad_x + 220,
+            sy,
+            150,
+            28,
+            IDC_OPEN_LOG,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+        sy += 36;
+
+        create_static(hwnd, hinst, "", pad_x, sy, content_w, 36, IDC_UPDATE_STATUS, font_ui, s);
+
+        // =========================================================================
+        // BOTTOM ACTION BAR (always visible)
+        // =========================================================================
+        let bar_y = 500;
+        create_button(
+            hwnd,
+            hinst,
+            "",
+            pad_x,
             bar_y,
-            116,
+            126,
             30,
             IDC_RESET_DEFAULTS,
             BS_PUSHBUTTON,
@@ -1338,8 +1030,8 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         create_button(
             hwnd,
             hinst,
-            "Cancel",
-            CLIENT_W - 16 - 94 - 8 - 94,
+            "",
+            CLIENT_W - pad_x - 102 - 8 - 94,
             bar_y,
             94,
             30,
@@ -1351,10 +1043,10 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         create_button(
             hwnd,
             hinst,
-            "Save",
-            CLIENT_W - 16 - 94,
+            "",
+            CLIENT_W - pad_x - 102,
             bar_y,
-            94,
+            102,
             30,
             IDC_SAVE,
             BS_DEFPUSHBUTTON,
@@ -1362,9 +1054,433 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
             s,
         );
 
-        // Populate initial control selections from `st.base_cfg`
+        // Populate localized strings + combo items, then apply config selections.
+        let initial_lang = st.lang;
+        populate_localized_strings(hwnd, st, initial_lang, false);
         let initial_cfg = st.base_cfg.clone();
         apply_config_to_controls(hwnd, st, &initial_cfg);
+    }
+}
+
+/// Populate all localized texts & ComboBox items for `lang`.
+/// When `preserve_sel` is true, each localized ComboBox retains its currently selected index.
+unsafe fn populate_localized_strings(
+    hwnd: HWND,
+    st: &mut SettingsState,
+    lang: LanguagePref,
+    preserve_sel: bool,
+) {
+    st.lang = lang;
+    let fr = lang == LanguagePref::Fr;
+
+    unsafe {
+        let title_w = if fr {
+            w!("altf10 — Paramètres")
+        } else {
+            w!("altf10 — Settings")
+        };
+        let _ = SetWindowTextW(hwnd, title_w);
+
+        // Tab buttons
+        set_text_id(hwnd, IDC_TAB_VIDEO, if fr { "Vidéo" } else { "Video" });
+        set_text_id(hwnd, IDC_TAB_AUDIO, "Audio");
+        set_text_id(hwnd, IDC_TAB_CLIPS, "Clips");
+        set_text_id(hwnd, IDC_TAB_SYSTEM, if fr { "Système" } else { "System" });
+
+        // Tab 0: Video labels & checkboxes
+        set_text_id(hwnd, IDC_LBL_MONITOR, if fr { "Moniteur" } else { "Monitor" });
+        set_text_id(hwnd, IDC_LBL_RESOLUTION, if fr { "Résolution" } else { "Resolution" });
+        set_text_id(hwnd, IDC_LBL_FPS, if fr { "FPS max" } else { "Max FPS" });
+        set_text_id(hwnd, IDC_LBL_CODEC, if fr { "Codec vidéo" } else { "Video Codec" });
+        set_text_id(hwnd, IDC_LBL_RATE_CONTROL, if fr { "Mode de débit" } else { "Rate Control" });
+        set_text_id(hwnd, IDC_LBL_BITRATE, if fr { "Débit (Mbps)" } else { "Bitrate (Mbps)" });
+        set_text_id(hwnd, IDC_LBL_QUALITY_LEVEL, if fr { "Niveau de qualité" } else { "Quality Level" });
+        set_text_id(hwnd, IDC_LBL_QUALITY_PRESET, if fr { "Qualité d'encodage" } else { "Encoding Quality" });
+        set_text_id(hwnd, IDC_LBL_GOP, if fr { "Intervalle Keyframe" } else { "Keyframe Interval" });
+        set_text_id(hwnd, IDC_LBL_BACKEND, if fr { "Backend capture" } else { "Capture Backend" });
+        set_text_id(
+            hwnd,
+            IDC_TEN_BIT,
+            if fr {
+                "Encodage 10-bit (P010 — anti-banding)"
+            } else {
+                "10-bit encoding (P010 — anti-banding)"
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_KEEP_STRETCHED,
+            if fr {
+                "Résolutions étirées (4:3 Stretched)"
+            } else {
+                "Stretched resolutions (4:3 Stretched)"
+            },
+        );
+        set_text_id(hwnd, IDC_CURSOR, if fr { "Curseur souris" } else { "Mouse cursor" });
+        set_text_id(hwnd, IDC_IDLE_SKIP, "Idle frame skip (VFR)");
+
+        // Tab 1: Audio labels & checkboxes
+        set_text_id(
+            hwnd,
+            IDC_SYS_AUDIO,
+            if fr { "Enregistrer l'audio système" } else { "Record system audio" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_LBL_SYS_DEVICE,
+            if fr { "Périphérique de sortie" } else { "Output device" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_MIC_AUDIO,
+            if fr { "Enregistrer le microphone" } else { "Record microphone" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_LBL_MIC_DEVICE,
+            if fr { "Périphérique d'entrée" } else { "Input device" },
+        );
+        set_text_id(hwnd, IDC_LBL_MIC_VOL, if fr { "Volume micro" } else { "Mic volume" });
+        set_text_id(
+            hwnd,
+            IDC_MIC_MUTED,
+            if fr { "Mute micro dans les clips" } else { "Mute mic in clips" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_SEPARATE_TRACKS,
+            if fr {
+                "Pistes audio séparées (Mix / Système / Micro)"
+            } else {
+                "Separate audio tracks (Mix / System / Mic)"
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_LBL_VU_METER,
+            if fr { "Vumètre micro en temps réel" } else { "Live microphone level" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_VU_HINT,
+            if fr {
+                "Affiche le niveau micro capturé en direct lorsque le replay buffer est actif."
+            } else {
+                "Shows real-time captured microphone level while the replay buffer is active."
+            },
+        );
+
+        // Tab 2: Clips labels & checkboxes
+        set_text_id(
+            hwnd,
+            IDC_LBL_HOTKEY,
+            if fr { "Raccourci sauvegarde" } else { "Save hotkey" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_HINT_HOTKEY,
+            if fr {
+                "Cliquez puis appuyez sur la touche (Retour arrière = Alt+F10)."
+            } else {
+                "Click then press key combo (Backspace resets to Alt+F10)."
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_LBL_REPLAY_LEN,
+            if fr { "Durée du replay" } else { "Replay length" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_LBL_OUTPUT_DIR,
+            if fr { "Dossier de sortie" } else { "Output folder" },
+        );
+        set_text_id(hwnd, IDC_BROWSE, if fr { "Parcourir..." } else { "Browse..." });
+        set_text_id(
+            hwnd,
+            IDC_SORT_GAME_FOLDERS,
+            if fr {
+                "Trier par dossier de jeu (ou Bureau)"
+            } else {
+                "Sort clips into game folders (or Bureau)"
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_COPY_CLIPBOARD,
+            if fr {
+                "Copier auto dans le presse-papiers (Ctrl+V)"
+            } else {
+                "Auto-copy clip to clipboard (Ctrl+V)"
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_PLAY_SOUND,
+            if fr { "Son à la sauvegarde" } else { "Play sound on save" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_SHOW_NOTIF,
+            if fr { "Notification Windows" } else { "Windows notification" },
+        );
+
+        // Tab 3: System labels & checkboxes
+        set_text_id(
+            hwnd,
+            IDC_GAMES_ONLY,
+            if fr {
+                "Mode Jeux uniquement (pause auto après 15s sur le bureau)"
+            } else {
+                "Games Only mode (auto-pause after 15s on desktop)"
+            },
+        );
+        set_text_id(
+            hwnd,
+            IDC_GAMES_ONLY_HINT,
+            if fr {
+                "Libère le GPU (0%) et la RAM (~5 Mo) sur le bureau, puis reprend automatiquement en jeu plein écran."
+            } else {
+                "Frees GPU (0%) and RAM (~5 MB) on desktop, then resumes automatically in fullscreen games."
+            },
+        );
+        set_text_id(hwnd, IDC_LBL_THEME, if fr { "Thème" } else { "Theme" });
+        set_text_id(hwnd, IDC_LBL_LANGUAGE, if fr { "Langue" } else { "Language" });
+        set_text_id(
+            hwnd,
+            IDC_AUTOSTART,
+            if fr { "Démarrer avec Windows" } else { "Start with Windows" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_HDR_UPDATES,
+            if fr { "MISES À JOUR & DIAGNOSTIC" } else { "UPDATES & DIAGNOSTICS" },
+        );
+        set_text_id(
+            hwnd,
+            IDC_CHECK_UPDATES,
+            if st.checking_updates {
+                if fr { "Vérification..." } else { "Checking..." }
+            } else if fr {
+                "Vérifier les mises à jour"
+            } else {
+                "Check for updates"
+            },
+        );
+        set_text_id(hwnd, IDC_OPEN_LOG, if fr { "Ouvrir les logs" } else { "Open logs" });
+
+        // Bottom bar
+        set_text_id(
+            hwnd,
+            IDC_RESET_DEFAULTS,
+            if fr { "Réinitialiser" } else { "Reset Defaults" },
+        );
+        set_text_id(hwnd, IDC_CANCEL, if fr { "Annuler" } else { "Cancel" });
+        set_text_id(hwnd, IDC_SAVE, if fr { "Enregistrer" } else { "Save" });
+
+        // Rebuild localized ComboBoxes (preserving selection when switching language live)
+        rebuild_combo(hwnd, IDC_MONITOR, preserve_sel, |cb| {
+            if st.monitors.is_empty() {
+                combo_add(
+                    cb,
+                    if fr { "Moniteur 1 (Principal)" } else { "Monitor 1 (Primary)" },
+                );
+            } else {
+                for m in &st.monitors {
+                    let tag = if m.primary {
+                        if fr { " (Principal)" } else { " (Primary)" }
+                    } else {
+                        ""
+                    };
+                    let prefix = if fr { "Moniteur" } else { "Monitor" };
+                    combo_add(cb, &format!("{prefix} {}: {}x{}{tag}", m.index + 1, m.width, m.height));
+                }
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_RESOLUTION, preserve_sel, |cb| {
+            for &h in &st.res_values {
+                let label = if h == 0 {
+                    "Native".to_string()
+                } else {
+                    format!("{h}p")
+                };
+                combo_add(cb, &label);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_FPS, preserve_sel, |cb| {
+            for &fps in &st.fps_values {
+                combo_add(cb, &format!("{fps} FPS"));
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_CODEC, preserve_sel, |cb| {
+            combo_add(cb, "Auto (HEVC -> H.264)");
+            combo_add(
+                cb,
+                if fr {
+                    "AV1 (Matériel — RTX 40/RX 7000/Arc)"
+                } else {
+                    "AV1 (Hardware — RTX 40/RX 7000/Arc)"
+                },
+            );
+            combo_add(cb, "HEVC (H.265)");
+            combo_add(cb, "H.264");
+        });
+
+        rebuild_combo(hwnd, IDC_RATE_CONTROL, preserve_sel, |cb| {
+            combo_add(cb, if fr { "VBR (Recommandé)" } else { "VBR (Recommended)" });
+            combo_add(cb, if fr { "Qualité (CQP)" } else { "Quality (CQP)" });
+            combo_add(cb, "CBR");
+        });
+
+        rebuild_combo(hwnd, IDC_BITRATE, preserve_sel, |cb| {
+            for &mbps in &st.bitrate_values {
+                combo_add(cb, &format!("{mbps} Mbps"));
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_QUALITY_LEVEL, preserve_sel, |cb| {
+            for &q in &st.quality_values {
+                let label = if q == 75 {
+                    if fr { "75 (Défaut)".to_string() } else { "75 (Default)".to_string() }
+                } else {
+                    q.to_string()
+                };
+                combo_add(cb, &label);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_QUALITY_PRESET, preserve_sel, |cb| {
+            combo_add(cb, "Performance");
+            combo_add(cb, if fr { "Équilibré" } else { "Balanced" });
+            combo_add(cb, if fr { "Qualité" } else { "Quality" });
+        });
+
+        rebuild_combo(hwnd, IDC_GOP, preserve_sel, |cb| {
+            for &g in &st.gop_values {
+                let label = if g == 2 {
+                    if fr { "2s (Recommandé)".to_string() } else { "2s (Recommended)".to_string() }
+                } else {
+                    format!("{g}s")
+                };
+                combo_add(cb, &label);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_BACKEND, preserve_sel, |cb| {
+            combo_add(cb, "Auto (DXGI -> WGC)");
+            combo_add(cb, "DXGI");
+            combo_add(cb, "WGC");
+        });
+
+        rebuild_combo(hwnd, IDC_SYS_DEVICE, preserve_sel, |cb| {
+            combo_add(cb, if fr { "Par défaut" } else { "Default" });
+            for dev in &st.output_devices {
+                combo_add(cb, &dev.name);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_MIC_DEVICE, preserve_sel, |cb| {
+            combo_add(cb, if fr { "Par défaut" } else { "Default" });
+            for dev in &st.input_devices {
+                combo_add(cb, &dev.name);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_MIC_VOL, preserve_sel, |cb| {
+            for &v in &st.mic_vol_values {
+                combo_add(cb, &format!("{v}%"));
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_REPLAY_LEN, preserve_sel, |cb| {
+            for &secs in &st.replay_values {
+                let label = match secs {
+                    15 => if fr { "15 secondes".to_string() } else { "15 seconds".to_string() },
+                    30 => if fr { "30 secondes".to_string() } else { "30 seconds".to_string() },
+                    60 => "1 minute (60s)".to_string(),
+                    150 => {
+                        if fr {
+                            "2m30 (150s — Défaut)".to_string()
+                        } else {
+                            "2m30 (150s — Default)".to_string()
+                        }
+                    }
+                    300 => "5 minutes (300s)".to_string(),
+                    600 => "10 minutes (600s)".to_string(),
+                    1200 => "20 minutes (1200s)".to_string(),
+                    other => format!("{} ({other}s)", util::format_duration_short(other)),
+                };
+                combo_add(cb, &label);
+            }
+        });
+
+        rebuild_combo(hwnd, IDC_THEME, preserve_sel, |cb| {
+            combo_add(cb, if fr { "Système" } else { "System" });
+            combo_add(cb, if fr { "Clair" } else { "Light" });
+            combo_add(cb, if fr { "Sombre" } else { "Dark" });
+        });
+
+        for &tab_id in &TAB_BUTTON_IDS {
+            if let Ok(btn) = GetDlgItem(Some(hwnd), tab_id) {
+                let _ = InvalidateRect(Some(btn), None, false);
+            }
+        }
+    }
+}
+
+unsafe fn rebuild_combo(
+    parent: HWND,
+    id: i32,
+    preserve_sel: bool,
+    fill: impl FnOnce(HWND),
+) {
+    unsafe {
+        let Ok(cb) = GetDlgItem(Some(parent), id) else {
+            return;
+        };
+        let prev = if preserve_sel {
+            combo_get_sel(parent, id)
+        } else {
+            0
+        };
+        SendMessageW(cb, CB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+        fill(cb);
+        if preserve_sel {
+            SendMessageW(cb, CB_SETCURSEL, Some(WPARAM(prev)), Some(LPARAM(0)));
+        }
+    }
+}
+
+/// Toggle visibility of each tab's child controls and manage the 20 Hz VU meter timer cleanly.
+unsafe fn switch_tab(hwnd: HWND, st: &mut SettingsState, tab: usize) {
+    st.active_tab = tab.min(3);
+    let groups: [&[i32]; 4] = [TAB_VIDEO_IDS, TAB_AUDIO_IDS, TAB_CLIPS_IDS, TAB_SYSTEM_IDS];
+
+    unsafe {
+        for (idx, ids) in groups.iter().enumerate() {
+            let cmd = if idx == st.active_tab { SW_SHOW } else { SW_HIDE };
+            for &id in *ids {
+                if let Ok(ctrl) = GetDlgItem(Some(hwnd), id) {
+                    let _ = ShowWindow(ctrl, cmd);
+                }
+            }
+        }
+
+        // Run the 20 Hz VU meter timer ONLY while Tab 1 (Audio) is visible.
+        if st.active_tab == 1 {
+            SetTimer(Some(hwnd), TIMER_VU, 50, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_VU);
+        }
+
+        for &tab_id in &TAB_BUTTON_IDS {
+            if let Ok(btn) = GetDlgItem(Some(hwnd), tab_id) {
+                let _ = InvalidateRect(Some(btn), None, false);
+            }
+        }
     }
 }
 
@@ -1374,10 +1490,11 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
         st.hotkey_mods = cfg.hotkey_mods;
         st.hotkey_vk = cfg.hotkey_vk;
         st.capturing_hotkey = false;
-        if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_HOTKEY_BTN) {
-            let txt = util::wide(&util::format_hotkey(st.hotkey_mods, st.hotkey_vk));
-            let _ = SetWindowTextW(btn, PCWSTR(txt.as_ptr()));
-        }
+        set_text_id(
+            hwnd,
+            IDC_HOTKEY_BTN,
+            &util::format_hotkey(st.hotkey_mods, st.hotkey_vk),
+        );
 
         let len_sel = st
             .replay_values
@@ -1464,11 +1581,13 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
             IDC_BACKEND,
             match cfg.capture_backend {
                 CaptureBackendPref::Auto => 0,
-                CaptureBackendPref::Wgc => 1,
-                CaptureBackendPref::Dxgi => 2,
+                CaptureBackendPref::Dxgi => 1,
+                CaptureBackendPref::Wgc => 2,
             },
         );
 
+        set_check_id(hwnd, IDC_TEN_BIT, cfg.ten_bit);
+        set_check_id(hwnd, IDC_KEEP_STRETCHED, cfg.keep_stretched);
         set_check_id(hwnd, IDC_CURSOR, cfg.capture_cursor);
         set_check_id(hwnd, IDC_IDLE_SKIP, cfg.idle_frame_skip);
 
@@ -1511,15 +1630,14 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
         } else {
             cfg.output_dir.clone()
         };
-        if let Ok(ed) = GetDlgItem(Some(hwnd), IDC_OUTPUT_DIR) {
-            let w = util::wide(&dir_display);
-            let _ = SetWindowTextW(ed, PCWSTR(w.as_ptr()));
-        }
+        set_text_id(hwnd, IDC_OUTPUT_DIR, &dir_display);
 
         set_check_id(hwnd, IDC_SORT_GAME_FOLDERS, cfg.sort_by_game_folder);
+        set_check_id(hwnd, IDC_COPY_CLIPBOARD, cfg.copy_to_clipboard);
         set_check_id(hwnd, IDC_PLAY_SOUND, cfg.play_sound);
         set_check_id(hwnd, IDC_SHOW_NOTIF, cfg.show_notification);
 
+        set_check_id(hwnd, IDC_GAMES_ONLY, cfg.games_only);
         combo_set_sel_id(
             hwnd,
             IDC_THEME,
@@ -1527,6 +1645,14 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
                 ThemePref::System => 0,
                 ThemePref::Light => 1,
                 ThemePref::Dark => 2,
+            },
+        );
+        combo_set_sel_id(
+            hwnd,
+            IDC_LANGUAGE,
+            match cfg.language {
+                LanguagePref::Fr => 0,
+                LanguagePref::En => 1,
             },
         );
         set_check_id(hwnd, IDC_AUTOSTART, cfg.autostart);
@@ -1584,24 +1710,43 @@ unsafe extern "system" fn settings_wnd_proc(
                     let dpi = st.dpi;
                     let s = |px: i32| -> i32 { (px * dpi + 48) / 96 };
 
-                    // Subtle live status banner surface
+                    // Top live status banner surface
                     let banner_rc = RECT {
-                        left: s(16),
+                        left: s(18),
                         top: s(10),
-                        right: s(CLIENT_W - 16),
+                        right: s(CLIENT_W - 18),
                         bottom: s(40),
                     };
                     FillRect(hdc, &banner_rc, st.colors.banner_brush);
 
-                    // Crisp 1px divider above the bottom action bar
-                    let div_rc = RECT {
-                        left: s(16),
-                        top: s(526),
-                        right: s(CLIENT_W - 16),
-                        bottom: s(526) + 1,
+                    // 1px divider below tab bar
+                    let tab_div_rc = RECT {
+                        left: s(18),
+                        top: s(82),
+                        right: s(CLIENT_W - 18),
+                        bottom: s(82) + 1,
                     };
-                    FillRect(hdc, &div_rc, st.colors.divider_brush);
+                    FillRect(hdc, &tab_div_rc, st.colors.divider_brush);
+
+                    // 1px divider above bottom action bar
+                    let bot_div_rc = RECT {
+                        left: s(18),
+                        top: s(490),
+                        right: s(CLIENT_W - 18),
+                        bottom: s(490) + 1,
+                    };
+                    FillRect(hdc, &bot_div_rc, st.colors.divider_brush);
                     return LRESULT(1);
+                }
+            }
+            WM_DRAWITEM => {
+                if let Some(st) = ptr.as_ref() {
+                    let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                    let id = dis.CtlID as i32;
+                    if let Some(tab_idx) = TAB_BUTTON_IDS.iter().position(|&tid| tid == id) {
+                        draw_tab_button(st, dis, tab_idx == st.active_tab);
+                        return LRESULT(1);
+                    }
                 }
             }
             WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
@@ -1618,10 +1763,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     let color = match id {
-                        IDC_HDR_VIDEO | IDC_HDR_AUDIO | IDC_HDR_GENERAL | IDC_RAM_EST => {
-                            st.colors.accent
-                        }
-                        IDC_HINT => st.colors.muted,
+                        IDC_RAM_EST | IDC_LBL_VU_METER | IDC_HDR_UPDATES => st.colors.accent,
+                        IDC_HINT_HOTKEY
+                        | IDC_VU_HINT
+                        | IDC_GAMES_ONLY_HINT
+                        | IDC_UPDATE_STATUS => st.colors.muted,
                         IDC_LBL_BITRATE => {
                             if is_ctrl_enabled(hwnd, IDC_BITRATE) {
                                 st.colors.text
@@ -1652,17 +1798,73 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(st.colors.input_brush.0 as isize);
                 }
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_VU
+                    && let Some(st) = ptr.as_mut()
+                {
+                    let mic_enabled =
+                        get_check(hwnd, IDC_MIC_AUDIO) && !get_check(hwnd, IDC_MIC_MUTED);
+                    let raw = if mic_enabled {
+                        f32::from_bits(st.mic_level.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    // Fast attack, smooth decay for pleasant real-time VU ballistics.
+                    st.vu_smoothed = if raw >= st.vu_smoothed {
+                        st.vu_smoothed * 0.35 + raw * 0.65
+                    } else {
+                        st.vu_smoothed * 0.78 + raw * 0.22
+                    };
+                    if st.vu_smoothed < 0.002 {
+                        st.vu_smoothed = 0.0;
+                    }
+                    if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
+                        let _ = InvalidateRect(Some(vu), None, false);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_SETTINGS_UPDATE_RESULT => {
+                let res_ptr = lparam.0 as *mut UpdateCheckResult;
+                if !res_ptr.is_null() {
+                    let outcome = Box::from_raw(res_ptr);
+                    if let Some(st) = ptr.as_mut() {
+                        handle_settings_update_result(hwnd, st, *outcome);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if let Some(st) = ptr.as_mut() {
                     match (id, code) {
+                        (IDC_TAB_VIDEO, BN_CLICKED) => {
+                            switch_tab(hwnd, st, 0);
+                            return LRESULT(0);
+                        }
+                        (IDC_TAB_AUDIO, BN_CLICKED) => {
+                            switch_tab(hwnd, st, 1);
+                            return LRESULT(0);
+                        }
+                        (IDC_TAB_CLIPS, BN_CLICKED) => {
+                            switch_tab(hwnd, st, 2);
+                            return LRESULT(0);
+                        }
+                        (IDC_TAB_SYSTEM, BN_CLICKED) => {
+                            switch_tab(hwnd, st, 3);
+                            return LRESULT(0);
+                        }
                         (IDC_HOTKEY_BTN, BN_CLICKED) => {
                             st.capturing_hotkey = !st.capturing_hotkey;
                             if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_HOTKEY_BTN) {
                                 if st.capturing_hotkey {
-                                    let _ =
-                                        SetWindowTextW(btn, w!("Press shortcut... (Esc cancel)"));
+                                    let prompt = if st.lang == LanguagePref::Fr {
+                                        w!("Appuyez sur la touche... (Échap annuler)")
+                                    } else {
+                                        w!("Press shortcut... (Esc cancel)")
+                                    };
+                                    let _ = SetWindowTextW(btn, prompt);
                                     let _ = SetFocus(Some(btn));
                                 } else {
                                     let txt = util::wide(&util::format_hotkey(
@@ -1675,11 +1877,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             return LRESULT(0);
                         }
                         (IDC_BROWSE, BN_CLICKED) => {
-                            if let Some(picked) = browse_folder(hwnd)
-                                && let Ok(ed) = GetDlgItem(Some(hwnd), IDC_OUTPUT_DIR)
-                            {
-                                let w = util::wide(&picked);
-                                let _ = SetWindowTextW(ed, PCWSTR(w.as_ptr()));
+                            if let Some(picked) = browse_folder(hwnd, st.lang) {
+                                set_text_id(hwnd, IDC_OUTPUT_DIR, &picked);
                             }
                             return LRESULT(0);
                         }
@@ -1706,12 +1905,23 @@ unsafe extern "system" fn settings_wnd_proc(
                             apply_live_theme(hwnd, st, theme);
                             return LRESULT(0);
                         }
+                        (IDC_LANGUAGE, CBN_SELCHANGE) => {
+                            let lang = read_language(hwnd);
+                            populate_localized_strings(hwnd, st, lang, true);
+                            update_ram_estimate(hwnd, st);
+                            return LRESULT(0);
+                        }
+                        (IDC_CHECK_UPDATES, BN_CLICKED) => {
+                            start_settings_update_check(hwnd, st);
+                            return LRESULT(0);
+                        }
                         (IDC_OPEN_LOG, BN_CLICKED) => {
                             util::open_log_file();
                             return LRESULT(0);
                         }
                         (IDC_RESET_DEFAULTS, BN_CLICKED) => {
                             let defaults = Config::default();
+                            populate_localized_strings(hwnd, st, defaults.language, false);
                             apply_config_to_controls(hwnd, st, &defaults);
                             sync_audio_enabled(hwnd);
                             sync_rate_control_enabled(hwnd);
@@ -1737,6 +1947,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_VU);
+                return LRESULT(0);
+            }
             WM_NCDESTROY => {
                 ACTIVE_SETTINGS_HWND.store(0, Ordering::Relaxed);
                 if !ptr.is_null() {
@@ -1749,6 +1963,245 @@ unsafe extern "system" fn settings_wnd_proc(
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Paint one of the 4 custom-themed Dark/Light tab buttons (`BS_OWNERDRAW`) with an indigo accent underline.
+unsafe fn draw_tab_button(st: &SettingsState, dis: &DRAWITEMSTRUCT, active: bool) {
+    unsafe {
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+
+        FillRect(
+            hdc,
+            &rc,
+            if active {
+                st.colors.tab_active_brush
+            } else {
+                st.colors.tab_inactive_brush
+            },
+        );
+
+        if active {
+            let accent_h = ((2 * st.dpi + 48) / 96).max(2);
+            let bar = RECT {
+                left: rc.left,
+                top: rc.bottom - accent_h,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            FillRect(hdc, &bar, st.colors.accent_brush);
+        } else {
+            FrameRect(hdc, &rc, st.colors.divider_brush);
+        }
+
+        let mut text_buf = [0u16; 64];
+        let len = GetWindowTextW(dis.hwndItem, &mut text_buf);
+        if len > 0 {
+            let prev_font = SelectObject(
+                hdc,
+                HGDIOBJ(if active { st.font_bold.0 } else { st.font_ui.0 }),
+            );
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, if active { st.colors.text } else { st.colors.muted });
+            let mut text_rc = rc;
+            let _ = DrawTextW(
+                hdc,
+                &mut text_buf[..len as usize],
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = SelectObject(hdc, prev_font);
+        }
+    }
+}
+
+/// Custom-painted real-time microphone VU meter child window (`altf10.VuMeter`).
+unsafe extern "system" fn vu_meter_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+
+                if let Ok(parent) = GetParent(hwnd) {
+                    let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const SettingsState;
+                    if let Some(st) = ptr.as_ref() {
+                        FillRect(hdc, &rc, st.colors.vu_track_brush);
+
+                        let pad = 2;
+                        let inner_w = (rc.right - rc.left - pad * 2).max(0);
+                        let level = st.vu_smoothed.clamp(0.0, 1.0);
+                        let fill_w = ((inner_w as f32) * level).round() as i32;
+
+                        if fill_w > 0 {
+                            let green_end = ((inner_w as f32) * 0.65).round() as i32;
+                            let amber_end = ((inner_w as f32) * 0.85).round() as i32;
+                            let left = rc.left + pad;
+                            let top = rc.top + pad;
+                            let bottom = (rc.bottom - pad).max(top);
+
+                            let g_w = fill_w.min(green_end);
+                            if g_w > 0 {
+                                let g_rc = RECT {
+                                    left,
+                                    top,
+                                    right: left + g_w,
+                                    bottom,
+                                };
+                                FillRect(hdc, &g_rc, st.colors.vu_green_brush);
+                            }
+
+                            if fill_w > green_end {
+                                let a_end = fill_w.min(amber_end);
+                                let a_rc = RECT {
+                                    left: left + green_end,
+                                    top,
+                                    right: left + a_end,
+                                    bottom,
+                                };
+                                FillRect(hdc, &a_rc, st.colors.vu_amber_brush);
+                            }
+
+                            if fill_w > amber_end {
+                                let r_rc = RECT {
+                                    left: left + amber_end,
+                                    top,
+                                    right: left + fill_w,
+                                    bottom,
+                                };
+                                FillRect(hdc, &r_rc, st.colors.vu_red_brush);
+                            }
+                        }
+
+                        FrameRect(hdc, &rc, st.colors.vu_border_brush);
+                    }
+                }
+
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn start_settings_update_check(hwnd: HWND, st: &mut SettingsState) {
+    if st.checking_updates {
+        return;
+    }
+    st.checking_updates = true;
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+            let _ = EnableWindow(btn, false);
+        }
+        set_text_id(
+            hwnd,
+            IDC_CHECK_UPDATES,
+            if fr { "Vérification..." } else { "Checking..." },
+        );
+        set_text_id(
+            hwnd,
+            IDC_UPDATE_STATUS,
+            if fr {
+                "Contact de GitHub Releases..."
+            } else {
+                "Contacting GitHub Releases..."
+            },
+        );
+    }
+
+    let hwnd_raw = hwnd.0 as usize;
+    let res = thread::Builder::new()
+        .name("altf10-settings-update".to_string())
+        .spawn(move || {
+            let outcome = util::check_for_updates();
+            let target = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(Some(target)).as_bool() {
+                    let raw = Box::into_raw(Box::new(outcome));
+                    if PostMessageW(
+                        Some(target),
+                        WM_SETTINGS_UPDATE_RESULT,
+                        WPARAM(0),
+                        LPARAM(raw as isize),
+                    )
+                    .is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+        });
+
+    if res.is_err() {
+        st.checking_updates = false;
+        unsafe {
+            if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+                let _ = EnableWindow(btn, true);
+            }
+            set_text_id(
+                hwnd,
+                IDC_CHECK_UPDATES,
+                if fr { "Vérifier les mises à jour" } else { "Check for updates" },
+            );
+        }
+    }
+}
+
+unsafe fn handle_settings_update_result(
+    hwnd: HWND,
+    st: &mut SettingsState,
+    outcome: UpdateCheckResult,
+) {
+    st.checking_updates = false;
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+            let _ = EnableWindow(btn, true);
+        }
+        set_text_id(
+            hwnd,
+            IDC_CHECK_UPDATES,
+            if fr { "Vérifier les mises à jour" } else { "Check for updates" },
+        );
+        match outcome {
+            UpdateCheckResult::UpToDate { current_sha } => {
+                let msg = if fr {
+                    format!("✓ Vous êtes à jour ({current_sha}).")
+                } else {
+                    format!("✓ You are up to date ({current_sha}).")
+                };
+                set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+            }
+            UpdateCheckResult::UpdateAvailable { latest_sha, url } => {
+                let msg = if fr {
+                    format!("Nouvelle version disponible ({latest_sha}) — page GitHub ouverte.")
+                } else {
+                    format!("Update available ({latest_sha}) — opened GitHub release page.")
+                };
+                set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+                util::open_url(&url);
+            }
+            UpdateCheckResult::Error(err) => {
+                let msg = if fr {
+                    format!("Erreur lors de la vérification : {err}")
+                } else {
+                    format!("Update check failed: {err}")
+                };
+                set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+            }
+        }
     }
 }
 
@@ -1896,13 +2349,16 @@ unsafe fn update_ram_estimate(hwnd: HWND, st: &SettingsState) {
     unsafe {
         let cfg = collect_config(hwnd, st);
         let est_mb = cfg.estimate_ram_mb();
-        let text = format!(
-            "Estimated peak buffer: ~{est_mb} MB RAM\n(Lower in VBR / idle desktop thanks to VFR skip)"
-        );
-        if let Ok(lbl) = GetDlgItem(Some(hwnd), IDC_RAM_EST) {
-            let w = util::wide(&text);
-            let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
-        }
+        let text = if st.lang == LanguagePref::Fr {
+            format!(
+                "Estimation RAM max du buffer : ~{est_mb} Mo\n(Plus bas en VBR / bureau grâce au VFR idle skip)"
+            )
+        } else {
+            format!(
+                "Estimated peak buffer: ~{est_mb} MB RAM\n(Lower in VBR / idle desktop thanks to VFR skip)"
+            )
+        };
+        set_text_id(hwnd, IDC_RAM_EST, &text);
     }
 }
 
@@ -1912,6 +2368,15 @@ unsafe fn read_theme(hwnd: HWND) -> ThemePref {
             1 => ThemePref::Light,
             2 => ThemePref::Dark,
             _ => ThemePref::System,
+        }
+    }
+}
+
+unsafe fn read_language(hwnd: HWND) -> LanguagePref {
+    unsafe {
+        match combo_get_sel(hwnd, IDC_LANGUAGE) {
+            1 => LanguagePref::En,
+            _ => LanguagePref::Fr,
         }
     }
 }
@@ -1966,10 +2431,12 @@ unsafe fn collect_config(hwnd: HWND, st: &SettingsState) -> Config {
             cfg.gop_seconds = gop;
         }
         cfg.capture_backend = match combo_get_sel(hwnd, IDC_BACKEND) {
-            1 => CaptureBackendPref::Wgc,
-            2 => CaptureBackendPref::Dxgi,
+            1 => CaptureBackendPref::Dxgi,
+            2 => CaptureBackendPref::Wgc,
             _ => CaptureBackendPref::Auto,
         };
+        cfg.ten_bit = get_check(hwnd, IDC_TEN_BIT);
+        cfg.keep_stretched = get_check(hwnd, IDC_KEEP_STRETCHED);
         cfg.capture_cursor = get_check(hwnd, IDC_CURSOR);
         cfg.idle_frame_skip = get_check(hwnd, IDC_IDLE_SKIP);
 
@@ -2010,16 +2477,20 @@ unsafe fn collect_config(hwnd: HWND, st: &SettingsState) -> Config {
         }
 
         cfg.sort_by_game_folder = get_check(hwnd, IDC_SORT_GAME_FOLDERS);
+        cfg.copy_to_clipboard = get_check(hwnd, IDC_COPY_CLIPBOARD);
         cfg.play_sound = get_check(hwnd, IDC_PLAY_SOUND);
         cfg.show_notification = get_check(hwnd, IDC_SHOW_NOTIF);
+
+        cfg.games_only = get_check(hwnd, IDC_GAMES_ONLY);
         cfg.theme = read_theme(hwnd);
+        cfg.language = read_language(hwnd);
         cfg.autostart = get_check(hwnd, IDC_AUTOSTART);
         cfg
     }
 }
 
 /// Open the modern Windows folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
-unsafe fn browse_folder(owner: HWND) -> Option<String> {
+unsafe fn browse_folder(owner: HWND, lang: LanguagePref) -> Option<String> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -2027,7 +2498,12 @@ unsafe fn browse_folder(owner: HWND) -> Option<String> {
         dialog
             .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
             .ok()?;
-        dialog.SetTitle(w!("Select Clips Output Folder")).ok()?;
+        let title = if lang == LanguagePref::Fr {
+            w!("Choisir le dossier de sortie des clips")
+        } else {
+            w!("Select Clips Output Folder")
+        };
+        dialog.SetTitle(title).ok()?;
         dialog.Show(Some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -2047,6 +2523,51 @@ unsafe fn set_ctrl_font(hwnd: HWND, font: HFONT) {
             Some(WPARAM(font.0 as usize)),
             Some(LPARAM(1)),
         );
+    }
+}
+
+unsafe fn set_text_id(parent: HWND, id: i32, text: &str) {
+    unsafe {
+        if let Ok(ctrl) = GetDlgItem(Some(parent), id) {
+            let w = util::wide(text);
+            let _ = SetWindowTextW(ctrl, PCWSTR(w.as_ptr()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_ownerdraw_tab(
+    parent: HWND,
+    hinst: HINSTANCE,
+    text: &str,
+    x: i32,
+    y: i32,
+    w_px: i32,
+    h_px: i32,
+    id: i32,
+    font: HFONT,
+    s: impl Fn(i32) -> i32,
+) -> HWND {
+    unsafe {
+        let txt = util::wide(text);
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            PCWSTR(txt.as_ptr()),
+            style,
+            s(x),
+            s(y),
+            s(w_px),
+            s(h_px),
+            Some(parent),
+            Some(HMENU(id as isize as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        set_ctrl_font(h, font);
+        h
     }
 }
 

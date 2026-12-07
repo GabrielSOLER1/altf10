@@ -16,8 +16,15 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
+};
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, HANDLE, HMODULE, LUID, POINT, RECT, TRUE, WAIT_OBJECT_0,
+    CloseHandle, E_FAIL, ERROR_SUCCESS, HANDLE, HMODULE, LUID, POINT, RECT, TRUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -38,7 +45,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
@@ -48,11 +56,14 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
     IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
+};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread,
+    INFINITE, SetEvent, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_BELOW_NORMAL,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -198,6 +209,7 @@ struct OutputTarget {
     adapter_luid: LUID,
     output: IDXGIOutput,
     hmonitor: HMONITOR,
+    gdi_device_name: [u16; 32],
     info: MonitorInfo,
 }
 
@@ -244,6 +256,7 @@ fn enumerate_dxgi_outputs() -> Vec<OutputTarget> {
                 adapter_luid: adapter_desc.AdapterLuid,
                 output,
                 hmonitor: desc.Monitor,
+                gdi_device_name: desc.DeviceName,
                 info: MonitorInfo {
                     index,
                     name,
@@ -355,7 +368,142 @@ fn compute_output_size(src_w: u32, src_h: u32, target_height: u32) -> (u32, u32)
     (w.max(2), h.max(2))
 }
 
-/// Hardware fixed-function BGRA -> NV12 converter & scaler via `ID3D11VideoProcessor`.
+fn utf16_cstr_eq(a: &[u16], b: &[u16]) -> bool {
+    let a_len = a.iter().position(|&c| c == 0).unwrap_or(a.len());
+    let b_len = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    a[..a_len] == b[..b_len]
+}
+
+/// Detect when a landscape monitor is running a non-native stretched fullscreen resolution
+/// (e.g. 4:3 1280x960 or 1440x1080 stretched onto a 16:9 1920x1080 or 2560x1440 panel)
+/// and return the effective panel-aspect desktop dimensions so `VideoProcessorConverter`
+/// stretches the video output to match what the player sees on screen.
+fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || src_w <= src_h {
+        return None;
+    }
+
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+    } != ERROR_SUCCESS
+        || num_paths == 0
+    {
+        return None;
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+    } != ERROR_SUCCESS
+    {
+        return None;
+    }
+    paths.truncate(num_paths as usize);
+
+    let mut panel_size: Option<(u32, u32)> = None;
+    for path in &paths {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        if !utf16_cstr_eq(&src_name.viewGdiDeviceName, gdi_name) {
+            continue;
+        }
+
+        let mut pref = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                size: size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut pref.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        if pref.width > 0 && pref.height > 0 {
+            panel_size = Some((pref.width, pref.height));
+            break;
+        }
+    }
+
+    let (panel_w, panel_h) = panel_size?;
+    if panel_w <= panel_h {
+        return None;
+    }
+
+    let src_ar = src_w as f64 / src_h as f64;
+    let panel_ar = panel_w as f64 / panel_h as f64;
+    if (src_ar - panel_ar).abs() < 0.05 {
+        return None;
+    }
+
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let (_desk_w, desk_h) = if unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(gdi_name.as_ptr()),
+            ENUM_REGISTRY_SETTINGS,
+            &mut mode,
+        )
+    }
+    .as_bool()
+        && mode.dmPelsWidth > 0
+        && mode.dmPelsHeight > 0
+    {
+        (mode.dmPelsWidth, mode.dmPelsHeight)
+    } else {
+        (panel_w, panel_h)
+    };
+
+    let stretched_h = (desk_h & !1).max(2);
+    let stretched_w = (((desk_h as u64 * panel_w as u64) / panel_h as u64) as u32 & !1).max(2);
+    Some((stretched_w, stretched_h))
+}
+
+fn resolve_output_size(
+    cfg: &VideoCaptureConfig,
+    gdi_name: &[u16; 32],
+    src_w: u32,
+    src_h: u32,
+) -> (u32, u32) {
+    let (eff_w, eff_h) = if cfg.keep_stretched {
+        if let Some((sw, sh)) = stretched_source_size(gdi_name, src_w, src_h) {
+            log_info!(
+                "Stretched resolution detected ({src_w}x{src_h} -> {sw}x{sh}); stretching output to native panel aspect ratio"
+            );
+            (sw, sh)
+        } else {
+            (src_w, src_h)
+        }
+    } else {
+        (src_w, src_h)
+    };
+    compute_output_size(eff_w, eff_h, cfg.height)
+}
+
+/// Hardware fixed-function BGRA -> NV12/P010 converter & scaler via `ID3D11VideoProcessor`.
 /// Uses zero 3D shaders and keeps all pixel data 100% on GPU.
 struct VideoProcessorConverter {
     device: ID3D11Device,
@@ -375,15 +523,17 @@ struct VideoProcessorConverter {
 }
 
 impl VideoProcessorConverter {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         src_w: u32,
         src_h: u32,
-        target_height: u32,
+        dst_w: u32,
+        dst_h: u32,
         fps: u32,
+        ten_bit: bool,
     ) -> Result<Self> {
-        let (dst_w, dst_h) = compute_output_size(src_w, src_h, target_height);
         let video_device: ID3D11VideoDevice = device.cast()?;
         let video_context: ID3D11VideoContext = context.cast()?;
 
@@ -416,7 +566,7 @@ impl VideoProcessorConverter {
             _bitfield: (1 << 2) | (2 << 4), // Full-range RGB input with BT.709 matrix
         };
         let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (1 << 4), // BT.709 limited-range NV12 output (standard MP4)
+            _bitfield: (1 << 2) | (1 << 4), // BT.709 limited-range YUV output (standard MP4)
         };
 
         let src_rect = RECT {
@@ -446,14 +596,19 @@ impl VideoProcessorConverter {
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
         }
 
-        // Allocate a small pool of NV12 textures so the async hardware encoder can read the
+        // Allocate a small pool of NV12/P010 textures so the async hardware encoder can read the
         // previous frame while VideoProcessorBlt writes the next one without stalling the GPU.
+        let out_format = if ten_bit {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: dst_w,
             Height: dst_h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
+            Format: out_format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -1523,19 +1678,20 @@ struct EncodeSession {
 }
 
 impl EncodeSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         adapter_luid: LUID,
+        gdi_name: &[u16; 32],
         cfg: &VideoCaptureConfig,
         src_w: u32,
         src_h: u32,
     ) -> Result<Self> {
-        let converter =
-            VideoProcessorConverter::new(device, context, src_w, src_h, cfg.height, cfg.fps)?;
-        let params = EncoderParams {
-            width: converter.dst_w,
-            height: converter.dst_h,
+        let (dst_w, dst_h) = resolve_output_size(cfg, gdi_name, src_w, src_h);
+        let mut params = EncoderParams {
+            width: dst_w,
+            height: dst_h,
             fps: cfg.fps.max(1),
             codec: cfg.codec,
             rate_control: cfg.rate_control,
@@ -1543,8 +1699,31 @@ impl EncodeSession {
             quality_preset: cfg.quality_preset,
             quality_level: cfg.quality_level,
             gop_seconds: cfg.gop_seconds,
+            ten_bit: cfg.ten_bit,
         };
-        let encoder = HardwareEncoder::new(device, adapter_luid, &params)?;
+        let mut encoder = HardwareEncoder::new(device, adapter_luid, &params)?;
+        let converter = if encoder.is_ten_bit() {
+            match VideoProcessorConverter::new(
+                device, context, src_w, src_h, dst_w, dst_h, cfg.fps, true,
+            ) {
+                Ok(conv) => conv,
+                Err(e) => {
+                    log_info!(
+                        "10-bit P010 VideoProcessor pool unavailable ({e}); reopening encoder in 8-bit NV12"
+                    );
+                    drop(encoder);
+                    params.ten_bit = false;
+                    encoder = HardwareEncoder::new(device, adapter_luid, &params)?;
+                    VideoProcessorConverter::new(
+                        device, context, src_w, src_h, dst_w, dst_h, cfg.fps, false,
+                    )?
+                }
+            }
+        } else {
+            VideoProcessorConverter::new(
+                device, context, src_w, src_h, dst_w, dst_h, cfg.fps, false,
+            )?
+        };
         let last_extradata_len = encoder.extradata().len();
 
         Ok(Self {
@@ -1565,6 +1744,7 @@ impl EncodeSession {
                 width: self.converter.dst_w,
                 height: self.converter.dst_h,
                 fps,
+                ten_bit: self.encoder.is_ten_bit(),
                 extradata,
             });
         }
@@ -1586,6 +1766,7 @@ impl EncodeSession {
         fps: u32,
     ) -> Result<()> {
         let codec = self.encoder.codec();
+        let ten_bit = self.encoder.is_ten_bit();
         let width = self.converter.dst_w;
         let height = self.converter.dst_h;
         let mut need_extradata = self.last_extradata_len == 0;
@@ -1604,6 +1785,7 @@ impl EncodeSession {
                                 width,
                                 height,
                                 fps,
+                                ten_bit,
                                 extradata: extra,
                             });
                         }
@@ -1628,12 +1810,35 @@ impl EncodeSession {
     }
 }
 
+fn format_active_status(
+    dst_w: u32,
+    dst_h: u32,
+    fps: u32,
+    codec: VideoCodec,
+    ten_bit: bool,
+    backend_name: &str,
+) -> String {
+    if ten_bit {
+        format!(
+            "Active — {dst_w}x{dst_h} @ {fps} fps ({} 10-bit, {backend_name})",
+            codec.as_str()
+        )
+    } else {
+        format!(
+            "Active — {dst_w}x{dst_h} @ {fps} fps ({}, {backend_name})",
+            codec.as_str()
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_status(
     status: &Arc<Mutex<PipelineStatus>>,
     active: bool,
     backend: &str,
     encoder_name: &str,
     codec: Option<VideoCodec>,
+    ten_bit: bool,
     message: String,
 ) {
     if let Ok(mut guard) = status.lock() {
@@ -1642,6 +1847,7 @@ fn update_status(
         guard.backend = backend.to_string();
         guard.encoder_name = encoder_name.to_string();
         guard.codec = codec;
+        guard.ten_bit = ten_bit;
         guard.message = message;
     }
 }
@@ -1653,15 +1859,22 @@ pub fn run(
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<PipelineStatus>>,
 ) {
+    // Keep the video capture/encode thread below normal priority so it never preempts games.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
     let _com_guard = ComWinRtGuard::init();
     let timer = HighResTimer::new();
 
     log_info!(
-        "Video pipeline starting: monitor={}, height={}, fps={}, codec={:?}, idle_skip={}, backend={:?}",
+        "Video pipeline starting: monitor={}, height={}, fps={}, codec={:?}, ten_bit={}, keep_stretched={}, idle_skip={}, backend={:?}",
         cfg.monitor,
         cfg.height,
         cfg.fps,
         cfg.codec,
+        cfg.ten_bit,
+        cfg.keep_stretched,
         cfg.idle_frame_skip,
         cfg.backend
     );
@@ -1673,6 +1886,7 @@ pub fn run(
             "",
             "",
             None,
+            false,
             "Initializing capture...".to_string(),
         );
 
@@ -1685,6 +1899,7 @@ pub fn run(
                 "",
                 "",
                 None,
+                false,
                 "No monitor detected".to_string(),
             );
             sleep_interruptible(1000, &stop);
@@ -1702,6 +1917,7 @@ pub fn run(
                     "",
                     "",
                     None,
+                    false,
                     format!("GPU init failed: {e}"),
                 );
                 sleep_interruptible(1000, &stop);
@@ -1725,6 +1941,7 @@ pub fn run(
                     "",
                     "",
                     None,
+                    false,
                     format!("Capture init failed: {e}"),
                 );
                 sleep_interruptible(1000, &stop);
@@ -1740,6 +1957,7 @@ pub fn run(
             &device,
             &context,
             target.adapter_luid,
+            &target.gdi_device_name,
             &cfg,
             src_w,
             src_h,
@@ -1753,6 +1971,7 @@ pub fn run(
                     backend.name(),
                     "",
                     None,
+                    false,
                     format!("Encoder init failed: {e}"),
                 );
                 sleep_interruptible(1000, &stop);
@@ -1767,13 +1986,14 @@ pub fn run(
             backend.name(),
             session.encoder.name(),
             Some(session.encoder.codec()),
-            format!(
-                "Active — {}x{} @ {} fps ({}, {})",
+            session.encoder.is_ten_bit(),
+            format_active_status(
                 session.converter.dst_w,
                 session.converter.dst_h,
                 cfg.fps,
-                session.encoder.codec().as_str(),
-                backend.name()
+                session.encoder.codec(),
+                session.encoder.is_ten_bit(),
+                backend.name(),
             ),
         );
 
@@ -1782,6 +2002,7 @@ pub fn run(
             &device,
             &context,
             target.adapter_luid,
+            &target.gdi_device_name,
             &mut backend,
             &mut session,
             &ring,
@@ -1802,7 +2023,7 @@ pub fn run(
         }
     }
 
-    update_status(&status, false, "", "", None, "Stopped".to_string());
+    update_status(&status, false, "", "", None, false, "Stopped".to_string());
     log_info!("Video pipeline stopped");
 }
 
@@ -1812,6 +2033,7 @@ fn run_capture_loop(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     adapter_luid: LUID,
+    gdi_name: &[u16; 32],
     backend: &mut CaptureBackend,
     session: &mut EncodeSession,
     ring: &Arc<Mutex<RingBuffer>>,
@@ -1878,6 +2100,7 @@ fn run_capture_loop(
                             device,
                             context,
                             adapter_luid,
+                            gdi_name,
                             cfg,
                             backend.name(),
                             width,
@@ -1931,6 +2154,7 @@ fn run_capture_loop(
                             device,
                             context,
                             adapter_luid,
+                            gdi_name,
                             cfg,
                             backend.name(),
                             width,
@@ -1981,6 +2205,7 @@ fn recreate_session(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     adapter_luid: LUID,
+    gdi_name: &[u16; 32],
     cfg: &VideoCaptureConfig,
     backend_name: &str,
     new_w: u32,
@@ -1989,16 +2214,49 @@ fn recreate_session(
     ring: &Arc<Mutex<RingBuffer>>,
     status: &Arc<Mutex<PipelineStatus>>,
 ) -> std::result::Result<(), String> {
+    let (new_dst_w, new_dst_h) = resolve_output_size(cfg, gdi_name, new_w, new_h);
+    if new_dst_w == session.converter.dst_w && new_dst_h == session.converter.dst_h {
+        log_info!(
+            "Source resolution changed ({}x{} -> {}x{}) with unchanged output {}x{}; recreating converter only (encoder & replay buffer preserved)",
+            session.src_w,
+            session.src_h,
+            new_w,
+            new_h,
+            new_dst_w,
+            new_dst_h
+        );
+        let new_converter = VideoProcessorConverter::new(
+            device,
+            context,
+            new_w,
+            new_h,
+            new_dst_w,
+            new_dst_h,
+            cfg.fps,
+            session.encoder.is_ten_bit(),
+        )
+        .map_err(|e| format!("Failed to recreate converter for {new_w}x{new_h}: {e}"))?;
+        session.converter = new_converter;
+        session.src_w = new_w;
+        session.src_h = new_h;
+        return Ok(());
+    }
+
     log_info!(
-        "Resolution changed ({}x{} -> {}x{}); recreating converter and encoder",
+        "Resolution changed ({}x{} -> {}x{}, output {}x{} -> {}x{}); recreating converter and encoder",
         session.src_w,
         session.src_h,
         new_w,
-        new_h
+        new_h,
+        session.converter.dst_w,
+        session.converter.dst_h,
+        new_dst_w,
+        new_dst_h
     );
     session.drain_into(ring);
-    let mut new_session = EncodeSession::new(device, context, adapter_luid, cfg, new_w, new_h)
-        .map_err(|e| format!("Failed to recreate encoder for {new_w}x{new_h}: {e}"))?;
+    let mut new_session =
+        EncodeSession::new(device, context, adapter_luid, gdi_name, cfg, new_w, new_h)
+            .map_err(|e| format!("Failed to recreate encoder for {new_w}x{new_h}: {e}"))?;
     new_session.publish_format(ring, cfg.fps.max(1));
     update_status(
         status,
@@ -2006,13 +2264,14 @@ fn recreate_session(
         backend_name,
         new_session.encoder.name(),
         Some(new_session.encoder.codec()),
-        format!(
-            "Active — {}x{} @ {} fps ({}, {})",
+        new_session.encoder.is_ten_bit(),
+        format_active_status(
             new_session.converter.dst_w,
             new_session.converter.dst_h,
             cfg.fps,
-            new_session.encoder.codec().as_str(),
-            backend_name
+            new_session.encoder.codec(),
+            new_session.encoder.is_ten_bit(),
+            backend_name,
         ),
     );
     *session = new_session;

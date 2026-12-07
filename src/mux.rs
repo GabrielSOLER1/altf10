@@ -4,7 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::clock::SECOND;
 use crate::nal::{self, Av1Config, H264Config, HevcConfig};
@@ -59,17 +59,45 @@ struct ChunkWrite {
     end_sample: usize,
 }
 
-/// Write a zero-copy `ClipSnapshot` to an MP4 file on disk using a 256 KiB buffered writer.
+/// Atomically write a zero-copy `ClipSnapshot` to an MP4 file on disk.
+///
+/// Writes into a sibling `<filename>.tmp` file using a 256 KiB buffered writer, flushes and
+/// calls `sync_data()`, closes the file handle (required on Windows before rename), and
+/// renames it into place. Removes the temporary file on any error so partial MP4s are never left behind.
 pub fn write_clip_mp4(clip: &ClipSnapshot, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let file = File::create(path)?;
-    let mut writer = BufWriter::with_capacity(FILE_BUFFER_CAPACITY, file);
-    mux_clip_to_writer(clip, &mut writer)?;
-    writer.flush()
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let write_result = (|| -> io::Result<()> {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(FILE_BUFFER_CAPACITY, file);
+        mux_clip_to_writer(clip, &mut writer)?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_data()?;
+        // Explicitly drop `file` so the OS handle is closed before `fs::rename` (required on Windows).
+        drop(file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 /// Stream-mux a zero-copy `ClipSnapshot` into any `Write` sink in faststart order
@@ -349,7 +377,10 @@ fn extract_codec_config(clip: &ClipSnapshot) -> io::Result<VideoCodecConfig> {
         }
         VideoCodec::Hevc => {
             if let Some(cfg) = nal::extract_hevc_config(&clip.format.extradata) {
-                return Ok(VideoCodecConfig::Hevc(cfg));
+                return Ok(VideoCodecConfig::Hevc(apply_hevc_ten_bit_fallback(
+                    cfg,
+                    clip.format.ten_bit,
+                )));
             }
             let mut vps: Option<Vec<u8>> = None;
             let mut sps: Option<Vec<u8>> = None;
@@ -387,7 +418,11 @@ fn extract_codec_config(clip: &ClipSnapshot) -> io::Result<VideoCodecConfig> {
             }
 
             if let (Some(v), Some(s), Some(p)) = (vps, sps, pps) {
-                return Ok(VideoCodecConfig::Hevc(nal::build_hevc_config(v, s, p)));
+                let cfg = nal::build_hevc_config(v, s, p);
+                return Ok(VideoCodecConfig::Hevc(apply_hevc_ten_bit_fallback(
+                    cfg,
+                    clip.format.ten_bit,
+                )));
             }
 
             Err(io::Error::new(
@@ -399,7 +434,10 @@ fn extract_codec_config(clip: &ClipSnapshot) -> io::Result<VideoCodecConfig> {
             let mut fallback: Option<Av1Config> = None;
             if let Some(cfg) = nal::extract_av1_config(&clip.format.extradata) {
                 if !cfg.seq_header_obu.is_empty() {
-                    return Ok(VideoCodecConfig::Av1(cfg));
+                    return Ok(VideoCodecConfig::Av1(apply_av1_ten_bit_fallback(
+                        cfg,
+                        clip.format.ten_bit,
+                    )));
                 }
                 fallback = Some(cfg);
             }
@@ -418,12 +456,18 @@ fn extract_codec_config(clip: &ClipSnapshot) -> io::Result<VideoCodecConfig> {
 
             for buf in sources {
                 if let Some(cfg) = nal::extract_av1_config(buf) {
-                    return Ok(VideoCodecConfig::Av1(cfg));
+                    return Ok(VideoCodecConfig::Av1(apply_av1_ten_bit_fallback(
+                        cfg,
+                        clip.format.ten_bit,
+                    )));
                 }
             }
 
             if let Some(cfg) = fallback {
-                return Ok(VideoCodecConfig::Av1(cfg));
+                return Ok(VideoCodecConfig::Av1(apply_av1_ten_bit_fallback(
+                    cfg,
+                    clip.format.ten_bit,
+                )));
             }
 
             Err(io::Error::new(
@@ -432,6 +476,342 @@ fn extract_codec_config(clip: &ClipSnapshot) -> io::Result<VideoCodecConfig> {
             ))
         }
     }
+}
+
+/// If the stream is marked 10-bit and HEVC SPS bit-depth parsing fell back to 8-bit defaults
+/// because the SPS was truncated, populate 10-bit (`minus8 = 2`) fallback values.
+/// Parsed values from complete SPS NALs are preserved verbatim.
+fn apply_hevc_ten_bit_fallback(mut cfg: HevcConfig, ten_bit: bool) -> HevcConfig {
+    if ten_bit
+        && cfg.bit_depth_luma_minus8 == 0
+        && cfg.bit_depth_chroma_minus8 == 0
+        && !hevc_sps_has_bit_depth(&cfg.sps)
+    {
+        cfg.bit_depth_luma_minus8 = 2;
+        cfg.bit_depth_chroma_minus8 = 2;
+    }
+    cfg
+}
+
+/// If the stream is marked 10-bit and AV1 Sequence Header OBU color-config parsing fell back to
+/// 8-bit defaults because the OBU was truncated, set `high_bitdepth = true`.
+/// Parsed values from complete Sequence Header OBUs (or raw `av1C` records) are preserved verbatim.
+fn apply_av1_ten_bit_fallback(mut cfg: Av1Config, ten_bit: bool) -> Av1Config {
+    if ten_bit
+        && !cfg.high_bitdepth
+        && !cfg.seq_header_obu.is_empty()
+        && !av1_seq_header_has_color_bitdepth(&cfg.seq_header_obu)
+    {
+        cfg.high_bitdepth = true;
+    }
+    cfg
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn remaining_bits(&self) -> usize {
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> bool {
+        if n > self.remaining_bits() {
+            return false;
+        }
+        self.bit_pos += n;
+        true
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u64> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 64 || n > self.remaining_bits() {
+            return None;
+        }
+        let mut val = 0u64;
+        for _ in 0..n {
+            let byte = self.data[self.bit_pos >> 3];
+            let shift = 7 - (self.bit_pos & 7);
+            val = (val << 1) | u64::from((byte >> shift) & 1);
+            self.bit_pos += 1;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u64> {
+        let mut leading_zeros = 0usize;
+        loop {
+            let bit = self.read_bits(1)?;
+            if bit == 1 {
+                break;
+            }
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        Some(((1u64 << leading_zeros) - 1) + suffix)
+    }
+
+    fn read_uvlc(&mut self) -> Option<u64> {
+        let mut leading_zeros = 0usize;
+        loop {
+            let done = self.read_bits(1)?;
+            if done != 0 {
+                break;
+            }
+            leading_zeros += 1;
+            if leading_zeros >= 32 {
+                return Some((1u64 << 32) - 1);
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let value = self.read_bits(leading_zeros)?;
+        Some(value + (1u64 << leading_zeros) - 1)
+    }
+}
+
+/// Returns `true` if `sps_nal` contains complete syntax up through `bit_depth_chroma_minus8`.
+fn hevc_sps_has_bit_depth(sps_nal: &[u8]) -> bool {
+    if sps_nal.len() <= 2 {
+        return false;
+    }
+    let mut rbsp = Vec::with_capacity(sps_nal.len() - 2);
+    let mut zeros = 0u32;
+    for &b in &sps_nal[2..] {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+
+    let mut br = BitReader::new(&rbsp);
+    if !br.skip_bits(4) {
+        return false;
+    }
+    let Some(max_sub_layers_minus1) = br.read_bits(3) else {
+        return false;
+    };
+    // temporal_id_nesting_flag (1) + general profile_tier_level (2+1+5+32+48+8 = 96 bits)
+    if !br.skip_bits(97) {
+        return false;
+    }
+
+    let max_sub_layers = max_sub_layers_minus1 as usize;
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers {
+        let (Some(p), Some(l)) = (br.read_bits(1), br.read_bits(1)) else {
+            return false;
+        };
+        sub_profile[i] = p != 0;
+        sub_level[i] = l != 0;
+    }
+    if max_sub_layers > 0 && !br.skip_bits((8 - max_sub_layers) * 2) {
+        return false;
+    }
+    for i in 0..max_sub_layers {
+        if sub_profile[i] && !br.skip_bits(88) {
+            return false;
+        }
+        if sub_level[i] && !br.skip_bits(8) {
+            return false;
+        }
+    }
+
+    if br.read_ue().is_none() {
+        return false;
+    }
+    let Some(chroma_format_idc) = br.read_ue() else {
+        return false;
+    };
+    if chroma_format_idc == 3 && !br.skip_bits(1) {
+        return false;
+    }
+    if br.read_ue().is_none() || br.read_ue().is_none() {
+        return false;
+    }
+    let Some(conformance_window_flag) = br.read_bits(1) else {
+        return false;
+    };
+    if conformance_window_flag != 0 {
+        for _ in 0..4 {
+            if br.read_ue().is_none() {
+                return false;
+            }
+        }
+    }
+    br.read_ue().is_some() && br.read_ue().is_some()
+}
+
+/// Returns `true` if `raw_obu` contains a Sequence Header OBU complete up through
+/// `color_config()`'s `high_bitdepth` bit.
+fn av1_seq_header_has_color_bitdepth(raw_obu: &[u8]) -> bool {
+    let Some(obu) = nal::split_av1_obus(raw_obu).next() else {
+        return false;
+    };
+    let mut br = BitReader::new(obu.payload);
+    // seq_profile (3) + still_picture (1)
+    if !br.skip_bits(4) {
+        return false;
+    }
+    let Some(reduced_still_picture_header) = br.read_bits(1) else {
+        return false;
+    };
+
+    if reduced_still_picture_header != 0 {
+        if !br.skip_bits(5) {
+            return false;
+        }
+    } else {
+        let Some(timing_info_present_flag) = br.read_bits(1) else {
+            return false;
+        };
+        let mut decoder_model_info_present_flag = 0u64;
+        let mut buffer_delay_length_minus_1 = 0usize;
+
+        if timing_info_present_flag != 0 {
+            if !br.skip_bits(64) {
+                return false;
+            }
+            let Some(equal_picture_interval) = br.read_bits(1) else {
+                return false;
+            };
+            if equal_picture_interval != 0 && br.read_uvlc().is_none() {
+                return false;
+            }
+            let Some(dmip) = br.read_bits(1) else {
+                return false;
+            };
+            decoder_model_info_present_flag = dmip;
+            if decoder_model_info_present_flag != 0 {
+                let Some(bdl) = br.read_bits(5) else {
+                    return false;
+                };
+                buffer_delay_length_minus_1 = bdl as usize;
+                if !br.skip_bits(42) {
+                    return false;
+                }
+            }
+        }
+
+        let Some(initial_display_delay_present_flag) = br.read_bits(1) else {
+            return false;
+        };
+        let Some(operating_points_cnt_minus_1) = br.read_bits(5) else {
+            return false;
+        };
+        for _ in 0..=operating_points_cnt_minus_1 {
+            if !br.skip_bits(12) {
+                return false;
+            }
+            let Some(level_idx) = br.read_bits(5) else {
+                return false;
+            };
+            if level_idx > 7 && !br.skip_bits(1) {
+                return false;
+            }
+            if decoder_model_info_present_flag != 0 {
+                let Some(dm_present) = br.read_bits(1) else {
+                    return false;
+                };
+                if dm_present != 0 {
+                    let n = buffer_delay_length_minus_1 + 1;
+                    if !br.skip_bits(2 * n + 1) {
+                        return false;
+                    }
+                }
+            }
+            if initial_display_delay_present_flag != 0 {
+                let Some(idd_present) = br.read_bits(1) else {
+                    return false;
+                };
+                if idd_present != 0 && !br.skip_bits(4) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let (Some(fw), Some(fh)) = (br.read_bits(4), br.read_bits(4)) else {
+        return false;
+    };
+    if !br.skip_bits((fw as usize + 1) + (fh as usize + 1)) {
+        return false;
+    }
+
+    if reduced_still_picture_header == 0 {
+        let Some(frame_id_present) = br.read_bits(1) else {
+            return false;
+        };
+        if frame_id_present != 0 && !br.skip_bits(7) {
+            return false;
+        }
+    }
+
+    if !br.skip_bits(3) {
+        return false;
+    }
+
+    if reduced_still_picture_header == 0 {
+        if !br.skip_bits(4) {
+            return false;
+        }
+        let Some(enable_order_hint) = br.read_bits(1) else {
+            return false;
+        };
+        if enable_order_hint != 0 && !br.skip_bits(2) {
+            return false;
+        }
+        let Some(seq_choose_sc) = br.read_bits(1) else {
+            return false;
+        };
+        let seq_force_sc = if seq_choose_sc != 0 {
+            2
+        } else {
+            let Some(v) = br.read_bits(1) else {
+                return false;
+            };
+            v
+        };
+        if seq_force_sc > 0 {
+            let Some(seq_choose_int_mv) = br.read_bits(1) else {
+                return false;
+            };
+            if seq_choose_int_mv == 0 && !br.skip_bits(1) {
+                return false;
+            }
+        }
+        if enable_order_hint != 0 && !br.skip_bits(3) {
+            return false;
+        }
+    }
+
+    // enable_superres (1) + enable_cdef (1) + enable_restoration (1) + color_config::high_bitdepth (1)
+    br.skip_bits(4)
 }
 
 /// Compute exact VFR sample durations in 90,000 Hz ticks with RLE compression for `stts`.
@@ -676,6 +1056,7 @@ fn write_video_trak(
         VideoCodecConfig::Hevc(cfg) => write_hvcc(buf, cfg),
         VideoCodecConfig::Av1(cfg) => write_av1c(buf, cfg),
     }
+    write_colr_bt709(buf);
     end_box(buf, entry_start);
     end_box(buf, stsd_start);
 
@@ -783,6 +1164,18 @@ fn write_av1c(buf: &mut Vec<u8>, cfg: &Av1Config) {
     buf.push(0x00);
     // configOBUs: Sequence Header OBU
     buf.extend_from_slice(&cfg.seq_header_obu);
+    end_box(buf, start);
+}
+
+/// Write an ISO/IEC 14496-12 §12.1.5 `colr` (`nclx`) box signalling BT.709 limited (TV) range
+/// (19 bytes total), matching `ID3D11VideoProcessor`'s BT.709 studio-range output.
+fn write_colr_bt709(buf: &mut Vec<u8>) {
+    let start = begin_box(buf, b"colr");
+    buf.extend_from_slice(b"nclx"); // colour_type
+    buf.extend_from_slice(&1u16.to_be_bytes()); // colour_primaries = BT.709
+    buf.extend_from_slice(&1u16.to_be_bytes()); // transfer_characteristics = BT.709
+    buf.extend_from_slice(&1u16.to_be_bytes()); // matrix_coefficients = BT.709
+    buf.push(0x00); // full_range_flag = 0 (limited / TV range 16..235)
     end_box(buf, start);
 }
 
@@ -1053,6 +1446,29 @@ mod tests {
             .unwrap_or_else(|| panic!("missing box {:?}", std::str::from_utf8(tag)))
     }
 
+    fn assert_bt709_colr(sample_entry_children: &[Mp4Box<'_>]) {
+        assert!(
+            sample_entry_children.len() >= 2,
+            "sample entry must contain codec config box and colr box"
+        );
+        assert_eq!(
+            &sample_entry_children[1].tag, b"colr",
+            "colr box must immediately follow codec config box"
+        );
+        let colr = find_box(sample_entry_children, b"colr");
+        assert_eq!(colr.header_len + colr.payload.len(), 19);
+        assert_eq!(
+            colr.payload,
+            &[
+                b'n', b'c', b'l', b'x', // colour_type = nclx
+                0x00, 0x01, // colour_primaries = 1 (BT.709)
+                0x00, 0x01, // transfer_characteristics = 1 (BT.709)
+                0x00, 0x01, // matrix_coefficients = 1 (BT.709)
+                0x00, // full_range_flag = 0 (limited / TV range)
+            ]
+        );
+    }
+
     #[test]
     fn mux_h264_vfr_extracts_sps_pps_from_keyframe_and_writes_faststart() {
         let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
@@ -1078,6 +1494,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 fps: 60,
+                ten_bit: false,
                 extradata: Vec::new(),
             },
             video: vec![
@@ -1136,6 +1553,7 @@ mod tests {
         assert_eq!(avcc.payload[4], 0xFF); // 4-byte length prefix
         let sps_len = u16::from_be_bytes(avcc.payload[6..8].try_into().unwrap()) as usize;
         assert_eq!(&avcc.payload[8..8 + sps_len], sps.as_slice());
+        assert_bt709_colr(&avc1_children);
 
         // Verify true VFR stts: 1500 ticks (1/60s), 180000 ticks (2.0s idle), 1500 ticks (nominal last).
         let stts = find_box(&stbl_children, b"stts");
@@ -1219,6 +1637,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 fps: 60,
+                ten_bit: false,
                 extradata,
             },
             video: vec![
@@ -1305,6 +1724,7 @@ mod tests {
         assert_eq!(hvcc.payload[21] & 0x03, 3); // 4-byte NALU length prefix
         assert_eq!(hvcc.payload[22], 3); // 3 NAL arrays (VPS, SPS, PPS)
         assert_eq!(hvcc.payload[23] & 0x3F, 32); // VPS array first
+        assert_bt709_colr(&hvc1_c);
 
         // Check all 3 audio tracks.
         let expected_audio = [
@@ -1462,6 +1882,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            ten_bit: false,
             extradata: Vec::new(),
         });
         ring.push_video_slice(0, true, &frame0);
@@ -1515,6 +1936,7 @@ mod tests {
         assert_eq!(av1c.payload[2], 0x0D);
         assert_eq!(av1c.payload[3], 0x00); // initial_presentation_delay_present=0
         assert_eq!(&av1c.payload[4..], seq_obu.as_slice());
+        assert_bt709_colr(&av01_c);
 
         // Verify true VFR stts: 1500 ticks (1/60s), 90000 ticks (1.0s idle), 1500 ticks (nominal last).
         let stts = find_box(&v_stbl_c, b"stts");
@@ -1560,5 +1982,206 @@ mod tests {
             assert!(a_off >= mdat_start && a_off + exp_audio.len() <= mdat_end);
             assert_eq!(&mp4[a_off..a_off + exp_audio.len()], exp_audio.as_slice());
         }
+    }
+
+    #[test]
+    fn ten_bit_fallback_applies_to_truncated_hevc_and_av1_headers() {
+        // 1. HEVC with truncated SPS + ten_bit = true -> hvcC falls back to 10-bit (minus8 = 2).
+        let vps = vec![32 << 1, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let truncated_sps = vec![
+            33 << 1,
+            0x01,
+            0x01,
+            0x02, // Main 10 profile_idc = 2
+            0x20,
+            0x00,
+            0x00,
+            0x03,
+            0x00,
+            0xB0,
+            0x00,
+            0x00,
+            0x03,
+            0x00,
+            0x00,
+            0x03,
+            0x00,
+            123, // level_idc = 123, truncated before bit_depth_*
+        ];
+        let pps = vec![34 << 1, 0x01, 0xC1, 0x72, 0xB4];
+        let idr = vec![19 << 1, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
+
+        let mut hevc_extra = Vec::new();
+        for nal in [&vps, &truncated_sps, &pps] {
+            hevc_extra.extend_from_slice(&[0, 0, 0, 1]);
+            hevc_extra.extend_from_slice(nal);
+        }
+        let mut hevc_v0 = vec![0, 0, 0, 1];
+        hevc_v0.extend_from_slice(&idr);
+
+        let hevc_clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::Hevc,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                ten_bit: true,
+                extradata: hevc_extra,
+            },
+            video: vec![EncodedPacket {
+                pts: 0,
+                is_keyframe: true,
+                data: hevc_v0,
+            }],
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+        });
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&hevc_clip, &mut mp4).expect("10-bit HEVC mux should succeed");
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let trak = find_box(&moov_c, b"trak");
+        let trak_c = parse_boxes(trak.payload, trak.file_offset + trak.header_len);
+        let mdia = find_box(&trak_c, b"mdia");
+        let mdia_c = parse_boxes(mdia.payload, mdia.file_offset + mdia.header_len);
+        let minf = find_box(&mdia_c, b"minf");
+        let minf_c = parse_boxes(minf.payload, minf.file_offset + minf.header_len);
+        let stbl = find_box(&minf_c, b"stbl");
+        let stbl_c = parse_boxes(stbl.payload, stbl.file_offset + stbl.header_len);
+        let stsd = find_box(&stbl_c, b"stsd");
+        let entries = parse_boxes(&stsd.payload[8..], stsd.file_offset + stsd.header_len + 8);
+        let hvc1 = find_box(&entries, b"hvc1");
+        let hvc1_c = parse_boxes(&hvc1.payload[78..], hvc1.file_offset + hvc1.header_len + 78);
+        let hvcc = find_box(&hvc1_c, b"hvcC");
+        assert_eq!(hvcc.payload[17] & 0x07, 2); // bit_depth_luma_minus8 = 2 (10-bit)
+        assert_eq!(hvcc.payload[18] & 0x07, 2); // bit_depth_chroma_minus8 = 2 (10-bit)
+        assert_bt709_colr(&hvc1_c);
+
+        // 2. AV1 with truncated Sequence Header OBU + ten_bit = true -> av1C sets high_bitdepth = true.
+        let truncated_seq_obu = [0x0Au8, 0x02, 0x00, 0x00]; // truncated before color_config()
+        let kf_obu = [0x32u8, 0x04, 0x00, 0xDE, 0xAD, 0xBE];
+        let mut av1_frame = Vec::new();
+        av1_frame.extend_from_slice(&truncated_seq_obu);
+        av1_frame.extend_from_slice(&kf_obu);
+
+        let av1_clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::Av1,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                ten_bit: true,
+                extradata: Vec::new(),
+            },
+            video: vec![EncodedPacket {
+                pts: 0,
+                is_keyframe: true,
+                data: av1_frame,
+            }],
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+        });
+
+        let mut av1_mp4 = Vec::new();
+        mux_clip_to_writer(&av1_clip, &mut av1_mp4).expect("10-bit AV1 mux should succeed");
+        let top = parse_boxes(&av1_mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let trak = find_box(&moov_c, b"trak");
+        let trak_c = parse_boxes(trak.payload, trak.file_offset + trak.header_len);
+        let mdia = find_box(&trak_c, b"mdia");
+        let mdia_c = parse_boxes(mdia.payload, mdia.file_offset + mdia.header_len);
+        let minf = find_box(&mdia_c, b"minf");
+        let minf_c = parse_boxes(minf.payload, minf.file_offset + minf.header_len);
+        let stbl = find_box(&minf_c, b"stbl");
+        let stbl_c = parse_boxes(stbl.payload, stbl.file_offset + stbl.header_len);
+        let stsd = find_box(&stbl_c, b"stsd");
+        let entries = parse_boxes(&stsd.payload[8..], stsd.file_offset + stsd.header_len + 8);
+        let av01 = find_box(&entries, b"av01");
+        let av01_c = parse_boxes(&av01.payload[78..], av01.file_offset + av01.header_len + 78);
+        let av1c = find_box(&av01_c, b"av1C");
+        assert_ne!(av1c.payload[2] & 0x40, 0, "av1C high_bitdepth must be set");
+        assert_bt709_colr(&av01_c);
+    }
+
+    #[test]
+    fn write_clip_mp4_atomic_writes_valid_mp4_and_leaves_no_tmp() {
+        let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+        let mut f0 = Vec::new();
+        for nal in [&sps, &pps, &idr] {
+            f0.extend_from_slice(&[0, 0, 0, 1]);
+            f0.extend_from_slice(nal);
+        }
+
+        let clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video: vec![EncodedPacket {
+                pts: 0,
+                is_keyframe: true,
+                data: f0,
+            }],
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+        });
+
+        let unique = format!(
+            "altf10_mux_atomic_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let mp4_path = dir.join("clip_test.mp4");
+        let tmp_path = dir.join("clip_test.mp4.tmp");
+
+        write_clip_mp4(&clip, &mp4_path).expect("atomic write_clip_mp4 should succeed");
+
+        assert!(mp4_path.exists(), "target MP4 must exist");
+        assert!(!tmp_path.exists(), ".tmp file must not remain after rename");
+        let dir_entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(dir_entries, vec![mp4_path.clone()]);
+
+        let bytes = fs::read(&mp4_path).expect("read written MP4");
+        let top = parse_boxes(&bytes, 0);
+        assert_eq!(top.len(), 3);
+        assert_eq!(&top[0].tag, b"ftyp");
+        assert_eq!(&top[1].tag, b"moov");
+        assert_eq!(&top[2].tag, b"mdat");
+
+        // Error case: empty clip must fail and clean up its .tmp file without creating target.
+        let empty_clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video: Vec::new(),
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+        });
+        let fail_path = dir.join("failed_clip.mp4");
+        let fail_tmp = dir.join("failed_clip.mp4.tmp");
+        assert!(write_clip_mp4(&empty_clip, &fail_path).is_err());
+        assert!(!fail_path.exists());
+        assert!(!fail_tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
