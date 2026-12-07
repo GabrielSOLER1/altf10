@@ -7,8 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, LUID};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
@@ -24,15 +23,16 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, MFSampleExtension_CleanPoint, eAVEncCommonRateControlMode_CBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
-    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
+    MFT_REGISTER_TYPE_INFO, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -40,7 +40,7 @@ use windows::core::{Error, GUID, IUnknown, Interface, Result};
 
 use crate::config::{QualityPreset, RateControlMode, VideoCodecPref};
 use crate::log_info;
-use crate::types::{EncodedPacket, VideoCodec};
+use crate::types::VideoCodec;
 
 /// Parameters controlling hardware video encoder initialization.
 #[derive(Clone, Debug)]
@@ -122,6 +122,7 @@ pub struct HardwareEncoder {
     codec_api: Option<ICodecAPI>,
     _device_manager: IMFDXGIDeviceManager,
     activate: Option<IMFActivate>,
+    reusable_output: Option<(IMFSample, IMFMediaBuffer)>,
     codec: VideoCodec,
     name: String,
     extradata: Vec<u8>,
@@ -142,6 +143,7 @@ impl HardwareEncoder {
     ) -> Result<Self> {
         let codecs_to_try: &[VideoCodec] = match params.codec {
             VideoCodecPref::Auto => &[VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodecPref::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
             VideoCodecPref::Hevc => &[VideoCodec::Hevc],
             VideoCodecPref::H264 => &[VideoCodec::H264],
         };
@@ -183,6 +185,7 @@ impl HardwareEncoder {
     ) -> Result<Self> {
         let mf_guard = MfGuard::new()?;
         let subtype = match codec {
+            VideoCodec::Av1 => MFVideoFormat_AV1,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
             VideoCodec::H264 => MFVideoFormat_H264,
         };
@@ -260,13 +263,18 @@ impl HardwareEncoder {
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
 
         // Configure output media type first (required by Media Foundation video encoders).
-        let out_type = build_output_media_type(params, codec, subtype, true)?;
+        let use_profile = !matches!(codec, VideoCodec::Av1);
+        let out_type = build_output_media_type(params, codec, subtype, use_profile)?;
         if let Err(first_err) = unsafe { transform.SetOutputType(output_stream_id, &out_type, 0) } {
-            log_info!(
-                "SetOutputType with explicit profile failed on '{friendly_name}' ({first_err}); retrying default profile"
-            );
-            let fallback_out = build_output_media_type(params, codec, subtype, false)?;
-            unsafe { transform.SetOutputType(output_stream_id, &fallback_out, 0)? };
+            if use_profile {
+                log_info!(
+                    "SetOutputType with explicit profile failed on '{friendly_name}' ({first_err}); retrying default profile"
+                );
+                let fallback_out = build_output_media_type(params, codec, subtype, false)?;
+                unsafe { transform.SetOutputType(output_stream_id, &fallback_out, 0)? };
+            } else {
+                return Err(first_err);
+            }
         }
 
         // Configure NV12 progressive input media type.
@@ -279,7 +287,7 @@ impl HardwareEncoder {
             configure_codec_api(api, params, friendly_name);
         }
 
-        // Extract optional sequence header (SPS/PPS or VPS/SPS/PPS) from the negotiated output type.
+        // Extract optional sequence header (SPS/PPS, VPS/SPS/PPS, or AV1 seq hdr) from output type.
         let extradata = extract_sequence_header(&transform, output_stream_id);
 
         let stream_info = unsafe { transform.GetOutputStreamInfo(output_stream_id)? };
@@ -301,6 +309,7 @@ impl HardwareEncoder {
             codec_api,
             _device_manager: device_manager,
             activate: Some(activate),
+            reusable_output: None,
             codec,
             name: friendly_name.to_string(),
             extradata,
@@ -325,7 +334,7 @@ impl HardwareEncoder {
         &self.extradata
     }
 
-    /// Request an immediate IDR/IRAP keyframe on the next encoded frame.
+    /// Request an immediate IDR/IRAP/AV1 keyframe on the next encoded frame.
     pub fn force_keyframe(&mut self) {
         if let Some(ref api) = self.codec_api {
             set_codec_u32(
@@ -337,23 +346,29 @@ impl HardwareEncoder {
         }
     }
 
-    /// Submit one GPU-resident NV12 `ID3D11Texture2D` and return any ready compressed packets.
-    pub fn encode(
+    /// Submit one GPU-resident NV12 `ID3D11Texture2D` and stream any ready compressed packets
+    /// directly to `on_packet(pts_100ns, is_keyframe, payload)` with zero per-frame heap allocations.
+    pub fn encode_into(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
         pts_100ns: i64,
         duration_100ns: i64,
-    ) -> Result<Vec<EncodedPacket>> {
-        let mut packets = Vec::new();
+        mut on_packet: impl FnMut(i64, bool, &[u8]),
+    ) -> Result<()> {
+        let emitted = std::cell::Cell::new(0usize);
+        let mut sink = |pts: i64, is_keyframe: bool, data: &[u8]| {
+            emitted.set(emitted.get() + 1);
+            on_packet(pts, is_keyframe, data);
+        };
 
         // Wrap the D3D11 texture in a zero-copy DXGI surface buffer.
         let buffer = unsafe {
             MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)?
         };
-        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
-            if let Ok(len) = unsafe { buf2d.GetContiguousLength() } {
-                let _ = unsafe { buffer.SetCurrentLength(len) };
-            }
+        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>()
+            && let Ok(len) = unsafe { buf2d.GetContiguousLength() }
+        {
+            let _ = unsafe { buffer.SetCurrentLength(len) };
         }
 
         let sample = unsafe { MFCreateSample()? };
@@ -369,7 +384,7 @@ impl HardwareEncoder {
             let deadline = Instant::now() + Duration::from_millis(200);
             let mut spins = 0u32;
             while self.pending_need_input == 0 {
-                if !self.pump_one_event_nowait(&mut packets)? {
+                if !self.pump_one_event_nowait(&mut sink)? {
                     if Instant::now() >= deadline {
                         break;
                     }
@@ -384,8 +399,8 @@ impl HardwareEncoder {
         }
 
         if self.pending_need_input == 0 {
-            // MFT did not request input within timeout; return whatever outputs were drained.
-            return Ok(packets);
+            // MFT did not request input within timeout; any already-drained outputs were emitted.
+            return Ok(());
         }
 
         self.pending_need_input -= 1;
@@ -399,8 +414,8 @@ impl HardwareEncoder {
         let out_deadline = Instant::now() + Duration::from_millis(15);
         let mut spins = 0u32;
         loop {
-            while self.pump_one_event_nowait(&mut packets)? {}
-            if !packets.is_empty() || Instant::now() >= out_deadline {
+            while self.pump_one_event_nowait(&mut sink)? {}
+            if emitted.get() > 0 || Instant::now() >= out_deadline {
                 break;
             }
             if spins < 4 {
@@ -411,12 +426,12 @@ impl HardwareEncoder {
             spins = spins.saturating_add(1);
         }
 
-        Ok(packets)
+        Ok(())
     }
 
-    /// Flush remaining buffered frames from the hardware encoder on stop or reset.
-    pub fn drain(&mut self) -> Vec<EncodedPacket> {
-        let mut packets = Vec::new();
+    /// Flush remaining buffered frames from the hardware encoder on stop or reset,
+    /// delivering each borrowed payload directly to `on_packet` with zero per-frame allocations.
+    pub fn drain_into(&mut self, mut on_packet: impl FnMut(i64, bool, &[u8])) {
         unsafe {
             let _ = self
                 .transform
@@ -432,7 +447,7 @@ impl HardwareEncoder {
                 Ok(ev) => {
                     let ev_type = unsafe { ev.GetType() }.unwrap_or(0) as i32;
                     if ev_type == METransformHaveOutput.0 {
-                        let _ = self.pull_output(&mut packets);
+                        let _ = self.pull_output(&mut on_packet);
                     } else if ev_type == METransformDrainComplete.0 {
                         break;
                     }
@@ -443,19 +458,20 @@ impl HardwareEncoder {
                 Err(_) => break,
             }
         }
-
-        packets
     }
 
     /// Poll a single event without blocking. Returns `Ok(true)` if an event was processed.
-    fn pump_one_event_nowait(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<bool> {
+    fn pump_one_event_nowait<F: FnMut(i64, bool, &[u8])>(
+        &mut self,
+        on_packet: &mut F,
+    ) -> Result<bool> {
         match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Ok(ev) => {
                 let ev_type = unsafe { ev.GetType() }? as i32;
                 if ev_type == METransformNeedInput.0 {
                     self.pending_need_input += 1;
                 } else if ev_type == METransformHaveOutput.0 {
-                    self.pull_output(packets)?;
+                    self.pull_output(on_packet)?;
                 }
                 Ok(true)
             }
@@ -464,15 +480,37 @@ impl HardwareEncoder {
         }
     }
 
-    fn pull_output(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<()> {
+    fn acquire_reusable_output_sample(&mut self) -> Result<IMFSample> {
+        let required_size = self.output_sample_size.max(256 * 1024);
+        let need_alloc = match self.reusable_output.as_ref() {
+            Some((_, buf)) => unsafe { buf.GetMaxLength() }.unwrap_or(0) < required_size,
+            None => true,
+        };
+        if need_alloc {
+            let sample = unsafe { MFCreateSample()? };
+            let mem_buf = unsafe { MFCreateMemoryBuffer(required_size)? };
+            unsafe { sample.AddBuffer(&mem_buf)? };
+            self.reusable_output = Some((sample, mem_buf));
+        }
+
+        let (sample, buf) = self
+            .reusable_output
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        unsafe {
+            // Clear stale per-sample attributes (e.g. CleanPoint from a prior keyframe) and length.
+            let _ = sample.DeleteAllItems();
+            let _ = sample.SetSampleFlags(0);
+            let _ = buf.SetCurrentLength(0);
+        }
+        Ok(sample.clone())
+    }
+
+    fn pull_output<F: FnMut(i64, bool, &[u8])>(&mut self, on_packet: &mut F) -> Result<()> {
         let provided_sample = if self.mft_provides_samples {
             None
         } else {
-            let sample = unsafe { MFCreateSample()? };
-            let buf_size = self.output_sample_size.max(256 * 1024);
-            let mem_buf = unsafe { MFCreateMemoryBuffer(buf_size)? };
-            unsafe { sample.AddBuffer(&mem_buf)? };
-            Some(sample)
+            Some(self.acquire_reusable_output_sample()?)
         };
 
         let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
@@ -495,9 +533,7 @@ impl HardwareEncoder {
         match res {
             Ok(()) => {
                 if let Some(sample) = sample_opt {
-                    if let Some(pkt) = self.extract_packet(&sample)? {
-                        packets.push(pkt);
-                    }
+                    self.extract_packet(&sample, on_packet)?;
                 }
                 Ok(())
             }
@@ -525,6 +561,7 @@ impl HardwareEncoder {
                 | (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32);
             self.mft_provides_samples = (info.dwFlags & provides_mask) != 0;
             self.output_sample_size = info.cbSize;
+            self.reusable_output = None;
         }
         let seq = extract_sequence_header(&self.transform, self.output_stream_id);
         if !seq.is_empty() {
@@ -532,7 +569,11 @@ impl HardwareEncoder {
         }
     }
 
-    fn extract_packet(&self, sample: &IMFSample) -> Result<Option<EncodedPacket>> {
+    fn extract_packet<F: FnMut(i64, bool, &[u8])>(
+        &self,
+        sample: &IMFSample,
+        on_packet: &mut F,
+    ) -> Result<()> {
         let pts = unsafe { sample.GetSampleTime() }.unwrap_or(0);
         let clean_point =
             unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
@@ -541,17 +582,12 @@ impl HardwareEncoder {
         let lock = BufferLock::lock(&buffer)?;
         let slice = lock.as_slice();
         if slice.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
 
-        let data = slice.to_vec();
-        let is_keyframe = clean_point || crate::nal::is_video_keyframe(self.codec, &data);
-
-        Ok(Some(EncodedPacket {
-            pts,
-            is_keyframe,
-            data,
-        }))
+        let is_keyframe = clean_point || crate::nal::is_video_keyframe(self.codec, slice);
+        on_packet(pts, is_keyframe, slice);
+        Ok(())
     }
 }
 
@@ -662,10 +698,13 @@ fn build_output_media_type(
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         if with_profile {
             let profile = match codec {
-                VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
-                VideoCodec::H264 => eAVEncH264VProfile_High.0 as u32,
+                VideoCodec::Hevc => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+                VideoCodec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
+                VideoCodec::Av1 => None,
             };
-            mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            if let Some(profile) = profile {
+                mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            }
         }
     }
     Ok(mt)

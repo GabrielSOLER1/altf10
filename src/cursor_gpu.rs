@@ -257,6 +257,11 @@ impl GpuCursorOverlay {
         self.comp_rtv = None;
     }
 
+    /// Dimensions `(width, height)` in pixels of the currently uploaded GPU cursor shape.
+    pub fn cursor_size(&self) -> (u32, u32) {
+        (self.cursor_w, self.cursor_h)
+    }
+
     /// Composite the cached GPU cursor texture onto `composited` (which already holds a GPU copy
     /// of `desktop`) using a single 4-vertex quad draw call. Zero CPU readback.
     pub fn draw(

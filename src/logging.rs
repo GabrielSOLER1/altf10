@@ -51,23 +51,23 @@ pub fn write_line(msg: &str) {
     #[cfg(debug_assertions)]
     eprint!("{line}");
 
-    if let Some(lock) = LOGGER.get() {
-        if let Ok(mut guard) = lock.lock() {
-            if guard.written + line.len() as u64 > MAX_LOG_BYTES {
-                guard.file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&guard.path)
-                    .ok();
-                guard.written = 0;
-            }
-            if let Some(f) = guard.file.as_mut() {
-                if f.write_all(line.as_bytes()).is_ok() {
-                    let _ = f.flush();
-                    guard.written += line.len() as u64;
-                }
-            }
+    if let Some(lock) = LOGGER.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        if guard.written + line.len() as u64 > MAX_LOG_BYTES {
+            guard.file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&guard.path)
+                .ok();
+            guard.written = 0;
+        }
+        if let Some(f) = guard.file.as_mut()
+            && f.write_all(line.as_bytes()).is_ok()
+        {
+            let _ = f.flush();
+            guard.written += line.len() as u64;
         }
     }
 }

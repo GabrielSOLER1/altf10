@@ -68,7 +68,7 @@ use crate::cursor_gpu::GpuCursorOverlay;
 use crate::encoder::{EncoderParams, HardwareEncoder};
 use crate::log_info;
 use crate::ring::RingBuffer;
-use crate::types::{MonitorInfo, PipelineStatus, VideoCaptureConfig, VideoFormat};
+use crate::types::{MonitorInfo, PipelineStatus, VideoCaptureConfig, VideoCodec, VideoFormat};
 
 const NV12_POOL_SIZE: usize = 3;
 
@@ -564,10 +564,9 @@ impl VideoProcessorConverter {
             )
         }
         .is_ok()
+            && let Some(vpiv) = vpiv_opt
         {
-            if let Some(vpiv) = vpiv_opt {
-                return Ok(vpiv);
-            }
+            return Ok(vpiv);
         }
 
         // Driver rejected VPIV directly on the captured texture (rare): copy once on GPU.
@@ -883,6 +882,8 @@ struct DxgiBackend {
     capture_cursor: bool,
     desktop_bgra: Option<ID3D11Texture2D>,
     composited_bgra: Option<ID3D11Texture2D>,
+    composited_valid: bool,
+    prev_cursor_rect: Option<D3D11_BOX>,
     gpu_cursor: Option<GpuCursorOverlay>,
     patch_staging: Option<ID3D11Texture2D>,
     patch_staging_w: u32,
@@ -926,6 +927,8 @@ impl DxgiBackend {
             capture_cursor,
             desktop_bgra: None,
             composited_bgra: None,
+            composited_valid: false,
+            prev_cursor_rect: None,
             gpu_cursor,
             patch_staging: None,
             patch_staging_w: 0,
@@ -994,36 +997,38 @@ impl DxgiBackend {
                     self.cursor_shape_buf.truncate(required as usize);
                     self.cursor_shape_info = shape_info;
                     self.has_cursor_shape = true;
-                    if let Some(gpu) = self.gpu_cursor.as_mut() {
-                        if let Err(e) = gpu.upload_shape(&self.cursor_shape_info, &self.cursor_shape_buf) {
-                            log_info!("GPU cursor upload failed ({e})");
-                        }
+                    if let Some(gpu) = self.gpu_cursor.as_mut()
+                        && let Err(e) =
+                            gpu.upload_shape(&self.cursor_shape_info, &self.cursor_shape_buf)
+                    {
+                        log_info!("GPU cursor upload failed ({e})");
                     }
                 }
             }
         }
 
-        if desktop_updated {
-            if let Some(res) = resource_opt {
-                if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { tex.GetDesc(&mut desc) };
-                    if desc.Width != self.width || desc.Height != self.height {
-                        self.width = desc.Width;
-                        self.height = desc.Height;
-                        self.desktop_bgra = None;
-                        self.composited_bgra = None;
-                        if let Some(gpu) = self.gpu_cursor.as_mut() {
-                            gpu.invalidate_surface_views();
-                        }
-                    }
-                    if let Err(e) = self.copy_to_desktop_cache(&tex) {
-                        return CaptureEvent::NeedReset(format!(
-                            "DXGI desktop copy failed: {e}"
-                        ));
-                    }
+        if desktop_updated
+            && let Some(res) = resource_opt
+            && let Ok(tex) = res.cast::<ID3D11Texture2D>()
+        {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut desc) };
+            if desc.Width != self.width || desc.Height != self.height {
+                self.width = desc.Width;
+                self.height = desc.Height;
+                self.desktop_bgra = None;
+                self.composited_bgra = None;
+                self.composited_valid = false;
+                self.prev_cursor_rect = None;
+                if let Some(gpu) = self.gpu_cursor.as_mut() {
+                    gpu.invalidate_surface_views();
                 }
             }
+            if let Err(e) = self.copy_to_desktop_cache(&tex) {
+                return CaptureEvent::NeedReset(format!("DXGI desktop copy failed: {e}"));
+            }
+            self.composited_valid = false;
+            self.prev_cursor_rect = None;
         }
 
         // Release the DXGI acquired frame immediately after copying out of it.
@@ -1038,19 +1043,27 @@ impl DxgiBackend {
         };
 
         if self.capture_cursor && self.cursor_visible && self.has_cursor_shape {
-            match self.composite_cursor() {
+            match self.composite_cursor(desktop_updated) {
                 Ok(tex) => CaptureEvent::Frame {
                     tex,
                     width: self.width,
                     height: self.height,
                 },
-                Err(_) => CaptureEvent::Frame {
-                    tex: desktop_tex,
-                    width: self.width,
-                    height: self.height,
-                },
+                Err(_) => {
+                    self.composited_valid = false;
+                    self.prev_cursor_rect = None;
+                    CaptureEvent::Frame {
+                        tex: desktop_tex,
+                        width: self.width,
+                        height: self.height,
+                    }
+                }
             }
         } else {
+            // Cursor is hidden or unavailable: return clean `desktop_bgra` directly and invalidate
+            // the composited cache so any later cursor reappear starts from a clean copy.
+            self.composited_valid = false;
+            self.prev_cursor_rect = None;
             CaptureEvent::Frame {
                 tex: desktop_tex,
                 width: self.width,
@@ -1075,13 +1088,19 @@ impl DxgiBackend {
         Ok(())
     }
 
-    /// Composite the hardware cursor onto a GPU copy of the desktop by reading/updating
-    /// ONLY the tiny cursor bounding box (typically 32x32) with zero HLSL shaders.
-    fn composite_cursor(&mut self) -> Result<ID3D11Texture2D> {
+    /// Composite the hardware cursor onto `composited_bgra`.
+    ///
+    /// On mouse-only updates (`!desktop_updated`) where `composited_bgra` is already valid,
+    /// restores ONLY the tiny previous cursor bounding box (~32x32 = 4 KB) via
+    /// `CopySubresourceRegion` instead of copying the entire 1080p/4K frame (8–33 MB VRAM).
+    fn composite_cursor(&mut self, desktop_updated: bool) -> Result<ID3D11Texture2D> {
         let desktop = self
             .desktop_bgra
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+
+        let can_patch_only =
+            !desktop_updated && self.composited_valid && self.composited_bgra.is_some();
 
         if self.composited_bgra.is_none() {
             self.composited_bgra =
@@ -1094,20 +1113,55 @@ impl DxgiBackend {
 
         let comp_res: ID3D11Resource = composited.cast()?;
         let desk_res: ID3D11Resource = desktop.cast()?;
-        unsafe {
-            self.context.CopyResource(&comp_res, &desk_res);
+
+        if can_patch_only {
+            if let Some(prev_box) = self.prev_cursor_rect {
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &comp_res,
+                        0,
+                        prev_box.left,
+                        prev_box.top,
+                        0,
+                        &desk_res,
+                        0,
+                        Some(&prev_box),
+                    );
+                }
+            }
+        } else {
+            unsafe {
+                self.context.CopyResource(&comp_res, &desk_res);
+            }
         }
 
         // Fast path: 100% GPU quad shader (zero CPU readback, zero Map(READ) stall).
         if let Some(gpu) = self.gpu_cursor.as_mut() {
-            gpu.draw(
-                desktop,
-                composited,
-                self.width,
-                self.height,
+            let (cw, ch) = gpu.cursor_size();
+            let new_rect = compute_cursor_box(
                 self.cursor_pos.x,
                 self.cursor_pos.y,
-            )?;
+                cw,
+                ch,
+                self.width,
+                self.height,
+            );
+            if new_rect.is_some()
+                && let Err(e) = gpu.draw(
+                    desktop,
+                    composited,
+                    self.width,
+                    self.height,
+                    self.cursor_pos.x,
+                    self.cursor_pos.y,
+                )
+            {
+                self.composited_valid = false;
+                self.prev_cursor_rect = None;
+                return Err(e);
+            }
+            self.prev_cursor_rect = new_rect;
+            self.composited_valid = true;
             return Ok(composited.clone());
         }
 
@@ -1119,24 +1173,23 @@ impl DxgiBackend {
             self.cursor_shape_info.Height
         };
 
-        if shape_w == 0 || shape_h == 0 {
+        let Some(src_box) = compute_cursor_box(
+            self.cursor_pos.x,
+            self.cursor_pos.y,
+            shape_w,
+            shape_h,
+            self.width,
+            self.height,
+        ) else {
+            self.prev_cursor_rect = None;
+            self.composited_valid = true;
             return Ok(composited.clone());
-        }
+        };
 
-        let left = self.cursor_pos.x;
-        let top = self.cursor_pos.y;
-        let x0 = left.max(0);
-        let y0 = top.max(0);
-        let x1 = (left + shape_w as i32).min(self.width as i32);
-        let y1 = (top + shape_h as i32).min(self.height as i32);
-        if x1 <= x0 || y1 <= y0 {
-            return Ok(composited.clone());
-        }
-
-        let rw = (x1 - x0) as u32;
-        let rh = (y1 - y0) as u32;
-        let src_off_x = (x0 - left) as u32;
-        let src_off_y = (y0 - top) as u32;
+        let rw = src_box.right - src_box.left;
+        let rh = src_box.bottom - src_box.top;
+        let src_off_x = (src_box.left as i32 - self.cursor_pos.x) as u32;
+        let src_off_y = (src_box.top as i32 - self.cursor_pos.y) as u32;
 
         // Ensure our tiny CPU-read staging patch texture is large enough.
         if self.patch_staging.is_none() || self.patch_staging_w < rw || self.patch_staging_h < rh {
@@ -1170,14 +1223,6 @@ impl DxgiBackend {
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let staging_res: ID3D11Resource = staging.cast()?;
 
-        let src_box = D3D11_BOX {
-            left: x0 as u32,
-            top: y0 as u32,
-            front: 0,
-            right: x1 as u32,
-            bottom: y1 as u32,
-            back: 1,
-        };
         unsafe {
             self.context.CopySubresourceRegion(
                 &staging_res,
@@ -1238,8 +1283,40 @@ impl DxgiBackend {
             );
         }
 
+        self.prev_cursor_rect = Some(src_box);
+        self.composited_valid = true;
         Ok(composited.clone())
     }
+}
+
+/// Compute the exact clamped screen-space `D3D11_BOX` covered by a cursor of size
+/// `(cursor_w, cursor_h)` positioned at `(cursor_x, cursor_y)`, or `None` if off-screen.
+fn compute_cursor_box(
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_w: u32,
+    cursor_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<D3D11_BOX> {
+    if cursor_w == 0 || cursor_h == 0 || screen_w == 0 || screen_h == 0 {
+        return None;
+    }
+    let x0 = cursor_x.max(0);
+    let y0 = cursor_y.max(0);
+    let x1 = cursor_x.saturating_add(cursor_w as i32).min(screen_w as i32);
+    let y1 = cursor_y.saturating_add(cursor_h as i32).min(screen_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left: x0 as u32,
+        top: y0 as u32,
+        front: 0,
+        right: x1 as u32,
+        bottom: y1 as u32,
+        back: 1,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1361,7 +1438,7 @@ fn create_bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> Result
 
 enum CaptureBackend {
     Wgc(WgcBackend),
-    Dxgi(DxgiBackend),
+    Dxgi(Box<DxgiBackend>),
 }
 
 impl CaptureBackend {
@@ -1375,7 +1452,7 @@ impl CaptureBackend {
         match pref {
             CaptureBackendPref::Auto => {
                 match DxgiBackend::new(device, context, &target.output, capture_cursor) {
-                    Ok(dxgi) => Ok(Self::Dxgi(dxgi)),
+                    Ok(dxgi) => Ok(Self::Dxgi(Box::new(dxgi))),
                     Err(e) => {
                         log_info!(
                             "DXGI Desktop Duplication unavailable ({e}); falling back to WGC"
@@ -1395,12 +1472,12 @@ impl CaptureBackend {
                 capture_cursor,
                 false,
             )?)),
-            CaptureBackendPref::Dxgi => Ok(Self::Dxgi(DxgiBackend::new(
+            CaptureBackendPref::Dxgi => Ok(Self::Dxgi(Box::new(DxgiBackend::new(
                 device,
                 context,
                 &target.output,
                 capture_cursor,
-            )?)),
+            )?))),
         }
     }
 
@@ -1500,15 +1577,54 @@ impl EncodeSession {
         }
     }
 
-    fn drain_into(&mut self, ring: &Arc<Mutex<RingBuffer>>) {
-        let packets = self.encoder.drain();
-        if !packets.is_empty() {
-            if let Ok(mut guard) = ring.lock() {
-                for pkt in packets {
-                    guard.push_video(pkt);
+    fn encode_nv12_into_ring(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        ring: &Arc<Mutex<RingBuffer>>,
+        fps: u32,
+    ) -> Result<()> {
+        let codec = self.encoder.codec();
+        let width = self.converter.dst_w;
+        let height = self.converter.dst_h;
+        let mut need_extradata = self.last_extradata_len == 0;
+        let mut captured_extradata_len = 0usize;
+
+        self.encoder
+            .encode_into(nv12, pts_100ns, duration_100ns, |pts, is_keyframe, data| {
+                if let Ok(mut guard) = ring.lock() {
+                    if need_extradata && is_keyframe {
+                        let extra = extract_keyframe_extradata(codec, data);
+                        if !extra.is_empty() {
+                            captured_extradata_len = extra.len();
+                            need_extradata = false;
+                            guard.set_format(VideoFormat {
+                                codec,
+                                width,
+                                height,
+                                fps,
+                                extradata: extra,
+                            });
+                        }
+                    }
+                    guard.push_video_slice(pts, is_keyframe, data);
                 }
-            }
+            })?;
+
+        if captured_extradata_len > 0 {
+            self.last_extradata_len = captured_extradata_len;
         }
+        self.maybe_refresh_extradata(ring, fps);
+        Ok(())
+    }
+
+    fn drain_into(&mut self, ring: &Arc<Mutex<RingBuffer>>) {
+        self.encoder.drain_into(|pts, is_keyframe, data| {
+            if let Ok(mut guard) = ring.lock() {
+                guard.push_video_slice(pts, is_keyframe, data);
+            }
+        });
     }
 }
 
@@ -1517,11 +1633,12 @@ fn update_status(
     active: bool,
     backend: &str,
     encoder_name: &str,
-    codec: Option<crate::types::VideoCodec>,
+    codec: Option<VideoCodec>,
     message: String,
 ) {
     if let Ok(mut guard) = status.lock() {
         guard.active = active;
+        guard.paused = false;
         guard.backend = backend.to_string();
         guard.encoder_name = encoder_name.to_string();
         guard.codec = codec;
@@ -1756,8 +1873,8 @@ fn run_capture_loop(
                         }
                     }
 
-                    if width != session.src_w || height != session.src_h {
-                        if let Err(reason) = recreate_session(
+                    if (width != session.src_w || height != session.src_h)
+                        && let Err(reason) = recreate_session(
                             device,
                             context,
                             adapter_luid,
@@ -1768,9 +1885,9 @@ fn run_capture_loop(
                             session,
                             ring,
                             status,
-                        ) {
-                            return Some(reason);
-                        }
+                        )
+                    {
+                        return Some(reason);
                     }
 
                     let pts = clock::now();
@@ -1809,8 +1926,8 @@ fn run_capture_loop(
             let poll_ms = if has_encoded { 0 } else { 16 };
             match backend.acquire(poll_ms) {
                 CaptureEvent::Frame { tex, width, height } => {
-                    if width != session.src_w || height != session.src_h {
-                        if let Err(reason) = recreate_session(
+                    if (width != session.src_w || height != session.src_h)
+                        && let Err(reason) = recreate_session(
                             device,
                             context,
                             adapter_luid,
@@ -1821,9 +1938,9 @@ fn run_capture_loop(
                             session,
                             ring,
                             status,
-                        ) {
-                            return Some(reason);
-                        }
+                        )
+                    {
+                        return Some(reason);
                     }
 
                     let pts = clock::now();
@@ -1911,16 +2028,7 @@ fn encode_bgra_frame(
     fps: u32,
 ) -> Result<()> {
     let nv12 = session.converter.convert(bgra_tex)?.clone();
-    let packets = session.encoder.encode(&nv12, pts_100ns, duration_100ns)?;
-    session.maybe_refresh_extradata(ring, fps);
-    if !packets.is_empty() {
-        if let Ok(mut guard) = ring.lock() {
-            for pkt in packets {
-                guard.push_video(pkt);
-            }
-        }
-    }
-    Ok(())
+    session.encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps)
 }
 
 fn encode_keepalive_frame(
@@ -1933,18 +2041,89 @@ fn encode_keepalive_frame(
     let Some(last_nv12) = session.converter.last_nv12().cloned() else {
         return Ok(());
     };
-    let packets = session
-        .encoder
-        .encode(&last_nv12, pts_100ns, duration_100ns)?;
-    session.maybe_refresh_extradata(ring, fps);
-    if !packets.is_empty() {
-        if let Ok(mut guard) = ring.lock() {
-            for pkt in packets {
-                guard.push_video(pkt);
+    session.encode_nv12_into_ring(&last_nv12, pts_100ns, duration_100ns, ring, fps)
+}
+
+/// Extract compact codec configuration parameter sets from a keyframe payload when the
+/// hardware MFT did not populate `MF_MT_MPEG_SEQUENCE_HEADER`:
+/// - H.264: Annex-B SPS (7) + PPS (8)
+/// - HEVC: Annex-B VPS (32) + SPS (33) + PPS (34)
+/// - AV1: Sequence Header OBU (type 1)
+fn extract_keyframe_extradata(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    match codec {
+        VideoCodec::H264 => {
+            let mut out = Vec::new();
+            for nal in crate::nal::split_annex_b(data) {
+                if !nal.is_empty() && matches!(nal[0] & 0x1F, 7 | 8) {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                }
             }
+            out
+        }
+        VideoCodec::Hevc => {
+            let mut out = Vec::new();
+            for nal in crate::nal::split_annex_b(data) {
+                if nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 32..=34) {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(nal);
+                }
+            }
+            out
+        }
+        VideoCodec::Av1 => extract_av1_sequence_header_obu(data).unwrap_or_default(),
+    }
+}
+
+fn extract_av1_sequence_header_obu(data: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let start = pos;
+        let header = data[pos];
+        pos += 1;
+        if (header & 0x80) != 0 {
+            return None;
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+
+        if has_extension {
+            if pos >= data.len() {
+                return None;
+            }
+            pos += 1;
+        }
+
+        let end = if has_size_field {
+            let (payload_len, leb_bytes) = read_uleb128(&data[pos..])?;
+            pos += leb_bytes;
+            let end = pos.checked_add(payload_len)?;
+            if end > data.len() {
+                return None;
+            }
+            end
+        } else {
+            data.len()
+        };
+
+        if obu_type == 1 && (has_size_field || end - start <= 1024) {
+            return Some(data[start..end].to_vec());
+        }
+        pos = end;
+    }
+    None
+}
+
+fn read_uleb128(data: &[u8]) -> Option<(usize, usize)> {
+    let mut val = 0u64;
+    for (i, &b) in data.iter().take(8).enumerate() {
+        val |= u64::from(b & 0x7F) << (i * 7);
+        if (b & 0x80) == 0 {
+            return usize::try_from(val).ok().map(|v| (v, i + 1));
         }
     }
-    Ok(())
+    None
 }
 
 fn select_target(targets: &[OutputTarget], requested: usize) -> &OutputTarget {

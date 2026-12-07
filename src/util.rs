@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -27,6 +28,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW,
 };
@@ -107,7 +109,7 @@ pub fn copy_wide_trunc(dst: &mut [u16], s: &str) {
 pub fn format_duration_short(secs: u32) -> String {
     if secs < 60 {
         format!("{secs}s")
-    } else if secs % 60 == 0 {
+    } else if secs.is_multiple_of(60) {
         format!("{}m", secs / 60)
     } else {
         format!("{}m{:02}", secs / 60, secs % 60)
@@ -573,7 +575,17 @@ pub fn effective_dark_mode(theme: ThemePref) -> bool {
     }
 }
 
-/// Apply Windows 10/11 immersive dark titlebar attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+/// Visual state for the procedurally rendered system tray icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayIconState {
+    Active,
+    Saving,
+    Paused,
+    Error,
+}
+
+/// Apply Windows 10/11 immersive dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`)
+/// and Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`).
 pub fn apply_window_theme(hwnd: HWND, theme: ThemePref) {
     let dark = BOOL::from(effective_dark_mode(theme));
     unsafe {
@@ -592,39 +604,83 @@ pub fn apply_window_theme(hwnd: HWND, theme: ThemePref) {
                 std::mem::size_of::<BOOL>() as u32,
             );
         }
+
+        // Request Windows 11 native rounded corners (gracefully ignored on Windows 10).
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
     }
 }
 
-/// Procedurally render a crisp 32x32 RGBA system tray icon (rounded badge with replay ring).
-/// - `saving`: emerald green flash
-/// - `active`: purple-indigo accent
-/// - otherwise: muted slate gray
+/// Apply native Windows 10/11 dark or light visual styling to a Win32 child control.
+/// Uses `DarkMode_CFD` for ComboBoxes and `DarkMode_Explorer` for Buttons/Checkboxes/Edits.
+pub fn apply_control_theme(hwnd: HWND, dark: bool, is_combobox: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let subapp = if dark {
+        if is_combobox {
+            w!("DarkMode_CFD")
+        } else {
+            w!("DarkMode_Explorer")
+        }
+    } else {
+        w!("Explorer")
+    };
+    unsafe {
+        let _ = SetWindowTheme(hwnd, subapp, PCWSTR::null());
+    }
+}
+
+/// Procedurally render a crisp 32x32 RGBA system tray icon for the given `TrayIconState`.
+/// - `Active`: crisp indigo/purple badge + replay ring
+/// - `Saving`: bright emerald badge + check/flash ring
+/// - `Paused`: warm amber/slate badge + clean `||` pause bars
+/// - `Error`: muted red/gray badge + replay ring
 ///
 /// The caller owns the returned `HICON` and must destroy it with `DestroyIcon`.
-pub fn create_tray_icon(active: bool, saving: bool) -> HICON {
+pub fn create_tray_icon(state: TrayIconState) -> HICON {
     const SIZE: i32 = 32;
     const W: usize = SIZE as usize;
 
-    // Choose background gradient (top -> bottom) and inner accent
-    let (bg_top, bg_bot, ring_col): ([f32; 3], [f32; 3], [f32; 3]) = if saving {
-        // Emerald green
-        ([16.0, 185.0, 129.0], [5.0, 150.0, 105.0], [255.0, 255.0, 255.0])
-    } else if active {
-        // Purple-indigo
-        ([129.0, 104.0, 248.0], [79.0, 70.0, 229.0], [255.0, 255.0, 255.0])
-    } else {
-        // Muted gray
-        ([113.0, 122.0, 138.0], [78.0, 86.0, 100.0], [226.0, 232.0, 240.0])
+    // Choose background gradient (top -> bottom) and foreground glyph color
+    let (bg_top, bg_bot, fg_col): ([f32; 3], [f32; 3], [f32; 3]) = match state {
+        TrayIconState::Active => (
+            [129.0, 104.0, 248.0],
+            [79.0, 70.0, 229.0],
+            [255.0, 255.0, 255.0],
+        ),
+        TrayIconState::Saving => (
+            [16.0, 185.0, 129.0],
+            [5.0, 150.0, 105.0],
+            [255.0, 255.0, 255.0],
+        ),
+        TrayIconState::Paused => (
+            [217.0, 146.0, 54.0],
+            [140.0, 92.0, 44.0],
+            [255.0, 255.0, 255.0],
+        ),
+        TrayIconState::Error => (
+            [178.0, 78.0, 86.0],
+            [106.0, 62.0, 68.0],
+            [240.0, 226.0, 228.0],
+        ),
     };
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: SIZE,
-        biHeight: -SIZE, // top-down DIB
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -645,7 +701,7 @@ pub fn create_tray_icon(active: bool, saving: bool) -> HICON {
                     let dx = fx - 16.0;
                     let dy = fy - 16.0;
 
-                    // Rounded-square SDF (half-extent 13.5, corner radius 6.5)
+                    // Rounded-square SDF (half-extent 14.0, corner radius 6.5)
                     let bx = dx.abs() - 7.5;
                     let by = dy.abs() - 7.5;
                     let sdf_box = bx.max(0.0).hypot(by.max(0.0)) + bx.max(by).min(0.0) - 6.5;
@@ -663,33 +719,53 @@ pub fn create_tray_icon(active: bool, saving: bool) -> HICON {
                     let mut g = bg_top[1] * (1.0 - grad) + bg_bot[1] * grad;
                     let mut b = bg_top[2] * (1.0 - grad) + bg_bot[2] * grad;
 
-                    // Replay circular arc (radius ~8.2, thickness ~2.6) with gap in top-left for arrow head
-                    let dist = dx.hypot(dy);
-                    let angle = dy.atan2(dx); // -PI..PI, 0 is +X, -PI/2 is up
-                    let ring_sdf = (dist - 8.0).abs() - 1.55;
-                    // Open gap between -2.45 rad and -1.55 rad (top-left quadrant)
-                    let in_gap = angle > -2.45 && angle < -1.55;
-                    let mut fg_alpha = if !in_gap {
-                        (0.65 - ring_sdf).clamp(0.0, 1.0)
-                    } else {
-                        0.0
+                    let fg_alpha = match state {
+                        TrayIconState::Active | TrayIconState::Error => {
+                            // Replay circular arc (radius ~8.0, thickness ~3.1) with gap in top-left for arrow head
+                            let dist = dx.hypot(dy);
+                            let angle = dy.atan2(dx);
+                            let ring_sdf = (dist - 8.0).abs() - 1.55;
+                            let in_gap = angle > -2.45 && angle < -1.55;
+                            let mut a = if !in_gap {
+                                (0.65 - ring_sdf).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+
+                            // Counter-clockwise replay arrow head
+                            let tri =
+                                triangle_coverage(fx, fy, (11.5, 8.2), (16.2, 4.6), (16.4, 11.4));
+                            a = a.max(tri);
+
+                            // Center solid record/replay dot
+                            let dot_sdf = dist - 2.75;
+                            a.max((0.65 - dot_sdf).clamp(0.0, 1.0))
+                        }
+                        TrayIconState::Saving => {
+                            // Crisp flash ring around a bold centered checkmark
+                            let dist = dx.hypot(dy);
+                            let ring_sdf = (dist - 9.2).abs() - 1.25;
+                            let ring_a = (0.65 - ring_sdf).clamp(0.0, 1.0) * 0.88;
+
+                            let d1 = segment_sdf((dx, dy), (-4.2, 0.3), (-1.1, 3.5));
+                            let d2 = segment_sdf((dx, dy), (-1.1, 3.5), (4.8, -3.3));
+                            let check_sdf = d1.min(d2) - 1.55;
+                            let check_a = (0.65 - check_sdf).clamp(0.0, 1.0);
+                            ring_a.max(check_a)
+                        }
+                        TrayIconState::Paused => {
+                            // Clean rounded `||` pause bars centered in the badge
+                            let bar_l = rounded_rect_sdf(dx + 3.8, dy, 1.9, 6.2, 1.1);
+                            let bar_r = rounded_rect_sdf(dx - 3.8, dy, 1.9, 6.2, 1.1);
+                            (0.65 - bar_l.min(bar_r)).clamp(0.0, 1.0)
+                        }
                     };
-
-                    // Counter-clockwise replay arrow head pointing into top-left at ~(-2.0, -8.2)
-                    // Triangle vertices around top of the ring pointing left-downward
-                    let tri = triangle_coverage(fx, fy, (11.5, 8.2), (16.2, 4.6), (16.4, 11.4));
-                    fg_alpha = fg_alpha.max(tri);
-
-                    // Center solid record/replay dot (radius 2.7)
-                    let dot_sdf = dist - 2.75;
-                    let dot_alpha = (0.65 - dot_sdf).clamp(0.0, 1.0);
-                    fg_alpha = fg_alpha.max(dot_alpha);
 
                     // Composite foreground over badge
                     let inv = 1.0 - fg_alpha;
-                    r = r * inv + ring_col[0] * fg_alpha;
-                    g = g * inv + ring_col[1] * fg_alpha;
-                    b = b * inv + ring_col[2] * fg_alpha;
+                    r = r * inv + fg_col[0] * fg_alpha;
+                    g = g * inv + fg_col[1] * fg_alpha;
+                    b = b * inv + fg_col[2] * fg_alpha;
 
                     // Slight crisp edge shadow on badge perimeter
                     if sdf_box > -1.2 {
@@ -727,6 +803,24 @@ pub fn create_tray_icon(active: bool, saving: bool) -> HICON {
 
         CreateIconIndirect(&info).unwrap_or_default()
     }
+}
+
+/// Signed distance to a rounded rectangle centered at `(0, 0)` with half-extents `(hx, hy)` and corner radius `r`.
+fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = px.abs() - (hx - r);
+    let qy = py.abs() - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Unsigned distance from point `p` to line segment `a..b`.
+fn segment_sdf(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let pax = p.0 - a.0;
+    let pay = p.1 - a.1;
+    let bax = b.0 - a.0;
+    let bay = b.1 - a.1;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h)
 }
 
 /// Simple 2D supersampled triangle coverage helper for the procedural replay arrow head.
@@ -853,5 +947,43 @@ pub fn reveal_file_in_explorer(path: &Path) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Open `%APPDATA%\altf10\altf10.log` in the user's default viewer (creating it if needed,
+/// and falling back to Notepad if `.log` has no file association).
+pub fn open_log_file() {
+    let dir = crate::config::Config::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("altf10.log");
+    if !log_path.exists() {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path);
+    }
+    let path_str = log_path.to_string_lossy();
+    let path_w = wide(&path_str);
+    unsafe {
+        let hinst = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        // ShellExecuteW returns a value > 32 on success; fall back to notepad.exe otherwise.
+        if (hinst.0 as isize) <= 32 {
+            let quoted = wide(&format!("\"{path_str}\""));
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("notepad.exe"),
+                PCWSTR(quoted.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }

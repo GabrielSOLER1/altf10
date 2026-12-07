@@ -1,5 +1,7 @@
 //! Shared data contracts across capture, encoder, audio, ring buffer, muxer, and UI modules.
 
+use std::sync::Arc;
+
 /// Standard audio format used across the mixer, AAC encoder, and MP4 muxer.
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
@@ -11,6 +13,7 @@ pub const AAC_FRAME_SAMPLES: u32 = 1024;
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl VideoCodec {
@@ -18,6 +21,7 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "H.264",
             VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
         }
     }
 }
@@ -29,28 +33,101 @@ pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Optional codec parameter sets extracted from the stream or encoder (Annex-B bytes).
-    /// For H.264: SPS + PPS. For HEVC: VPS + SPS + PPS.
+    /// Optional codec parameter sets extracted from the stream or encoder.
+    /// For H.264: Annex-B SPS + PPS. For HEVC: Annex-B VPS + SPS + PPS.
+    /// For AV1: Sequence Header OBU (or av1C bytes).
     pub extradata: Vec<u8>,
 }
 
-/// A single compressed video or audio frame ready to enter the ring buffer or MP4 muxer.
+/// A single compressed video or audio frame (used by unit tests and convenience wrappers).
 #[derive(Clone, Debug)]
 pub struct EncodedPacket {
     /// Presentation timestamp in 100-ns ticks (QPC timebase).
     pub pts: i64,
-    /// True for IDR/IRAP video keyframes and all AAC frames.
+    /// True for IDR/IRAP/AV1 keyframes and all AAC frames.
     pub is_keyframe: bool,
-    /// Compressed frame payload (Annex-B NAL units for video, raw AAC frame for audio).
+    /// Compressed frame payload (Annex-B NALs for H.264/HEVC, OBUs for AV1, raw AAC for audio).
     pub data: Vec<u8>,
 }
 
-/// Immutable snapshot of the replay buffer ready to be written to an MP4 file.
+/// Compact zero-copy reference into a shared `Arc<Vec<u8>>` ring chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct PacketRef {
+    pub pts: i64,
+    pub is_keyframe: bool,
+    pub chunk_index: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Zero-copy snapshot of the replay buffer: holds shared `Arc<Vec<u8>>` chunk handles
+/// directly from `RingBuffer` so pressing `Alt+F10` incurs zero payload copies and zero RAM spike.
+#[derive(Clone, Debug)]
+pub struct ClipSnapshot {
+    pub format: VideoFormat,
+    pub chunks: Vec<Arc<Vec<u8>>>,
+    pub video: Vec<PacketRef>,
+    /// One vector of AAC packet refs per audio track. Track 0 is always the full mix.
+    pub audio: Vec<Vec<PacketRef>>,
+    pub audio_names: Vec<String>,
+}
+
+impl ClipSnapshot {
+    #[inline]
+    pub fn slice(&self, pkt: &PacketRef) -> &[u8] {
+        let chunk = &self.chunks[pkt.chunk_index as usize];
+        let start = pkt.offset as usize;
+        &chunk[start..start + pkt.len as usize]
+    }
+
+    /// Build a `ClipSnapshot` from owned `Clip` vectors (convenience helper for tests).
+    pub fn from_clip(clip: Clip) -> Self {
+        let mut buf = Vec::new();
+        let mut video = Vec::with_capacity(clip.video.len());
+        for p in clip.video {
+            let offset = buf.len() as u32;
+            let len = p.data.len() as u32;
+            buf.extend_from_slice(&p.data);
+            video.push(PacketRef {
+                pts: p.pts,
+                is_keyframe: p.is_keyframe,
+                chunk_index: 0,
+                offset,
+                len,
+            });
+        }
+        let mut audio = Vec::with_capacity(clip.audio.len());
+        for track in clip.audio {
+            let mut refs = Vec::with_capacity(track.len());
+            for p in track {
+                let offset = buf.len() as u32;
+                let len = p.data.len() as u32;
+                buf.extend_from_slice(&p.data);
+                refs.push(PacketRef {
+                    pts: p.pts,
+                    is_keyframe: p.is_keyframe,
+                    chunk_index: 0,
+                    offset,
+                    len,
+                });
+            }
+            audio.push(refs);
+        }
+        Self {
+            format: clip.format,
+            chunks: vec![Arc::new(buf)],
+            video,
+            audio,
+            audio_names: clip.audio_names,
+        }
+    }
+}
+
+/// Owned clip representation (handy for unit tests and inspection).
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub format: VideoFormat,
     pub video: Vec<EncodedPacket>,
-    /// One vector of AAC packets per audio track. Track 0 is always the full mix.
     pub audio: Vec<Vec<EncodedPacket>>,
     pub audio_names: Vec<String>,
 }
@@ -126,10 +203,11 @@ pub struct AudioDeviceInfo {
     pub name: String,
 }
 
-/// Live runtime status shared between the capture pipeline and the tray UI.
+/// Live runtime status shared between the capture pipeline and the tray/settings UI.
 #[derive(Clone, Debug)]
 pub struct PipelineStatus {
     pub active: bool,
+    pub paused: bool,
     pub backend: String,
     pub encoder_name: String,
     pub codec: Option<VideoCodec>,
@@ -140,6 +218,7 @@ impl Default for PipelineStatus {
     fn default() -> Self {
         Self {
             active: false,
+            paused: false,
             backend: String::new(),
             encoder_name: String::new(),
             codec: None,

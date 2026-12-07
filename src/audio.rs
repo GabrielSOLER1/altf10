@@ -47,7 +47,7 @@ use crate::log_info;
 use crate::ring::RingBuffer;
 use crate::types::{
     AAC_FRAME_SAMPLES, AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCaptureConfig,
-    AudioDeviceInfo, EncodedPacket,
+    AudioDeviceInfo,
 };
 
 /// Mixer runs slightly behind wall-clock QPC so late WASAPI packets arrive in time.
@@ -175,6 +175,14 @@ struct StartedAudioClient(IAudioClient);
 impl Drop for StartedAudioClient {
     fn drop(&mut self) {
         let _ = unsafe { self.0.Stop() };
+    }
+}
+
+struct LockedMediaBuffer<'a>(&'a IMFMediaBuffer);
+
+impl Drop for LockedMediaBuffer<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.0.Unlock() };
     }
 }
 
@@ -382,9 +390,7 @@ fn decode_to_stereo_f32(
     let stride = fmt.frame_bytes();
     let enc = fmt.encoding;
 
-    for i in 0..num_frames {
-        let base = i * stride;
-        let frame = &bytes[base..base + stride];
+    for frame in bytes.chunks_exact(stride).take(num_frames) {
         let (l, r) = match ch {
             1 => {
                 let s = read_sample_f32(frame, 0, enc);
@@ -603,7 +609,8 @@ impl SourceBuffer {
     }
 
     /// Extract exactly `AAC_FRAME_SIZE` stereo frames covering `[mix_idx, mix_idx + AAC_FRAME_SIZE)`.
-    fn pop_frame(&mut self, mix_idx: i64, out: &mut [f32; AAC_FRAME_FLOATS]) {
+    /// When `muted` is true, advances and drains the source cursor identically while leaving `out` silent.
+    fn pop_frame(&mut self, mix_idx: i64, out: &mut [f32; AAC_FRAME_FLOATS], muted: bool) {
         out.fill(0.0);
         if !self.initialized || self.samples.is_empty() {
             return;
@@ -628,10 +635,13 @@ impl SourceBuffer {
         }
 
         let avail = (self.samples.len() / 2).min(AAC_FRAME_SIZE - offset);
-        let dst_start = offset * 2;
-        for i in 0..(avail * 2) {
-            if let Some(s) = self.samples.pop_front() {
-                out[dst_start + i] = s;
+        if muted {
+            self.samples.drain(..avail * 2);
+        } else {
+            let dst_start = offset * 2;
+            let dst = &mut out[dst_start..dst_start + avail * 2];
+            for (d, s) in dst.iter_mut().zip(self.samples.drain(..avail * 2)) {
+                *d = s;
             }
         }
         self.start_sample += avail as i64;
@@ -709,22 +719,14 @@ fn open_capture_session(is_loopback: bool, device_id: &str) -> Result<CaptureSes
         )
     };
 
-    let event_ok = if init_event_res.is_ok() {
-        match EventHandle::new() {
-            Ok(ev) => match unsafe { client.SetEventHandle(ev.raw()) } {
-                Ok(()) => {
-                    event_handle = Some(ev);
-                    true
-                }
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
-    } else {
-        false
-    };
+    if init_event_res.is_ok()
+        && let Ok(ev) = EventHandle::new()
+        && unsafe { client.SetEventHandle(ev.raw()) }.is_ok()
+    {
+        event_handle = Some(ev);
+    }
 
-    if !event_ok {
+    if event_handle.is_none() {
         // Reactivate a clean IAudioClient after a failed Initialize/SetEventHandle attempt.
         client = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|e| format!("Activate(IAudioClient fallback): {e}"))?;
@@ -903,10 +905,10 @@ fn capture_thread_main(
                             (pkt_pts, &decoded_scratch)
                         };
 
-                    if !final_slice.is_empty() {
-                        if let Ok(mut guard) = source_buf.lock() {
-                            guard.push(final_pts, final_slice);
-                        }
+                    if !final_slice.is_empty()
+                        && let Ok(mut guard) = source_buf.lock()
+                    {
+                        guard.push(final_pts, final_slice);
                     }
                 }
             }
@@ -987,7 +989,12 @@ impl AacEncoder {
         })
     }
 
-    fn encode(&mut self, pcm_i16: &[i16; AAC_FRAME_FLOATS], pts: i64, out: &mut Vec<EncodedPacket>) {
+    fn encode(
+        &mut self,
+        pcm_i16: &[i16; AAC_FRAME_FLOATS],
+        pts: i64,
+        mut on_packet: impl FnMut(i64, &[u8]),
+    ) {
         let byte_len = std::mem::size_of_val(pcm_i16) as u32;
 
         // Fill reusable input buffer with interleaved little-endian i16 PCM.
@@ -996,10 +1003,13 @@ impl AacEncoder {
             if self.in_buffer.Lock(&mut dst_ptr, None, None).is_err() {
                 return;
             }
-            let src_bytes =
-                std::slice::from_raw_parts(pcm_i16.as_ptr() as *const u8, byte_len as usize);
-            ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst_ptr, byte_len as usize);
-            let _ = self.in_buffer.Unlock();
+            {
+                let _unlock = LockedMediaBuffer(&self.in_buffer);
+                if dst_ptr.is_null() {
+                    return;
+                }
+                ptr::copy_nonoverlapping(pcm_i16.as_ptr().cast::<u8>(), dst_ptr, byte_len as usize);
+            }
 
             if self.in_buffer.SetCurrentLength(byte_len).is_err() {
                 return;
@@ -1042,15 +1052,9 @@ impl AacEncoder {
                 Ok(()) => {
                     if let Some(sample) = produced_sample {
                         let out_pts = unsafe { sample.GetSampleTime() }.unwrap_or(pts);
-                        if let Some(data) = extract_sample_bytes(&sample) {
-                            if !data.is_empty() {
-                                out.push(EncodedPacket {
-                                    pts: out_pts,
-                                    is_keyframe: true,
-                                    data,
-                                });
-                            }
-                        }
+                        with_sample_bytes(&sample, |slice| {
+                            on_packet(out_pts, slice);
+                        });
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
@@ -1059,17 +1063,15 @@ impl AacEncoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     if let Ok((provides, buf_size)) = query_output_stream_info(&self.mft) {
                         self.mft_provides_samples = provides;
-                        if !provides {
-                            if let (Ok(buf), Ok(sample)) =
+                        if !provides
+                            && let (Ok(buf), Ok(sample)) =
                                 (unsafe { MFCreateMemoryBuffer(buf_size) }, unsafe {
                                     MFCreateSample()
                                 })
-                            {
-                                if unsafe { sample.AddBuffer(&buf) }.is_ok() {
-                                    self.out_buffer = Some(buf);
-                                    self.out_sample = Some(sample);
-                                }
-                            }
+                            && unsafe { sample.AddBuffer(&buf) }.is_ok()
+                        {
+                            self.out_buffer = Some(buf);
+                            self.out_sample = Some(sample);
                         }
                     }
                 }
@@ -1121,12 +1123,11 @@ fn create_aac_mft() -> windows::core::Result<IMFTransform> {
     if !activates_ptr.is_null() {
         let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
         for slot in slice.iter_mut() {
-            if let Some(activate) = slot.take() {
-                if found.is_none() {
-                    if let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() } {
-                        found = Some(mft);
-                    }
-                }
+            if let Some(activate) = slot.take()
+                && found.is_none()
+                && let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() }
+            {
+                found = Some(mft);
             }
         }
         unsafe { CoTaskMemFree(Some(activates_ptr as *const c_void)) };
@@ -1182,20 +1183,21 @@ fn query_output_stream_info(mft: &IMFTransform) -> windows::core::Result<(bool, 
     Ok((mft_provides, buf_size))
 }
 
-fn extract_sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
-    let buf = unsafe { sample.ConvertToContiguousBuffer().ok()? };
+/// Borrow the contiguous locked bytes of an `IMFSample` without heap allocation.
+fn with_sample_bytes(sample: &IMFSample, mut f: impl FnMut(&[u8])) {
+    let Ok(buf) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+        return;
+    };
     let mut ptr_data: *mut u8 = ptr::null_mut();
     let mut cur_len: u32 = 0;
-    unsafe { buf.Lock(&mut ptr_data, None, Some(&mut cur_len)).ok()? };
-
-    let out = if !ptr_data.is_null() && cur_len > 0 {
-        unsafe { std::slice::from_raw_parts(ptr_data, cur_len as usize) }.to_vec()
-    } else {
-        Vec::new()
-    };
-
-    let _ = unsafe { buf.Unlock() };
-    Some(out)
+    if unsafe { buf.Lock(&mut ptr_data, None, Some(&mut cur_len)) }.is_err() {
+        return;
+    }
+    let _unlock = LockedMediaBuffer(&buf);
+    if !ptr_data.is_null() && cur_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(ptr_data, cur_len as usize) };
+        f(slice);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,7 +1246,12 @@ enum TrackRole {
 }
 
 /// Run the WASAPI capture threads, QPC-synchronized mixer, and AAC-LC encoders until `stop` is set.
-pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<AtomicBool>) {
+pub fn run(
+    cfg: AudioCaptureConfig,
+    ring: Arc<Mutex<RingBuffer>>,
+    stop: Arc<AtomicBool>,
+    mic_muted: Arc<AtomicBool>,
+) {
     if !cfg.record_system && !cfg.record_mic {
         return;
     }
@@ -1332,8 +1339,6 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
     let mut mic_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut mix_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut pcm_frame = [0i16; AAC_FRAME_FLOATS];
-    let mut encoded_batch: Vec<(usize, EncodedPacket)> = Vec::with_capacity(track_roles.len() * 2);
-    let mut track_packets: Vec<EncodedPacket> = Vec::with_capacity(2);
 
     while !stop.load(Ordering::Relaxed) {
         let now = clock::now();
@@ -1346,15 +1351,15 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
         if target_pts - next_frame_end > MAX_GAP_FILL_TICKS {
             origin_pts = target_pts;
             mix_sample_cursor = 0;
-            if let Some(ref buf) = sys_buf {
-                if let Ok(mut guard) = buf.lock() {
-                    guard.reset_origin(origin_pts);
-                }
+            if let Some(ref buf) = sys_buf
+                && let Ok(mut guard) = buf.lock()
+            {
+                guard.reset_origin(origin_pts);
             }
-            if let Some(ref buf) = mic_buf {
-                if let Ok(mut guard) = buf.lock() {
-                    guard.reset_origin(origin_pts);
-                }
+            if let Some(ref buf) = mic_buf
+                && let Ok(mut guard) = buf.lock()
+            {
+                guard.reset_origin(origin_pts);
             }
             continue;
         }
@@ -1369,23 +1374,22 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
                 break;
             }
 
-            if let Some(ref buf) = sys_buf {
-                if let Ok(mut guard) = buf.lock() {
-                    guard.pop_frame(mix_sample_cursor, &mut sys_frame);
-                } else {
-                    sys_frame.fill(0.0);
-                }
+            if let Some(ref buf) = sys_buf
+                && let Ok(mut guard) = buf.lock()
+            {
+                guard.pop_frame(mix_sample_cursor, &mut sys_frame, false);
             } else {
                 sys_frame.fill(0.0);
             }
 
-            if let Some(ref buf) = mic_buf {
-                if let Ok(mut guard) = buf.lock() {
-                    guard.pop_frame(mix_sample_cursor, &mut mic_frame);
-                } else {
-                    mic_frame.fill(0.0);
-                }
-                if (mic_gain - 1.0).abs() > f32::EPSILON {
+            // Instant hot microphone mute: always drain `mic_buf` so timestamps stay locked,
+            // while replacing samples with silence before mixing and separate-track encoding.
+            let is_mic_muted = mic_muted.load(Ordering::Relaxed);
+            if let Some(ref buf) = mic_buf
+                && let Ok(mut guard) = buf.lock()
+            {
+                guard.pop_frame(mix_sample_cursor, &mut mic_frame, is_mic_muted);
+                if !is_mic_muted && (mic_gain - 1.0).abs() > f32::EPSILON {
                     for s in mic_frame.iter_mut() {
                         *s = soft_clip(*s * mic_gain);
                     }
@@ -1397,24 +1401,27 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
             // Build Track 0 (full mix with smooth tanh soft clipping above 0.9).
             match (cfg.record_system, cfg.record_mic) {
                 (true, true) => {
-                    for i in 0..AAC_FRAME_FLOATS {
-                        mix_frame[i] = soft_clip(sys_frame[i] + mic_frame[i]);
+                    for ((dst, &s), &m) in mix_frame
+                        .iter_mut()
+                        .zip(sys_frame.iter())
+                        .zip(mic_frame.iter())
+                    {
+                        *dst = soft_clip(s + m);
                     }
                 }
                 (true, false) => {
-                    for i in 0..AAC_FRAME_FLOATS {
-                        mix_frame[i] = soft_clip(sys_frame[i]);
+                    for (dst, &s) in mix_frame.iter_mut().zip(sys_frame.iter()) {
+                        *dst = soft_clip(s);
                     }
                 }
                 (false, true) => {
-                    for i in 0..AAC_FRAME_FLOATS {
-                        mix_frame[i] = soft_clip(mic_frame[i]);
+                    for (dst, &m) in mix_frame.iter_mut().zip(mic_frame.iter()) {
+                        *dst = soft_clip(m);
                     }
                 }
                 (false, false) => break,
             }
 
-            encoded_batch.clear();
             for (track_idx, role) in track_roles.iter().copied().enumerate() {
                 let src = match role {
                     TrackRole::Mix => &mix_frame,
@@ -1423,21 +1430,11 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
                 };
                 convert_f32_frame_to_i16(src, &mut pcm_frame);
 
-                track_packets.clear();
-                encoders[track_idx].encode(&pcm_frame, frame_start_pts, &mut track_packets);
-                for pkt in track_packets.drain(..) {
-                    encoded_batch.push((track_idx, pkt));
-                }
-            }
-
-            if !encoded_batch.is_empty() {
-                if let Ok(mut guard) = ring.lock() {
-                    for (track_idx, pkt) in encoded_batch.drain(..) {
-                        guard.push_audio(track_idx, pkt);
+                encoders[track_idx].encode(&pcm_frame, frame_start_pts, |pts, slice| {
+                    if let Ok(mut guard) = ring.lock() {
+                        guard.push_audio_slice(track_idx, pts, true, slice);
                     }
-                } else {
-                    encoded_batch.clear();
-                }
+                });
             }
 
             mix_sample_cursor += AAC_FRAME_SAMPLES as i64;
@@ -1451,7 +1448,9 @@ pub fn run(cfg: AudioCaptureConfig, ring: Arc<Mutex<RingBuffer>>, stop: Arc<Atom
         let sleep_ms = if remaining_ticks <= 0 {
             1
         } else {
-            ((remaining_ticks + clock::MILLISECOND - 1) / clock::MILLISECOND).clamp(1, 15) as u64
+            (remaining_ticks as u64)
+                .div_ceil(clock::MILLISECOND as u64)
+                .clamp(1, 15)
         };
         thread::sleep(Duration::from_millis(sleep_ms));
     }

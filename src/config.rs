@@ -16,6 +16,7 @@ pub const VK_F10: u32 = 0x79;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodecPref {
     Auto,
+    Av1,
     Hevc,
     H264,
 }
@@ -24,6 +25,7 @@ impl VideoCodecPref {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Av1 => "av1",
             Self::Hevc => "hevc",
             Self::H264 => "h264",
         }
@@ -31,6 +33,7 @@ impl VideoCodecPref {
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "av1" | "av01" => Self::Av1,
             "hevc" | "h265" | "h.265" => Self::Hevc,
             "h264" | "h.264" | "avc" => Self::H264,
             _ => Self::Auto,
@@ -174,6 +177,7 @@ pub struct Config {
     pub record_mic: bool,
     pub mic_device: String,
     pub mic_volume: u32,
+    pub mic_muted: bool,
     pub separate_audio_tracks: bool,
     pub output_dir: String,
     pub sort_by_game_folder: bool,
@@ -206,6 +210,7 @@ impl Default for Config {
             record_mic: true,
             mic_device: String::new(),
             mic_volume: 100,
+            mic_muted: false,
             separate_audio_tracks: true,
             output_dir: String::new(),
             sort_by_game_folder: true,
@@ -220,15 +225,15 @@ impl Default for Config {
 impl Config {
     /// Directory where `config.toml` and `altf10.log` live (`%APPDATA%\altf10` on Windows).
     pub fn dir() -> PathBuf {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("altf10");
-            }
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("altf10");
         }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(".config").join("altf10");
-            }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("altf10");
         }
         PathBuf::from("altf10_data")
     }
@@ -327,6 +332,7 @@ impl Config {
         out.push_str(&format!("record_mic = {}\n", self.record_mic));
         out.push_str(&format!("mic_device = \"{}\"\n", escape_toml(&self.mic_device)));
         out.push_str(&format!("mic_volume = {}\n", self.mic_volume));
+        out.push_str(&format!("mic_muted = {}\n", self.mic_muted));
         out.push_str(&format!("separate_audio_tracks = {}\n", self.separate_audio_tracks));
         out.push_str(&format!("output_dir = \"{}\"\n", escape_toml(&self.output_dir)));
         out.push_str(&format!("sort_by_game_folder = {}\n", self.sort_by_game_folder));
@@ -423,6 +429,11 @@ impl Config {
                 "mic_volume" => {
                     if let Ok(n) = val.parse::<u32>() {
                         cfg.mic_volume = n.clamp(0, 200);
+                    }
+                }
+                "mic_muted" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.mic_muted = b;
                     }
                 }
                 "separate_audio_tracks" => {
@@ -538,7 +549,7 @@ mod tests {
             monitor: 1,
             resolution: 1080,
             fps: 120,
-            codec: VideoCodecPref::Hevc,
+            codec: VideoCodecPref::Av1,
             rate_control: RateControlMode::Quality,
             bitrate_mbps: 16,
             quality_preset: QualityPreset::Quality,
@@ -552,6 +563,7 @@ mod tests {
             record_mic: true,
             mic_device: "Shure \"MV7\"".to_string(),
             mic_volume: 135,
+            mic_muted: true,
             separate_audio_tracks: true,
             output_dir: r"D:\Clips\altf10".to_string(),
             sort_by_game_folder: false,

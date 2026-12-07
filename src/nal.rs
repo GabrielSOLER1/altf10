@@ -1,6 +1,14 @@
-//! Zero-dependency Annex-B NAL unit parser for H.264 (AVC) and H.265 (HEVC).
+//! Zero-dependency bitstream parsers and zero-alloc streaming MP4 sample formatters
+//! for H.264 (AVC Annex-B), H.265 (HEVC Annex-B), and AV1 (OBU).
+
+use std::io::{self, Write};
 
 use crate::types::VideoCodec;
+
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
 
 /// H.264 parameter sets extracted from an Annex-B bitstream (raw NAL bytes without start codes).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,41 +34,173 @@ pub struct HevcConfig {
     pub bit_depth_chroma_minus8: u8,
 }
 
+/// AV1 sequence header metadata and raw Sequence Header OBU for building an ISO BMFF `av1C` box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1Config {
+    pub seq_profile: u8,
+    pub seq_level_idx_0: u8,
+    pub seq_tier_0: bool,
+    pub high_bitdepth: bool,
+    pub twelve_bit: bool,
+    pub monochrome: bool,
+    pub chroma_subsampling_x: bool,
+    pub chroma_subsampling_y: bool,
+    pub chroma_sample_position: u8,
+    pub seq_header_obu: Vec<u8>,
+}
+
+/// A parsed AV1 Open Bitstream Unit (OBU) borrowing directly from the input slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av1Obu<'a> {
+    pub obu_type: u8,
+    /// Full OBU bytes including header, optional extension byte, optional LEB128 size, and payload.
+    pub raw: &'a [u8],
+    /// OBU payload bytes (after header, optional extension byte, and optional LEB128 size).
+    pub payload: &'a [u8],
+}
+
+/// Zero-allocation iterator over AV1 OBUs in a byte stream.
+pub struct Av1ObuIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for Av1ObuIter<'a> {
+    type Item = Av1Obu<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        if start >= self.data.len() {
+            return None;
+        }
+        let header = self.data[start];
+        // AV1 spec §5.3.2: obu_forbidden_bit (MSB) must be 0.
+        if (header & 0x80) != 0 {
+            self.pos = self.data.len();
+            return None;
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+
+        let mut offset = start + 1;
+        if has_extension {
+            if offset >= self.data.len() {
+                self.pos = self.data.len();
+                return None;
+            }
+            offset += 1;
+        }
+
+        let (payload_start, obu_end) = if has_size_field {
+            let Some((size, leb_len)) = read_leb128(&self.data[offset..]) else {
+                self.pos = self.data.len();
+                return None;
+            };
+            let p_start = offset + leb_len;
+            let p_end = p_start.saturating_add(size as usize);
+            if p_end > self.data.len() {
+                self.pos = self.data.len();
+                return None;
+            }
+            (p_start, p_end)
+        } else {
+            (offset, self.data.len())
+        };
+
+        self.pos = obu_end;
+        Some(Av1Obu {
+            obu_type,
+            raw: &self.data[start..obu_end],
+            payload: &self.data[payload_start..obu_end],
+        })
+    }
+}
+
+/// Iterate over AV1 Open Bitstream Units (OBUs) with zero heap allocations,
+/// handling both `obu_has_size_field` and `obu_extension_flag`.
+pub fn split_av1_obus(data: &[u8]) -> Av1ObuIter<'_> {
+    Av1ObuIter { data, pos: 0 }
+}
+
+/// Decode an unsigned LEB128 integer per AV1 spec §4.10.5 (up to 8 bytes, value <= u32::MAX).
+#[inline]
+fn read_leb128(data: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for i in 0..8 {
+        let &byte = data.get(i)?;
+        value |= u64::from(byte & 0x7F) << (i * 7);
+        if (byte & 0x80) == 0 {
+            if value > u64::from(u32::MAX) {
+                return None;
+            }
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+/// Zero-allocation iterator over Annex-B NAL units (without start codes).
+struct AnnexBIter<'a> {
+    data: &'a [u8],
+    nal_start: usize,
+    done: bool,
+}
+
+impl<'a> AnnexBIter<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        match find_start_code(data, 0) {
+            Some((_, after)) => Self {
+                data,
+                nal_start: after,
+                done: false,
+            },
+            None => Self {
+                data,
+                nal_start: data.len(),
+                done: true,
+            },
+        }
+    }
+}
+
+impl<'a> Iterator for AnnexBIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            if self.nal_start >= self.data.len() {
+                self.done = true;
+                return None;
+            }
+            match find_start_code(self.data, self.nal_start) {
+                Some((sc_pos, after)) => {
+                    let start = self.nal_start;
+                    self.nal_start = after;
+                    if sc_pos > start {
+                        return Some(&self.data[start..sc_pos]);
+                    }
+                }
+                None => {
+                    let start = self.nal_start;
+                    self.done = true;
+                    if self.data.len() > start {
+                        return Some(&self.data[start..]);
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Split an Annex-B byte stream into individual NAL units (without start codes).
 ///
 /// Accurately handles both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes
 /// without leaking the leading `0x00` of a 4-byte start code into the previous NAL.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let len = data.len();
-    let mut i = 0;
-
-    // Locate the first start code.
-    let mut nal_start = match find_start_code(data, i) {
-        Some((_, after)) => after,
-        None => return nals,
-    };
-    i = nal_start;
-
-    while i < len {
-        match find_start_code(data, i) {
-            Some((sc_pos, after)) => {
-                if sc_pos > nal_start {
-                    nals.push(&data[nal_start..sc_pos]);
-                }
-                nal_start = after;
-                i = after;
-            }
-            None => {
-                if len > nal_start {
-                    nals.push(&data[nal_start..len]);
-                }
-                break;
-            }
-        }
-    }
-
-    nals
+    AnnexBIter::new(data).collect()
 }
 
 /// Find the next 4-byte (`00 00 00 01`) or 3-byte (`00 00 01`) start code at or after `from`.
@@ -89,12 +229,88 @@ fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Returns `true` if the Annex-B NAL unit should be stripped when writing MP4 `mdat` samples
+/// (parameter sets carried in `avcC`/`hvcC` and Access Unit Delimiters).
+#[inline]
+fn should_skip_annex_b_nal(codec: VideoCodec, nal: &[u8]) -> bool {
+    if nal.is_empty() {
+        return true;
+    }
+    match codec {
+        VideoCodec::H264 => matches!(nal[0] & 0x1F, 7..=9),
+        VideoCodec::Hevc => {
+            if nal.len() < 2 {
+                true
+            } else {
+                matches!((nal[0] >> 1) & 0x3F, 32..=35)
+            }
+        }
+        VideoCodec::Av1 => false,
+    }
+}
+
+/// Compute the exact byte length of a video access unit once formatted for MP4 `mdat`,
+/// without allocating any temporary buffer.
+///
+/// - H.264 / HEVC: sum of `4 + nalu.len()` for non-AUD, non-parameter-set NALs.
+/// - AV1: sum of `obu.raw.len()` for all non-Temporal-Delimiter OBUs (OBU type != 2).
+pub fn sample_mp4_size(codec: VideoCodec, data: &[u8]) -> usize {
+    match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => {
+            let mut total = 0usize;
+            for nal in AnnexBIter::new(data) {
+                if !should_skip_annex_b_nal(codec, nal) {
+                    total += 4 + nal.len();
+                }
+            }
+            total
+        }
+        VideoCodec::Av1 => {
+            let mut total = 0usize;
+            for obu in split_av1_obus(data) {
+                if obu.obu_type != OBU_TEMPORAL_DELIMITER {
+                    total += obu.raw.len();
+                }
+            }
+            total
+        }
+    }
+}
+
+/// Stream a video access unit directly into `writer` in MP4 `mdat` sample format
+/// with zero intermediate heap allocations.
+///
+/// Writes the exact number of bytes returned by [`sample_mp4_size`]:
+/// - H.264 / HEVC: 4-byte big-endian length prefix + NAL unit (stripping AUD/VPS/SPS/PPS).
+/// - AV1: raw OBUs verbatim with Temporal Delimiter OBUs (type 2) stripped.
+pub fn write_sample_mp4<W: Write>(codec: VideoCodec, data: &[u8], writer: &mut W) -> io::Result<()> {
+    match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => {
+            for nal in AnnexBIter::new(data) {
+                if !should_skip_annex_b_nal(codec, nal) {
+                    writer.write_all(&(nal.len() as u32).to_be_bytes())?;
+                    writer.write_all(nal)?;
+                }
+            }
+            Ok(())
+        }
+        VideoCodec::Av1 => {
+            for obu in split_av1_obus(data) {
+                if obu.obu_type != OBU_TEMPORAL_DELIMITER {
+                    writer.write_all(obu.raw)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Extract H.264 SPS (NAL type 7) and PPS (NAL type 8) from an Annex-B bitstream.
 pub fn extract_h264_config(data: &[u8]) -> Option<H264Config> {
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
 
-    for nal in split_annex_b(data) {
+    for nal in AnnexBIter::new(data) {
         if nal.is_empty() {
             continue;
         }
@@ -120,7 +336,7 @@ pub fn extract_hevc_config(data: &[u8]) -> Option<HevcConfig> {
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
 
-    for nal in split_annex_b(data) {
+    for nal in AnnexBIter::new(data) {
         if nal.len() < 2 {
             continue;
         }
@@ -160,58 +376,369 @@ pub(crate) fn build_hevc_config(vps: Vec<u8>, sps: Vec<u8>, pps: Vec<u8>) -> Hev
     }
 }
 
-/// Convert an Annex-B access unit into 4-byte big-endian length-prefixed NAL units for MP4 `mdat`.
+/// Extract AV1 sequence header configuration from an OBU bitstream (or an `av1C` record).
 ///
-/// Strips Access Unit Delimiters (H.264 type 9, HEVC type 35) and parameter sets
-/// (H.264 types 7/8, HEVC types 32/33/34) since parameter sets are carried in `avcC`/`hvcC`.
-pub fn annex_b_to_length_prefixed(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len().saturating_add(16));
-
-    for nal in split_annex_b(data) {
-        if nal.is_empty() {
-            continue;
-        }
-        let skip = match codec {
-            VideoCodec::H264 => matches!(nal[0] & 0x1F, 7 | 8 | 9),
-            VideoCodec::Hevc => {
-                if nal.len() < 2 {
-                    true
-                } else {
-                    matches!((nal[0] >> 1) & 0x3F, 32 | 33 | 34 | 35)
+/// Locates OBU type 1 (`OBU_SEQUENCE_HEADER`), parses profile, level, tier, and color config
+/// (falling back to safe Main 8-bit 4:2:0 defaults if truncated), and stores the full
+/// Sequence Header OBU bytes in `seq_header_obu`.
+pub fn extract_av1_config(data: &[u8]) -> Option<Av1Config> {
+    // Support raw `av1C` extradata records (byte 0 == 0x81: marker=1, version=1).
+    // Valid AV1 OBUs always have obu_forbidden_bit == 0 (byte 0 < 0x80), so 0x81 is unambiguous.
+    if data.len() >= 4 && data[0] == 0x81 {
+        if data.len() > 4 {
+            for obu in split_av1_obus(&data[4..]) {
+                if obu.obu_type == OBU_SEQUENCE_HEADER {
+                    return Some(parse_av1_sequence_header(obu.payload, obu.raw));
                 }
             }
-        };
-        if skip {
-            continue;
         }
-
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
+        return Some(Av1Config {
+            seq_profile: (data[1] >> 5) & 0x07,
+            seq_level_idx_0: data[1] & 0x1F,
+            seq_tier_0: (data[2] & 0x80) != 0,
+            high_bitdepth: (data[2] & 0x40) != 0,
+            twelve_bit: (data[2] & 0x20) != 0,
+            monochrome: (data[2] & 0x10) != 0,
+            chroma_subsampling_x: (data[2] & 0x08) != 0,
+            chroma_subsampling_y: (data[2] & 0x04) != 0,
+            chroma_sample_position: data[2] & 0x03,
+            seq_header_obu: Vec::new(),
+        });
     }
 
+    for obu in split_av1_obus(data) {
+        if obu.obu_type == OBU_SEQUENCE_HEADER {
+            return Some(parse_av1_sequence_header(obu.payload, obu.raw));
+        }
+    }
+    None
+}
+
+/// Convert an Annex-B (or AV1 OBU) access unit into an owned MP4 `mdat` sample buffer.
+///
+/// For H.264/HEVC: emits 4-byte big-endian length-prefixed NAL units, stripping AUDs and
+/// parameter sets (since parameter sets live in `avcC`/`hvcC`).
+/// For AV1: strips Temporal Delimiter OBUs and copies remaining OBUs verbatim.
+pub fn annex_b_to_length_prefixed(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    let size = sample_mp4_size(codec, data);
+    let mut out = Vec::with_capacity(size);
+    let _ = write_sample_mp4(codec, data, &mut out);
     out
 }
 
-/// Returns `true` if the Annex-B access unit contains an IDR/IRAP random-access video slice.
+/// Returns `true` if the access unit represents a random-access keyframe.
 ///
 /// - H.264: NAL unit type 5 (IDR slice).
 /// - HEVC: NAL unit types 16..=21 (BLA_W_LP, BLA_W_RADL, BLA_N_LP, IDR_W_RADL, IDR_N_LP, CRA_NUT).
+/// - AV1: contains OBU type 1 (`OBU_SEQUENCE_HEADER`), or OBU type 3 (`OBU_FRAME_HEADER`) /
+///   type 6 (`OBU_FRAME`) with `show_existing_frame == 0 && frame_type == 0` (`KEY_FRAME`).
 pub fn is_video_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
-    for nal in split_annex_b(data) {
-        match codec {
-            VideoCodec::H264 => {
-                if !nal.is_empty() && (nal[0] & 0x1F) == 5 {
-                    return true;
+    match codec {
+        VideoCodec::H264 => AnnexBIter::new(data)
+            .any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5),
+        VideoCodec::Hevc => AnnexBIter::new(data)
+            .any(|nal| nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 16..=21)),
+        VideoCodec::Av1 => split_av1_obus(data).any(|obu| {
+            obu.obu_type == OBU_SEQUENCE_HEADER
+                || (matches!(obu.obu_type, OBU_FRAME_HEADER | OBU_FRAME)
+                    && !obu.payload.is_empty()
+                    && (obu.payload[0] & 0xE0) == 0)
+        }),
+    }
+}
+
+/// Parse AV1 `sequence_header_obu()` (AV1 spec §5.5.1 + `color_config()` §5.5.2).
+fn parse_av1_sequence_header(payload: &[u8], raw_obu: &[u8]) -> Av1Config {
+    let mut cfg = Av1Config {
+        seq_profile: 0,
+        seq_level_idx_0: 8,
+        seq_tier_0: false,
+        high_bitdepth: false,
+        twelve_bit: false,
+        monochrome: false,
+        chroma_subsampling_x: true,
+        chroma_subsampling_y: true,
+        chroma_sample_position: 0,
+        seq_header_obu: raw_obu.to_vec(),
+    };
+
+    let mut br = BitReader::new(payload);
+
+    let Some(seq_profile) = br.read_bits(3) else {
+        return cfg;
+    };
+    cfg.seq_profile = seq_profile as u8;
+    let Some(_still_picture) = br.read_bits(1) else {
+        return cfg;
+    };
+    let Some(reduced_still_picture_header) = br.read_bits(1) else {
+        return cfg;
+    };
+
+    if reduced_still_picture_header != 0 {
+        let Some(level_idx_0) = br.read_bits(5) else {
+            return cfg;
+        };
+        cfg.seq_level_idx_0 = level_idx_0 as u8;
+        cfg.seq_tier_0 = false;
+    } else {
+        let Some(timing_info_present_flag) = br.read_bits(1) else {
+            return cfg;
+        };
+        let mut decoder_model_info_present_flag = 0u64;
+        let mut buffer_delay_length_minus_1 = 0usize;
+
+        if timing_info_present_flag != 0 {
+            // num_units_in_display_tick (32) + time_scale (32)
+            if !br.skip_bits(64) {
+                return cfg;
+            }
+            let Some(equal_picture_interval) = br.read_bits(1) else {
+                return cfg;
+            };
+            if equal_picture_interval != 0 && br.read_uvlc().is_none() {
+                return cfg;
+            }
+            let Some(dmip) = br.read_bits(1) else {
+                return cfg;
+            };
+            decoder_model_info_present_flag = dmip;
+            if decoder_model_info_present_flag != 0 {
+                let Some(bdl) = br.read_bits(5) else {
+                    return cfg;
+                };
+                buffer_delay_length_minus_1 = bdl as usize;
+                // num_units_in_decoding_tick (32) + buffer_removal_time_length_minus_1 (5)
+                // + frame_presentation_time_length_minus_1 (5)
+                if !br.skip_bits(42) {
+                    return cfg;
                 }
             }
-            VideoCodec::Hevc => {
-                if nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 16..=21) {
-                    return true;
+        }
+
+        let Some(initial_display_delay_present_flag) = br.read_bits(1) else {
+            return cfg;
+        };
+        let Some(operating_points_cnt_minus_1) = br.read_bits(5) else {
+            return cfg;
+        };
+
+        for i in 0..=operating_points_cnt_minus_1 {
+            // operating_point_idc[i] (12)
+            if !br.skip_bits(12) {
+                return cfg;
+            }
+            let Some(level_idx) = br.read_bits(5) else {
+                return cfg;
+            };
+            let tier = if level_idx > 7 {
+                let Some(t) = br.read_bits(1) else {
+                    return cfg;
+                };
+                t != 0
+            } else {
+                false
+            };
+            if i == 0 {
+                cfg.seq_level_idx_0 = level_idx as u8;
+                cfg.seq_tier_0 = tier;
+            }
+            if decoder_model_info_present_flag != 0 {
+                let Some(dm_present) = br.read_bits(1) else {
+                    return cfg;
+                };
+                if dm_present != 0 {
+                    let n = buffer_delay_length_minus_1 + 1;
+                    // decoder_buffer_delay (n) + encoder_buffer_delay (n) + low_delay_mode_flag (1)
+                    if !br.skip_bits(2 * n + 1) {
+                        return cfg;
+                    }
+                }
+            }
+            if initial_display_delay_present_flag != 0 {
+                let Some(idd_present) = br.read_bits(1) else {
+                    return cfg;
+                };
+                if idd_present != 0 && !br.skip_bits(4) {
+                    return cfg;
                 }
             }
         }
     }
-    false
+
+    // Frame dimensions
+    let Some(frame_width_bits_minus_1) = br.read_bits(4) else {
+        return cfg;
+    };
+    let Some(frame_height_bits_minus_1) = br.read_bits(4) else {
+        return cfg;
+    };
+    let dim_bits =
+        (frame_width_bits_minus_1 as usize + 1) + (frame_height_bits_minus_1 as usize + 1);
+    if !br.skip_bits(dim_bits) {
+        return cfg;
+    }
+
+    if reduced_still_picture_header == 0 {
+        let Some(frame_id_numbers_present_flag) = br.read_bits(1) else {
+            return cfg;
+        };
+        if frame_id_numbers_present_flag != 0 && !br.skip_bits(7) {
+            // delta_frame_id_length_minus_2 (4) + additional_frame_id_length_minus_1 (3)
+            return cfg;
+        }
+    }
+
+    // use_128x128_superblock (1) + enable_filter_intra (1) + enable_intra_edge_filter (1)
+    if !br.skip_bits(3) {
+        return cfg;
+    }
+
+    if reduced_still_picture_header == 0 {
+        // enable_interintra_compound + enable_masked_compound + enable_warped_motion + enable_dual_filter
+        if !br.skip_bits(4) {
+            return cfg;
+        }
+        let Some(enable_order_hint) = br.read_bits(1) else {
+            return cfg;
+        };
+        if enable_order_hint != 0 && !br.skip_bits(2) {
+            // enable_jnt_comp (1) + enable_ref_frame_mvs (1)
+            return cfg;
+        }
+        let Some(seq_choose_screen_content_tools) = br.read_bits(1) else {
+            return cfg;
+        };
+        let seq_force_screen_content_tools = if seq_choose_screen_content_tools != 0 {
+            2
+        } else {
+            let Some(v) = br.read_bits(1) else {
+                return cfg;
+            };
+            v
+        };
+        if seq_force_screen_content_tools > 0 {
+            let Some(seq_choose_integer_mv) = br.read_bits(1) else {
+                return cfg;
+            };
+            if seq_choose_integer_mv == 0 && !br.skip_bits(1) {
+                return cfg;
+            }
+        }
+        if enable_order_hint != 0 && !br.skip_bits(3) {
+            // order_hint_bits_minus_1 (3)
+            return cfg;
+        }
+    }
+
+    // enable_superres (1) + enable_cdef (1) + enable_restoration (1)
+    if !br.skip_bits(3) {
+        return cfg;
+    }
+
+    // color_config() (AV1 spec §5.5.2)
+    let Some(high_bitdepth) = br.read_bits(1) else {
+        return cfg;
+    };
+    cfg.high_bitdepth = high_bitdepth != 0;
+    let bit_depth = if cfg.seq_profile == 2 && cfg.high_bitdepth {
+        let Some(twelve_bit) = br.read_bits(1) else {
+            return cfg;
+        };
+        cfg.twelve_bit = twelve_bit != 0;
+        if cfg.twelve_bit { 12 } else { 10 }
+    } else {
+        cfg.twelve_bit = false;
+        if cfg.high_bitdepth { 10 } else { 8 }
+    };
+
+    if cfg.seq_profile == 1 {
+        cfg.monochrome = false;
+    } else {
+        let Some(mono) = br.read_bits(1) else {
+            return cfg;
+        };
+        cfg.monochrome = mono != 0;
+    }
+
+    let Some(color_description_present_flag) = br.read_bits(1) else {
+        return cfg;
+    };
+    let (color_primaries, transfer_characteristics, matrix_coefficients) =
+        if color_description_present_flag != 0 {
+            let Some(cp) = br.read_bits(8) else {
+                return cfg;
+            };
+            let Some(tc) = br.read_bits(8) else {
+                return cfg;
+            };
+            let Some(mc) = br.read_bits(8) else {
+                return cfg;
+            };
+            (cp as u8, tc as u8, mc as u8)
+        } else {
+            (2, 2, 2)
+        };
+
+    if cfg.monochrome {
+        let _ = br.read_bits(1); // color_range
+        cfg.chroma_subsampling_x = true;
+        cfg.chroma_subsampling_y = true;
+        cfg.chroma_sample_position = 0;
+        return cfg;
+    }
+
+    if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
+        cfg.chroma_subsampling_x = false;
+        cfg.chroma_subsampling_y = false;
+        cfg.chroma_sample_position = 0;
+        return cfg;
+    }
+
+    // color_range (1)
+    if br.read_bits(1).is_none() {
+        return cfg;
+    }
+
+    match cfg.seq_profile {
+        0 => {
+            cfg.chroma_subsampling_x = true;
+            cfg.chroma_subsampling_y = true;
+        }
+        1 => {
+            cfg.chroma_subsampling_x = false;
+            cfg.chroma_subsampling_y = false;
+        }
+        _ => {
+            if bit_depth == 12 {
+                let Some(sx) = br.read_bits(1) else {
+                    return cfg;
+                };
+                cfg.chroma_subsampling_x = sx != 0;
+                if cfg.chroma_subsampling_x {
+                    let Some(sy) = br.read_bits(1) else {
+                        return cfg;
+                    };
+                    cfg.chroma_subsampling_y = sy != 0;
+                } else {
+                    cfg.chroma_subsampling_y = false;
+                }
+            } else {
+                cfg.chroma_subsampling_x = true;
+                cfg.chroma_subsampling_y = false;
+            }
+        }
+    }
+
+    if cfg.chroma_subsampling_x && cfg.chroma_subsampling_y {
+        if let Some(csp) = br.read_bits(2) {
+            cfg.chroma_sample_position = csp as u8;
+        }
+    } else {
+        cfg.chroma_sample_position = 0;
+    }
+
+    cfg
 }
 
 /// Strip RBSP emulation-prevention bytes (`00 00 03` -> `00 00`) per ITU-T H.264/H.265 §7.3.1.
@@ -275,17 +802,35 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     let mut br = BitReader::new(&rbsp);
 
     // sps_video_parameter_set_id (4), sps_max_sub_layers_minus1 (3), sps_temporal_id_nesting_flag (1)
-    let Some(_) = br.read_bits(4) else { return out };
-    let Some(max_sub_layers_minus1) = br.read_bits(3) else { return out };
-    let Some(_) = br.read_bits(1) else { return out };
+    let Some(_) = br.read_bits(4) else {
+        return out;
+    };
+    let Some(max_sub_layers_minus1) = br.read_bits(3) else {
+        return out;
+    };
+    let Some(_) = br.read_bits(1) else {
+        return out;
+    };
 
     // profile_tier_level(1, sps_max_sub_layers_minus1)
-    let Some(profile_space) = br.read_bits(2) else { return out };
-    let Some(tier_flag) = br.read_bits(1) else { return out };
-    let Some(profile_idc) = br.read_bits(5) else { return out };
-    let Some(compat_flags) = br.read_bits(32) else { return out };
-    let Some(constraint_flags) = br.read_bits(48) else { return out };
-    let Some(level_idc) = br.read_bits(8) else { return out };
+    let Some(profile_space) = br.read_bits(2) else {
+        return out;
+    };
+    let Some(tier_flag) = br.read_bits(1) else {
+        return out;
+    };
+    let Some(profile_idc) = br.read_bits(5) else {
+        return out;
+    };
+    let Some(compat_flags) = br.read_bits(32) else {
+        return out;
+    };
+    let Some(constraint_flags) = br.read_bits(48) else {
+        return out;
+    };
+    let Some(level_idc) = br.read_bits(8) else {
+        return out;
+    };
 
     out.profile_space = profile_space as u8;
     out.tier_flag = tier_flag != 0;
@@ -299,8 +844,12 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     let mut sub_layer_level_present = [false; 8];
 
     for i in 0..max_sub_layers {
-        let Some(p) = br.read_bits(1) else { return out };
-        let Some(l) = br.read_bits(1) else { return out };
+        let Some(p) = br.read_bits(1) else {
+            return out;
+        };
+        let Some(l) = br.read_bits(1) else {
+            return out;
+        };
         sub_layer_profile_present[i] = p != 0;
         sub_layer_level_present[i] = l != 0;
     }
@@ -314,11 +863,8 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     }
 
     for i in 0..max_sub_layers {
-        if sub_layer_profile_present[i] {
-            // 2 + 1 + 5 + 32 + 48 = 88 bits
-            if !br.skip_bits(88) {
-                return out;
-            }
+        if sub_layer_profile_present[i] && !br.skip_bits(88) {
+            return out;
         }
         if sub_layer_level_present[i] && !br.skip_bits(8) {
             return out;
@@ -330,7 +876,9 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
         return out;
     }
     // chroma_format_idc
-    let Some(chroma_format_idc) = br.read_ue() else { return out };
+    let Some(chroma_format_idc) = br.read_ue() else {
+        return out;
+    };
     out.chroma_format_idc = (chroma_format_idc as u8).min(3);
 
     if chroma_format_idc == 3 && br.read_bits(1).is_none() {
@@ -344,7 +892,9 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     }
 
     // conformance_window_flag
-    let Some(conformance_window_flag) = br.read_bits(1) else { return out };
+    let Some(conformance_window_flag) = br.read_bits(1) else {
+        return out;
+    };
     if conformance_window_flag != 0 {
         for _ in 0..4 {
             if br.read_ue().is_none() {
@@ -354,15 +904,19 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     }
 
     // bit_depth_luma_minus8, bit_depth_chroma_minus8
-    let Some(luma_bd) = br.read_ue() else { return out };
-    let Some(chroma_bd) = br.read_ue() else { return out };
+    let Some(luma_bd) = br.read_ue() else {
+        return out;
+    };
+    let Some(chroma_bd) = br.read_ue() else {
+        return out;
+    };
     out.bit_depth_luma_minus8 = (luma_bd as u8).min(7);
     out.bit_depth_chroma_minus8 = (chroma_bd as u8).min(7);
 
     out
 }
 
-/// MSB-first bitstream reader for RBSP parsing.
+/// MSB-first bitstream reader for RBSP and AV1 OBU parsing.
 struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
@@ -374,7 +928,10 @@ impl<'a> BitReader<'a> {
     }
 
     fn remaining_bits(&self) -> usize {
-        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
     }
 
     fn skip_bits(&mut self, n: usize) -> bool {
@@ -421,13 +978,33 @@ impl<'a> BitReader<'a> {
         let suffix = self.read_bits(leading_zeros)?;
         Some(((1u64 << leading_zeros) - 1) + suffix)
     }
+
+    /// Read an AV1 variable-length unsigned integer `uvlc()` (AV1 spec §4.10.3).
+    fn read_uvlc(&mut self) -> Option<u64> {
+        let mut leading_zeros = 0usize;
+        loop {
+            let done = self.read_bits(1)?;
+            if done != 0 {
+                break;
+            }
+            leading_zeros += 1;
+            if leading_zeros >= 32 {
+                return Some((1u64 << 32) - 1);
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let value = self.read_bits(leading_zeros)?;
+        Some(value + (1u64 << leading_zeros) - 1)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Helper to pack bits MSB-first for constructing synthetic HEVC SPS bitstreams.
+    /// Helper to pack bits MSB-first for constructing synthetic HEVC SPS and AV1 Sequence Header bitstreams.
     struct BitWriter {
         bytes: Vec<u8>,
         cur: u8,
@@ -466,7 +1043,7 @@ mod tests {
 
         fn finish(mut self) -> Vec<u8> {
             if self.used > 0 {
-                // rbsp_stop_one_bit + alignment zeros
+                // trailing stop one bit + alignment zeros
                 self.write_bits(1, 1);
                 if self.used > 0 {
                     self.cur <<= 8 - self.used;
@@ -497,6 +1074,40 @@ mod tests {
         out
     }
 
+    fn write_leb128(mut val: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn make_obu(obu_type: u8, ext_byte: Option<u8>, payload: &[u8], with_size: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut header = (obu_type & 0x0F) << 3;
+        if ext_byte.is_some() {
+            header |= 0x04;
+        }
+        if with_size {
+            header |= 0x02;
+        }
+        out.push(header);
+        if let Some(ext) = ext_byte {
+            out.push(ext);
+        }
+        if with_size {
+            write_leb128(payload.len(), &mut out);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
     #[test]
     fn split_annex_b_handles_3_and_4_byte_start_codes() {
         let stream = [
@@ -516,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_h264_sps_pps_and_keyframe_detection() {
+    fn extract_h264_sps_pps_and_streaming_equivalence() {
         let au = [
             0x00, 0x00, 0x00, 0x01, 0x09, 0x10, // AUD (type 9)
             0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0xAC, // SPS (type 7)
@@ -533,9 +1144,13 @@ mod tests {
         assert!(!is_video_keyframe(VideoCodec::H264, &delta));
         assert!(extract_h264_config(&delta).is_none());
 
-        // Length-prefixed conversion strips AUD, SPS, PPS and keeps only IDR.
+        // Streaming size/writer must match annex_b_to_length_prefixed identically.
         let lp = annex_b_to_length_prefixed(VideoCodec::H264, &au);
         assert_eq!(lp, vec![0x00, 0x00, 0x00, 0x04, 0x65, 0xB8, 0x04, 0x10]);
+        assert_eq!(sample_mp4_size(VideoCodec::H264, &au), lp.len());
+        let mut streamed = Vec::new();
+        write_sample_mp4(VideoCodec::H264, &au, &mut streamed).unwrap();
+        assert_eq!(streamed, lp);
     }
 
     #[test]
@@ -610,11 +1225,15 @@ mod tests {
         assert!(is_video_keyframe(VideoCodec::Hevc, &cra));
         assert!(!is_video_keyframe(VideoCodec::Hevc, &trail));
 
-        // Length-prefixed output omits AUD/VPS/SPS/PPS and keeps only IDR.
+        // Streaming size/write matches length-prefixed output (omits AUD/VPS/SPS/PPS).
         let lp = annex_b_to_length_prefixed(VideoCodec::Hevc, &au);
         let mut expected = (idr_nal.len() as u32).to_be_bytes().to_vec();
         expected.extend_from_slice(&idr_nal);
         assert_eq!(lp, expected);
+        assert_eq!(sample_mp4_size(VideoCodec::Hevc, &au), expected.len());
+        let mut streamed = Vec::new();
+        write_sample_mp4(VideoCodec::Hevc, &au, &mut streamed).unwrap();
+        assert_eq!(streamed, expected);
     }
 
     #[test]
@@ -629,5 +1248,127 @@ mod tests {
         assert_eq!(cfg.chroma_format_idc, 1);
         assert_eq!(cfg.bit_depth_luma_minus8, 0);
         assert_eq!(cfg.bit_depth_chroma_minus8, 0);
+    }
+
+    #[test]
+    fn av1_obu_parsing_sequence_header_keyframe_and_streaming() {
+        // Construct a full AV1 Sequence Header OBU payload (Main profile 0, Level 5.0 = idx 12,
+        // High tier = 1, 10-bit 4:2:0, chroma_sample_position = 2 (COLOCATED)).
+        let mut bw = BitWriter::new();
+        bw.write_bits(0, 3); // seq_profile = 0 (Main)
+        bw.write_bits(0, 1); // still_picture = 0
+        bw.write_bits(0, 1); // reduced_still_picture_header = 0
+        bw.write_bits(0, 1); // timing_info_present_flag = 0
+        bw.write_bits(0, 1); // initial_display_delay_present_flag = 0
+        bw.write_bits(0, 5); // operating_points_cnt_minus_1 = 0
+        bw.write_bits(0, 12); // operating_point_idc[0]
+        bw.write_bits(12, 5); // seq_level_idx[0] = 12 (Level 5.0, > 7 -> tier bit follows)
+        bw.write_bits(1, 1); // seq_tier[0] = 1 (High tier)
+        // Frame dimensions: 1920x1080 -> 11 bits width, 11 bits height
+        bw.write_bits(10, 4); // frame_width_bits_minus_1
+        bw.write_bits(10, 4); // frame_height_bits_minus_1
+        bw.write_bits(1919, 11); // max_frame_width_minus_1
+        bw.write_bits(1079, 11); // max_frame_height_minus_1
+        bw.write_bits(0, 1); // frame_id_numbers_present_flag
+        bw.write_bits(1, 1); // use_128x128_superblock
+        bw.write_bits(1, 1); // enable_filter_intra
+        bw.write_bits(1, 1); // enable_intra_edge_filter
+        bw.write_bits(1, 1); // enable_interintra_compound
+        bw.write_bits(1, 1); // enable_masked_compound
+        bw.write_bits(1, 1); // enable_warped_motion
+        bw.write_bits(1, 1); // enable_dual_filter
+        bw.write_bits(1, 1); // enable_order_hint
+        bw.write_bits(1, 1); // enable_jnt_comp
+        bw.write_bits(1, 1); // enable_ref_frame_mvs
+        bw.write_bits(1, 1); // seq_choose_screen_content_tools = 1 (-> force = 2 > 0)
+        bw.write_bits(1, 1); // seq_choose_integer_mv = 1
+        bw.write_bits(6, 3); // order_hint_bits_minus_1 = 6
+        bw.write_bits(0, 1); // enable_superres
+        bw.write_bits(1, 1); // enable_cdef
+        bw.write_bits(1, 1); // enable_restoration
+        // color_config()
+        bw.write_bits(1, 1); // high_bitdepth = 1 (10-bit)
+        bw.write_bits(0, 1); // monochrome = 0
+        bw.write_bits(1, 1); // color_description_present_flag = 1
+        bw.write_bits(1, 8); // BT.709 primaries
+        bw.write_bits(1, 8); // BT.709 transfer
+        bw.write_bits(1, 8); // BT.709 matrix
+        bw.write_bits(0, 1); // color_range = studio
+        bw.write_bits(2, 2); // chroma_sample_position = 2 (CSP_COLOCATED)
+        bw.write_bits(0, 1); // separate_uv_delta_q
+        let seq_payload = bw.finish();
+
+        let td_obu = make_obu(OBU_TEMPORAL_DELIMITER, None, &[], true);
+        let seq_obu = make_obu(OBU_SEQUENCE_HEADER, None, &seq_payload, true);
+        // Keyframe OBU (type 6 = OBU_FRAME, with extension byte, show_existing_frame=0, frame_type=0)
+        let kf_payload = vec![0x00, 0xAA, 0xBB, 0xCC];
+        let kf_obu = make_obu(OBU_FRAME, Some(0x00), &kf_payload, true);
+
+        let mut key_au = Vec::new();
+        key_au.extend_from_slice(&td_obu);
+        key_au.extend_from_slice(&seq_obu);
+        key_au.extend_from_slice(&kf_obu);
+
+        let obus: Vec<_> = split_av1_obus(&key_au).collect();
+        assert_eq!(obus.len(), 3);
+        assert_eq!(obus[0].obu_type, OBU_TEMPORAL_DELIMITER);
+        assert_eq!(obus[1].obu_type, OBU_SEQUENCE_HEADER);
+        assert_eq!(obus[2].obu_type, OBU_FRAME);
+        assert_eq!(obus[2].payload, kf_payload.as_slice());
+
+        let cfg = extract_av1_config(&key_au).expect("should extract AV1 config");
+        assert_eq!(cfg.seq_profile, 0);
+        assert_eq!(cfg.seq_level_idx_0, 12);
+        assert!(cfg.seq_tier_0);
+        assert!(cfg.high_bitdepth);
+        assert!(!cfg.twelve_bit);
+        assert!(!cfg.monochrome);
+        assert!(cfg.chroma_subsampling_x);
+        assert!(cfg.chroma_subsampling_y);
+        assert_eq!(cfg.chroma_sample_position, 2);
+        assert_eq!(cfg.seq_header_obu, seq_obu);
+
+        assert!(is_video_keyframe(VideoCodec::Av1, &key_au));
+
+        // Frame header without sequence header: KEY_FRAME vs INTER_FRAME vs show_existing_frame=1.
+        let kf_only = make_obu(OBU_FRAME_HEADER, None, &[0x1F, 0x01], false);
+        let inter_frame = make_obu(OBU_FRAME, None, &[0x20, 0x01, 0x02], true); // frame_type = 1
+        let show_existing = make_obu(OBU_FRAME_HEADER, None, &[0x80, 0x01], true); // show_existing = 1
+        assert!(is_video_keyframe(VideoCodec::Av1, &kf_only));
+        assert!(!is_video_keyframe(VideoCodec::Av1, &inter_frame));
+        assert!(!is_video_keyframe(VideoCodec::Av1, &show_existing));
+
+        // Streaming AV1 MP4 sample strips TD OBU and preserves seq_obu + kf_obu verbatim.
+        let mut expected_mdat = Vec::new();
+        expected_mdat.extend_from_slice(&seq_obu);
+        expected_mdat.extend_from_slice(&kf_obu);
+        assert_eq!(sample_mp4_size(VideoCodec::Av1, &key_au), expected_mdat.len());
+        let mut streamed = Vec::new();
+        write_sample_mp4(VideoCodec::Av1, &key_au, &mut streamed).unwrap();
+        assert_eq!(streamed, expected_mdat);
+        assert_eq!(annex_b_to_length_prefixed(VideoCodec::Av1, &key_au), expected_mdat);
+    }
+
+    #[test]
+    fn av1_short_sequence_header_uses_safe_defaults_and_handles_leb128() {
+        // Multi-byte LEB128 (> 127 bytes payload) on an OBU_FRAME.
+        let big_payload = vec![0x20; 300]; // inter frame
+        let big_obu = make_obu(OBU_FRAME, None, &big_payload, true);
+        let obus: Vec<_> = split_av1_obus(&big_obu).collect();
+        assert_eq!(obus.len(), 1);
+        assert_eq!(obus[0].payload.len(), 300);
+        assert!(!is_video_keyframe(VideoCodec::Av1, &big_obu));
+
+        // Truncated Sequence Header OBU falls back to safe Main 8-bit 4:2:0 defaults.
+        let short_seq = make_obu(OBU_SEQUENCE_HEADER, None, &[0x00], true);
+        let cfg = extract_av1_config(&short_seq).expect("short seq header should still parse");
+        assert_eq!(cfg.seq_profile, 0);
+        assert!(!cfg.high_bitdepth);
+        assert!(!cfg.twelve_bit);
+        assert!(!cfg.monochrome);
+        assert!(cfg.chroma_subsampling_x);
+        assert!(cfg.chroma_subsampling_y);
+        assert_eq!(cfg.chroma_sample_position, 0);
+        assert_eq!(cfg.seq_header_obu, short_seq);
     }
 }

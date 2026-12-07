@@ -21,11 +21,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HICON, HMENU, IsWindow, KillTimer, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCDESTROY,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    HICON, HMENU, IsWindow, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,7 +35,7 @@ use crate::config::Config;
 use crate::pipeline::Pipeline;
 use crate::ring::RingBuffer;
 use crate::settings;
-use crate::util;
+use crate::util::{self, TrayIconState};
 
 pub const WINDOW_CLASS: PCWSTR = w!("altf10.TrayWindow");
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
@@ -50,9 +51,12 @@ const TIMER_STATUS: usize = 1;
 const TIMER_FLASH_RESET: usize = 2;
 
 const IDM_SAVE: usize = 2001;
-const IDM_OPEN_FOLDER: usize = 2002;
-const IDM_SETTINGS: usize = 2003;
-const IDM_QUIT: usize = 2004;
+const IDM_PAUSE_RESUME: usize = 2002;
+const IDM_MUTE_MIC: usize = 2003;
+const IDM_OPEN_LAST_CLIP: usize = 2004;
+const IDM_OPEN_FOLDER: usize = 2005;
+const IDM_SETTINGS: usize = 2006;
+const IDM_QUIT: usize = 2007;
 
 enum SaveResult {
     Saved {
@@ -81,16 +85,29 @@ struct AppState {
     cfg: Config,
     ring: Arc<Mutex<RingBuffer>>,
     pipeline: Option<Pipeline>,
+    paused: bool,
     icon_active: HICON,
-    icon_inactive: HICON,
     icon_saving: HICON,
+    icon_paused: HICON,
+    icon_error: HICON,
     taskbar_created_msg: u32,
     hotkey_registered: bool,
     saving_in_progress: bool,
     flash_saving: bool,
-    last_icon_kind: u8,
+    last_icon_state: TrayIconState,
     last_tooltip: String,
     last_saved_path: Option<PathBuf>,
+}
+
+impl AppState {
+    fn icon_for(&self, state: TrayIconState) -> HICON {
+        match state {
+            TrayIconState::Active => self.icon_active,
+            TrayIconState::Saving => self.icon_saving,
+            TrayIconState::Paused => self.icon_paused,
+            TrayIconState::Error => self.icon_error,
+        }
+    }
 }
 
 impl Drop for AppState {
@@ -99,14 +116,15 @@ impl Drop for AppState {
             pipeline.stop();
         }
         unsafe {
-            if !self.icon_active.is_invalid() {
-                let _ = DestroyIcon(self.icon_active);
-            }
-            if !self.icon_inactive.is_invalid() {
-                let _ = DestroyIcon(self.icon_inactive);
-            }
-            if !self.icon_saving.is_invalid() {
-                let _ = DestroyIcon(self.icon_saving);
+            for icon in [
+                self.icon_active,
+                self.icon_saving,
+                self.icon_paused,
+                self.icon_error,
+            ] {
+                if !icon.is_invalid() {
+                    let _ = DestroyIcon(icon);
+                }
             }
         }
     }
@@ -146,10 +164,10 @@ pub fn run(first_run: bool) {
         };
 
         let (cfg, loaded_default) = Config::load_or_default();
-        if first_run || loaded_default {
-            if let Err(e) = cfg.save() {
-                crate::log_info!("Failed to write initial config.toml: {e}");
-            }
+        if (first_run || loaded_default)
+            && let Err(e) = cfg.save()
+        {
+            crate::log_info!("Failed to write initial config.toml: {e}");
         }
 
         let ring = Arc::new(Mutex::new(RingBuffer::new(
@@ -158,9 +176,10 @@ pub fn run(first_run: bool) {
         )));
         let pipeline = Pipeline::start(&cfg, Arc::clone(&ring));
 
-        let icon_active = util::create_tray_icon(true, false);
-        let icon_inactive = util::create_tray_icon(false, false);
-        let icon_saving = util::create_tray_icon(true, true);
+        let icon_active = util::create_tray_icon(TrayIconState::Active);
+        let icon_saving = util::create_tray_icon(TrayIconState::Saving);
+        let icon_paused = util::create_tray_icon(TrayIconState::Paused);
+        let icon_error = util::create_tray_icon(TrayIconState::Error);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let mut state = Box::new(AppState {
@@ -168,14 +187,16 @@ pub fn run(first_run: bool) {
             cfg,
             ring,
             pipeline: Some(pipeline),
+            paused: false,
             icon_active,
-            icon_inactive,
             icon_saving,
+            icon_paused,
+            icon_error,
             taskbar_created_msg,
             hotkey_registered: false,
             saving_in_progress: false,
             flash_saving: false,
-            last_icon_kind: 0,
+            last_icon_state: TrayIconState::Active,
             last_tooltip: String::new(),
             last_saved_path: None,
         });
@@ -190,7 +211,9 @@ pub fn run(first_run: bool) {
             show_balloon(
                 hwnd,
                 "altf10 is running",
-                &format!("Press {hk} anytime to save the last {dur}. Right-click the tray icon for Settings."),
+                &format!(
+                    "Press {hk} anytime to save the last {dur}. Right-click the tray icon for Settings."
+                ),
                 NIIF_INFO,
             );
         }
@@ -215,11 +238,13 @@ unsafe extern "system" fn tray_wnd_proc(
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
 
-        if let Some(st) = ptr.as_mut() {
-            if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
-                add_tray_icon(st);
-                return LRESULT(0);
-            }
+        if let Some(st) = ptr.as_mut()
+            && st.taskbar_created_msg != 0
+            && msg == st.taskbar_created_msg
+        {
+            add_tray_icon(st);
+            refresh_tray_status(st, true);
+            return LRESULT(0);
         }
 
         match msg {
@@ -258,6 +283,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Some(st) = ptr.as_mut() {
                     match id {
                         IDM_SAVE => trigger_save(st),
+                        IDM_PAUSE_RESUME => toggle_pause(st),
+                        IDM_MUTE_MIC => toggle_mic_mute(st),
+                        IDM_OPEN_LAST_CLIP => {
+                            if let Some(path) = st.last_saved_path.clone() {
+                                util::reveal_file_in_explorer(&path);
+                            }
+                        }
                         IDM_OPEN_FOLDER => {
                             let dir = util::resolve_output_dir(&st.cfg.output_dir);
                             util::open_folder(&dir);
@@ -336,19 +368,28 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 unsafe fn add_tray_icon(st: &mut AppState) {
+    let initial_state = if st.paused {
+        TrayIconState::Paused
+    } else {
+        TrayIconState::Active
+    };
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: st.hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: st.icon_active,
+        hIcon: st.icon_for(initial_state),
         ..Default::default()
     };
-    let tip = "altf10 — Starting...";
+    let tip = if st.paused {
+        "altf10 — Paused (0% GPU)"
+    } else {
+        "altf10 — Starting..."
+    };
     util::copy_wide_trunc(&mut nid.szTip, tip);
     st.last_tooltip = tip.to_string();
-    st.last_icon_kind = 1;
+    st.last_icon_state = initial_state;
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
@@ -409,13 +450,65 @@ unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
                     show_balloon(
                         st.hwnd,
                         "Hotkey unavailable",
-                        &format!("Could not register {hk} (another app may use it). Change it in Settings."),
+                        &format!(
+                            "Could not register {hk} (another app may use it). Change it in Settings."
+                        ),
                         NIIF_ERROR,
                     );
                 }
             }
         }
     }
+}
+
+unsafe fn toggle_pause(st: &mut AppState) {
+    if !st.paused {
+        st.paused = true;
+        st.flash_saving = false;
+        if let Some(pipeline) = st.pipeline.take() {
+            pipeline.stop();
+        }
+        if let Ok(mut ring) = st.ring.lock() {
+            ring.clear_and_shrink();
+        }
+        crate::log_info!("Replay buffer paused — GPU and buffer memory released");
+    } else {
+        st.paused = false;
+        st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+        crate::log_info!("Replay buffer resumed");
+    }
+    unsafe {
+        refresh_tray_status(st, true);
+    }
+}
+
+unsafe fn toggle_mic_mute(st: &mut AppState) {
+    if !st.cfg.record_mic {
+        return;
+    }
+    st.cfg.mic_muted = !st.cfg.mic_muted;
+    if let Some(ref pipeline) = st.pipeline {
+        pipeline.set_mic_muted(st.cfg.mic_muted);
+    }
+    if let Err(e) = st.cfg.save() {
+        crate::log_info!("Failed to save config.toml after mic mute toggle: {e}");
+    }
+    crate::log_info!(
+        "Microphone in clips: {}",
+        if st.cfg.mic_muted { "muted" } else { "unmuted" }
+    );
+    unsafe {
+        refresh_tray_status(st, true);
+    }
+}
+
+fn truncate_filename(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = name.chars().take(keep).collect();
+    format!("{prefix}…")
 }
 
 unsafe fn show_context_menu(st: &AppState) {
@@ -425,9 +518,50 @@ unsafe fn show_context_menu(st: &AppState) {
         };
         let _guard = OwnedMenu(hmenu);
 
+        let dur = util::format_duration_short(st.cfg.replay_seconds);
         let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
-        let save_w = util::wide(&format!("Save replay ({hk})"));
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_SAVE, PCWSTR(save_w.as_ptr()));
+        let save_w = util::wide(&format!("Save replay ({dur}) — {hk}"));
+        let save_flags = if st.paused || st.saving_in_progress {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(hmenu, save_flags, IDM_SAVE, PCWSTR(save_w.as_ptr()));
+
+        let pause_label = if st.paused {
+            w!("Resume replay buffer")
+        } else {
+            w!("Pause replay buffer")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_PAUSE_RESUME, pause_label);
+
+        if st.cfg.record_mic {
+            let mic_flags = MF_STRING
+                | if st.cfg.mic_muted {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(hmenu, mic_flags, IDM_MUTE_MIC, w!("Mute mic in clips"));
+        }
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        if let Some(ref last_path) = st.last_saved_path {
+            let fname = last_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("clip.mp4");
+            let short = truncate_filename(fname, 36);
+            let open_last_w = util::wide(&format!("Open last clip ({short})"));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                IDM_OPEN_LAST_CLIP,
+                PCWSTR(open_last_w.as_ptr()),
+            );
+        }
+
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_OPEN_FOLDER, w!("Open clips folder"));
         let _ = AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS, w!("Settings..."));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -449,12 +583,80 @@ unsafe fn show_context_menu(st: &AppState) {
     }
 }
 
+fn live_status_text(st: &AppState) -> String {
+    let ram_mb = process_ram_mb();
+    if st.paused {
+        return match ram_mb {
+            Some(mb) => format!("⏸ Paused — GPU & buffer released • {mb} MB RAM"),
+            None => "⏸ Paused — GPU & buffer released".to_string(),
+        };
+    }
+
+    let status = st
+        .pipeline
+        .as_ref()
+        .map(Pipeline::status)
+        .unwrap_or_default();
+
+    let (buffered_secs, ring_alloc_mb, fmt_opt) = st
+        .ring
+        .lock()
+        .map(|r| {
+            (
+                r.buffered_seconds(),
+                r.allocated_bytes() / (1024 * 1024),
+                r.format().cloned(),
+            )
+        })
+        .unwrap_or((0, 0, None));
+
+    let mem_mb = ram_mb.unwrap_or(ring_alloc_mb);
+
+    if status.active {
+        let codec = status
+            .codec
+            .or_else(|| fmt_opt.as_ref().map(|f| f.codec))
+            .map(|c| c.as_str())
+            .unwrap_or("Video");
+        let encoder_tag = if status.backend.is_empty() {
+            codec.to_string()
+        } else {
+            format!("{codec}, {}", status.backend)
+        };
+        let geom = if let Some(fmt) = fmt_opt {
+            format!("{}x{} @ {} fps", fmt.width, fmt.height, fmt.fps)
+        } else if st.cfg.resolution > 0 {
+            format!("{}p @ {} fps", st.cfg.resolution, st.cfg.fps)
+        } else {
+            format!("Native @ {} fps", st.cfg.fps)
+        };
+        let target_dur = util::format_duration_short(st.cfg.replay_seconds);
+        let dur_str = if buffered_secs + 2 >= st.cfg.replay_seconds {
+            target_dur
+        } else {
+            format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
+        };
+        let mic_tag = if st.cfg.record_mic && st.cfg.mic_muted {
+            " • Mic muted"
+        } else {
+            ""
+        };
+        format!("● Active — {geom} ({encoder_tag}) • {dur_str} • {mem_mb} MB RAM{mic_tag}")
+    } else if !status.message.is_empty() {
+        format!("● {} • {mem_mb} MB RAM", status.message)
+    } else {
+        format!("● Initializing capture pipeline... • {mem_mb} MB RAM")
+    }
+}
+
 unsafe fn open_settings(st: &AppState) {
     let hwnd_raw = st.hwnd.0 as usize;
     let current = st.cfg.clone();
+    let live_status = live_status_text(st);
     settings::open_or_focus(
         st.hwnd,
         current,
+        live_status,
         Box::new(move |new_cfg| {
             let target = HWND(hwnd_raw as *mut c_void);
             unsafe {
@@ -477,46 +679,59 @@ unsafe fn open_settings(st: &AppState) {
 }
 
 unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
-    let status = st
-        .pipeline
-        .as_ref()
-        .map(Pipeline::status)
-        .unwrap_or_default();
+    let (tooltip, icon_state) = if st.saving_in_progress {
+        ("altf10 — Saving clip...".to_string(), TrayIconState::Saving)
+    } else if st.paused {
+        (
+            "altf10 — Paused (0% GPU)".to_string(),
+            TrayIconState::Paused,
+        )
+    } else {
+        let status = st
+            .pipeline
+            .as_ref()
+            .map(Pipeline::status)
+            .unwrap_or_default();
 
-    let (buffered_secs, ring_alloc_mb) = st
-        .ring
-        .lock()
-        .map(|r| (r.buffered_seconds(), r.allocated_bytes() / (1024 * 1024)))
-        .unwrap_or((0, 0));
+        let (buffered_secs, ring_alloc_mb) = st
+            .ring
+            .lock()
+            .map(|r| (r.buffered_seconds(), r.allocated_bytes() / (1024 * 1024)))
+            .unwrap_or((0, 0));
 
-    let ram_mb = process_ram_mb().unwrap_or(ring_alloc_mb);
+        let ram_mb = process_ram_mb().unwrap_or(ring_alloc_mb);
 
-    let tooltip = if st.saving_in_progress {
-        "altf10 — Saving clip...".to_string()
-    } else if status.active {
-        let codec = status.codec.map(|c| c.as_str()).unwrap_or("Video");
-        let target_dur = util::format_duration_short(st.cfg.replay_seconds);
-        let dur_str = if buffered_secs + 2 >= st.cfg.replay_seconds {
-            target_dur
+        let tip = if status.active {
+            let codec = status.codec.map(|c| c.as_str()).unwrap_or("Video");
+            let target_dur = util::format_duration_short(st.cfg.replay_seconds);
+            let dur_str = if buffered_secs + 2 >= st.cfg.replay_seconds {
+                target_dur
+            } else {
+                format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
+            };
+            let mic_tag = if st.cfg.record_mic && st.cfg.mic_muted {
+                " • Mic muted"
+            } else {
+                ""
+            };
+            format!("altf10 — {codec} • {dur_str} • {ram_mb} MB RAM{mic_tag}")
+        } else if !status.message.is_empty() {
+            format!("altf10 — {}", status.message)
         } else {
-            format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
+            "altf10 — Inactive".to_string()
         };
-        format!("altf10 — {codec} • {dur_str} • {ram_mb} MB RAM")
-    } else if !status.message.is_empty() {
-        format!("altf10 — {}", status.message)
-    } else {
-        "altf10 — Inactive".to_string()
+
+        let state = if st.flash_saving {
+            TrayIconState::Saving
+        } else if status.active {
+            TrayIconState::Active
+        } else {
+            TrayIconState::Error
+        };
+        (tip, state)
     };
 
-    let (icon_kind, hicon) = if st.saving_in_progress || st.flash_saving {
-        (2u8, st.icon_saving)
-    } else if status.active {
-        (1u8, st.icon_active)
-    } else {
-        (0u8, st.icon_inactive)
-    };
-
-    if !force && icon_kind == st.last_icon_kind && tooltip == st.last_tooltip {
+    if !force && icon_state == st.last_icon_state && tooltip == st.last_tooltip {
         return;
     }
 
@@ -525,11 +740,11 @@ unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
         hWnd: st.hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_ICON | NIF_TIP,
-        hIcon: hicon,
+        hIcon: st.icon_for(icon_state),
         ..Default::default()
     };
     util::copy_wide_trunc(&mut nid.szTip, &tooltip);
-    st.last_icon_kind = icon_kind;
+    st.last_icon_state = icon_state;
     st.last_tooltip = tooltip;
 
     unsafe {
@@ -549,6 +764,17 @@ fn process_ram_mb() -> Option<usize> {
 }
 
 unsafe fn trigger_save(st: &mut AppState) {
+    if st.paused {
+        unsafe {
+            show_balloon(
+                st.hwnd,
+                "Replay buffer paused",
+                "Replay buffer is paused — resume from the tray icon to save clips",
+                NIIF_INFO | NIIF_NOSOUND,
+            );
+        }
+        return;
+    }
     if st.saving_in_progress {
         return;
     }
@@ -711,6 +937,7 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
     let hotkey_changed =
         new_cfg.hotkey_mods != old_cfg.hotkey_mods || new_cfg.hotkey_vk != old_cfg.hotkey_vk;
     let pipeline_changed = pipeline_needs_restart(&old_cfg, &new_cfg);
+    let mic_mute_changed = new_cfg.mic_muted != old_cfg.mic_muted;
 
     st.cfg = new_cfg;
 
@@ -720,12 +947,18 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
         }
     }
 
-    if pipeline_changed {
-        crate::log_info!("Configuration changed; restarting capture pipeline");
-        if let Some(old_pipeline) = st.pipeline.take() {
-            old_pipeline.stop();
+    if !st.paused {
+        if pipeline_changed {
+            crate::log_info!("Configuration changed; restarting capture pipeline");
+            if let Some(old_pipeline) = st.pipeline.take() {
+                old_pipeline.stop();
+            }
+            st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+        } else if mic_mute_changed
+            && let Some(ref pipeline) = st.pipeline
+        {
+            pipeline.set_mic_muted(st.cfg.mic_muted);
         }
-        st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
     }
 
     unsafe {

@@ -1,13 +1,19 @@
-//! Low-fragmentation chunked ring buffer for always-on replay storage.
+//! Low-fragmentation chunked ring buffer with zero-copy `Arc<Vec<u8>>` snapshots.
 //!
 //! Stores compressed video and multi-track audio payloads inside lazily allocated
 //! 1 MiB slab chunks managed in a `VecDeque`, avoiding tens of thousands of rotating
 //! per-packet heap allocations over a 2m30 (150 s) replay window.
+//!
+//! Taking a snapshot clones only the `Arc` handles of the referenced chunks (zero payload copies,
+//! zero RAM spike). If the active tail chunk is shared with a live snapshot (`Arc::strong_count > 1`),
+//! the next append immediately seals that chunk and starts a fresh chunk so shared chunks remain
+//! strictly immutable without ever triggering copy-on-write full-chunk clones.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::clock::SECOND;
-use crate::types::{Clip, EncodedPacket, VideoFormat};
+use crate::types::{ClipSnapshot, EncodedPacket, PacketRef, VideoFormat};
 
 /// Backing size for standard slab chunks (1 MiB).
 const CHUNK_SIZE: usize = 1024 * 1024;
@@ -28,12 +34,13 @@ struct StoredPacket {
 
 struct Chunk {
     id: u64,
-    data: Vec<u8>,
+    buf: Option<Arc<Vec<u8>>>,
     live_count: u32,
     is_oversized: bool,
 }
 
-/// Chunked byte arena with O(1) indexed reads, lazy growth, and front-to-back reclamation.
+/// Chunked byte arena with O(1) indexed access, zero-copy `Arc` sharing, lazy growth,
+/// and front-to-back reclamation.
 struct ChunkedSlab {
     chunks: VecDeque<Chunk>,
     /// Strictly consecutive chunk IDs: `chunks[idx].id == base_id + idx as u64`.
@@ -66,18 +73,29 @@ impl ChunkedSlab {
             self.next_id += 1;
             self.chunks.push_back(Chunk {
                 id,
-                data: bytes.to_vec(),
+                buf: Some(Arc::new(bytes.to_vec())),
                 live_count: 1,
                 is_oversized: true,
             });
             return (id, 0, len_u32);
         }
 
-        // Append to the active back chunk if it is a standard chunk with enough remaining room.
-        if let Some(back) = self.chunks.back_mut() {
-            if !back.is_oversized && back.data.capacity().saturating_sub(back.data.len()) >= len {
-                let offset = back.data.len() as u32;
-                back.data.extend_from_slice(bytes);
+        // Append to the active tail chunk if it is a standard chunk, is NOT shared with any
+        // live ClipSnapshot (`Arc::strong_count == 1`), and has enough remaining capacity.
+        // If `strong_count > 1`, we seal the tail chunk immediately and start a fresh chunk
+        // so shared chunks stay immutable with zero copy-on-write clones.
+        if let Some(back) = self.chunks.back_mut()
+            && !back.is_oversized
+            && let Some(arc) = back.buf.as_mut()
+            && Arc::strong_count(arc) == 1
+            && let Some(vec) = Arc::get_mut(arc)
+        {
+            if back.live_count == 0 {
+                vec.clear();
+            }
+            if vec.capacity().saturating_sub(vec.len()) >= len {
+                let offset = vec.len() as u32;
+                vec.extend_from_slice(bytes);
                 back.live_count += 1;
                 return (back.id, offset, len_u32);
             }
@@ -95,22 +113,11 @@ impl ChunkedSlab {
         self.next_id += 1;
         self.chunks.push_back(Chunk {
             id,
-            data: buf,
+            buf: Some(Arc::new(buf)),
             live_count: 1,
             is_oversized: false,
         });
         (id, 0, len_u32)
-    }
-
-    #[inline]
-    fn read(&self, pkt: StoredPacket) -> &[u8] {
-        if pkt.len == 0 {
-            return &[];
-        }
-        let idx = (pkt.chunk_id - self.base_id) as usize;
-        let start = pkt.offset as usize;
-        let end = start + pkt.len as usize;
-        &self.chunks[idx].data[start..end]
     }
 
     fn release(&mut self, pkt: StoredPacket) {
@@ -130,10 +137,11 @@ impl ChunkedSlab {
                 self.reclaim_front();
             } else if idx + 1 < self.chunks.len() {
                 // Sealed interior chunk became empty before an older pinned chunk:
-                // release its backing buffer immediately so RSS does not wait.
+                // release its backing Arc immediately so RSS does not wait.
                 let is_oversized = self.chunks[idx].is_oversized;
-                let buf = std::mem::take(&mut self.chunks[idx].data);
-                self.recycle_or_drop(buf, is_oversized);
+                if let Some(arc) = self.chunks[idx].buf.take() {
+                    self.recycle_or_drop(arc, is_oversized);
+                }
             }
         }
     }
@@ -142,19 +150,23 @@ impl ChunkedSlab {
         while self.chunks.front().is_some_and(|c| c.live_count == 0) {
             let chunk = self.chunks.pop_front().unwrap();
             self.base_id += 1;
-            self.recycle_or_drop(chunk.data, chunk.is_oversized);
+            if let Some(arc) = chunk.buf {
+                self.recycle_or_drop(arc, chunk.is_oversized);
+            }
         }
     }
 
-    fn recycle_or_drop(&mut self, mut buf: Vec<u8>, is_oversized: bool) {
-        if !is_oversized
+    fn recycle_or_drop(&mut self, arc: Arc<Vec<u8>>, is_oversized: bool) {
+        if let Ok(mut buf) = Arc::try_unwrap(arc)
+            && !is_oversized
             && buf.capacity() == CHUNK_SIZE
             && self.recycle_pool.len() < MAX_RECYCLE_CHUNKS
         {
             buf.clear();
             self.recycle_pool.push(buf);
         }
-        // Otherwise `buf` drops here, returning memory to the allocator.
+        // Otherwise `arc` (or unwrapped `buf`) drops here. If a ClipSnapshot still holds
+        // a clone of `arc`, the chunk remains alive until the save thread finishes.
     }
 
     fn clear(&mut self) {
@@ -163,8 +175,21 @@ impl ChunkedSlab {
         self.base_id = self.next_id;
     }
 
+    fn clear_and_shrink(&mut self) {
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+        self.recycle_pool.clear();
+        self.recycle_pool.shrink_to_fit();
+        self.base_id = self.next_id;
+    }
+
     fn allocated_bytes(&self) -> usize {
-        let active: usize = self.chunks.iter().map(|c| c.data.capacity()).sum();
+        let active: usize = self
+            .chunks
+            .iter()
+            .filter_map(|c| c.buf.as_ref())
+            .map(|a| a.capacity())
+            .sum();
         let pooled: usize = self.recycle_pool.iter().map(Vec::capacity).sum();
         active + pooled
     }
@@ -209,8 +234,7 @@ impl RingBuffer {
                     self.slab.release(pkt);
                 }
             }
-            self.audio
-                .resize_with(audio_names.len(), VecDeque::new);
+            self.audio.resize_with(audio_names.len(), VecDeque::new);
             self.audio_names = audio_names;
         }
 
@@ -250,22 +274,36 @@ impl RingBuffer {
         self.bytes_used = 0;
     }
 
-    /// Push a compressed video frame into the ring buffer.
+    /// Clear all buffered packets, active format, slab chunks, and recycle pool,
+    /// shrinking internal queues so `allocated_bytes() == 0` (used by Pause mode).
+    pub fn clear_and_shrink(&mut self) {
+        self.format = None;
+        self.video.clear();
+        self.video.shrink_to_fit();
+        for track in &mut self.audio {
+            track.clear();
+            track.shrink_to_fit();
+        }
+        self.slab.clear_and_shrink();
+        self.bytes_used = 0;
+    }
+
+    /// Push a compressed video frame slice into the ring buffer without intermediate allocation.
     ///
     /// Leading non-keyframes arriving before the first keyframe are ignored so the
     /// buffer always begins on a decodable GOP boundary.
-    pub fn push_video(&mut self, pkt: EncodedPacket) {
-        if self.video.is_empty() && !pkt.is_keyframe {
+    pub fn push_video_slice(&mut self, pts: i64, is_keyframe: bool, data: &[u8]) {
+        if self.video.is_empty() && !is_keyframe {
             return;
         }
 
-        let (chunk_id, offset, len) = self.slab.alloc(&pkt.data);
+        let (chunk_id, offset, len) = self.slab.alloc(data);
         self.video.push_back(StoredPacket {
-            pts: pkt.pts,
+            pts,
             chunk_id,
             offset,
             len,
-            is_keyframe: pkt.is_keyframe,
+            is_keyframe,
         });
         self.bytes_used += len as usize;
 
@@ -273,19 +311,20 @@ impl RingBuffer {
         self.trim_audio();
     }
 
-    /// Push a compressed AAC audio packet onto `track` (track 0 = full mix).
-    pub fn push_audio(&mut self, track: usize, pkt: EncodedPacket) {
+    /// Push a compressed AAC audio frame slice onto `track` (track 0 = full mix)
+    /// without intermediate allocation.
+    pub fn push_audio_slice(&mut self, track: usize, pts: i64, is_keyframe: bool, data: &[u8]) {
         if track >= self.audio.len() {
             self.audio.resize_with(track + 1, VecDeque::new);
         }
 
-        let (chunk_id, offset, len) = self.slab.alloc(&pkt.data);
+        let (chunk_id, offset, len) = self.slab.alloc(data);
         self.audio[track].push_back(StoredPacket {
-            pts: pkt.pts,
+            pts,
             chunk_id,
             offset,
             len,
-            is_keyframe: pkt.is_keyframe,
+            is_keyframe,
         });
         self.bytes_used += len as usize;
 
@@ -297,12 +336,23 @@ impl RingBuffer {
         }
     }
 
-    /// Snapshot the last `seconds` of buffered video + aligned audio tracks into an immutable `Clip`.
+    /// Push an owned compressed video packet into the ring buffer.
+    pub fn push_video(&mut self, pkt: EncodedPacket) {
+        self.push_video_slice(pkt.pts, pkt.is_keyframe, &pkt.data);
+    }
+
+    /// Push an owned compressed AAC audio packet onto `track` (track 0 = full mix).
+    pub fn push_audio(&mut self, track: usize, pkt: EncodedPacket) {
+        self.push_audio_slice(track, pkt.pts, pkt.is_keyframe, &pkt.data);
+    }
+
+    /// Snapshot the last `seconds` of buffered video + aligned audio tracks into a zero-copy
+    /// `ClipSnapshot` backed by shared `Arc<Vec<u8>>` chunks.
     ///
     /// Starts at the latest keyframe at or before `newest - seconds * SECOND`, falling back to
     /// the earliest keyframe if less than `seconds` is buffered. Returns `None` if no video format
     /// has been set or no keyframe exists in the buffer yet.
-    pub fn snapshot(&self, seconds: u32) -> Option<Clip> {
+    pub fn snapshot(&self, seconds: u32) -> Option<ClipSnapshot> {
         let format = self.format.clone()?;
         let newest = self.video.back()?.pts;
         let target = newest.saturating_sub(i64::from(seconds) * SECOND);
@@ -326,14 +376,47 @@ impl RingBuffer {
         let start_idx = start_idx.or(earliest_kf)?;
         let t0 = self.video[start_idx].pts;
 
+        // O(1) mapping from slab chunk index to compact local chunk index inside ClipSnapshot.
+        let mut slab_to_local = vec![u32::MAX; self.slab.chunks.len()];
+        let mut chunks: Vec<Arc<Vec<u8>>> = Vec::new();
+        let slab = &self.slab;
+
+        let mut map_packet = |sp: StoredPacket| -> PacketRef {
+            if sp.len == 0 {
+                return PacketRef {
+                    pts: sp.pts,
+                    is_keyframe: sp.is_keyframe,
+                    chunk_index: 0,
+                    offset: 0,
+                    len: 0,
+                };
+            }
+            let slab_idx = (sp.chunk_id - slab.base_id) as usize;
+            let local_idx = if slab_to_local[slab_idx] != u32::MAX {
+                slab_to_local[slab_idx]
+            } else {
+                let idx = chunks.len() as u32;
+                let arc = slab.chunks[slab_idx]
+                    .buf
+                    .as_ref()
+                    .expect("live packet references active chunk");
+                chunks.push(Arc::clone(arc));
+                slab_to_local[slab_idx] = idx;
+                idx
+            };
+            PacketRef {
+                pts: sp.pts,
+                is_keyframe: sp.is_keyframe,
+                chunk_index: local_idx,
+                offset: sp.offset,
+                len: sp.len,
+            }
+        };
+
         let video_count = self.video.len() - start_idx;
         let mut video = Vec::with_capacity(video_count);
         for &sp in self.video.range(start_idx..) {
-            video.push(EncodedPacket {
-                pts: sp.pts,
-                is_keyframe: sp.is_keyframe,
-                data: self.slab.read(sp).to_vec(),
-            });
+            video.push(map_packet(sp));
         }
 
         let mut audio = Vec::with_capacity(self.audio.len());
@@ -345,30 +428,28 @@ impl RingBuffer {
                 if sp.pts > newest {
                     break;
                 }
-                pkts.push(EncodedPacket {
-                    pts: sp.pts,
-                    is_keyframe: sp.is_keyframe,
-                    data: self.slab.read(sp).to_vec(),
-                });
+                pkts.push(map_packet(sp));
             }
             audio.push(pkts);
 
-            let name = self
-                .audio_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| {
-                    if i == 0 {
-                        "Mix".to_string()
-                    } else {
-                        format!("Track {}", i + 1)
-                    }
-                });
+            let name = self.audio_names.get(i).cloned().unwrap_or_else(|| {
+                if i == 0 {
+                    "Mix".to_string()
+                } else {
+                    format!("Track {}", i + 1)
+                }
+            });
             audio_names.push(name);
         }
 
-        Some(Clip {
+        // Ensure `ClipSnapshot::slice` is always safe even if all snapped packets had len == 0.
+        if chunks.is_empty() {
+            chunks.push(Arc::new(Vec::new()));
+        }
+
+        Some(ClipSnapshot {
             format,
+            chunks,
             video,
             audio,
             audio_names,
@@ -650,7 +731,7 @@ mod tests {
         ring.push_video(make_pkt(20_000, true, 80_000, 0xEE));
         let clip = ring.snapshot(150).expect("latest GOP must remain");
         assert_eq!(clip.video.len(), 1);
-        assert_eq!(clip.video[0].data.len(), 80_000);
+        assert_eq!(clip.slice(&clip.video[0]).len(), 80_000);
     }
 
     #[test]
@@ -679,7 +760,7 @@ mod tests {
         let clip = ring.snapshot(5).expect("snapshot should succeed");
         // Newest video is 9s, target is 4s -> starts at KF 4s (the oversized packet!).
         assert_eq!(clip.video[0].pts, 4 * SECOND);
-        assert_eq!(clip.video[0].data.len(), CHUNK_SIZE + 4096);
+        assert_eq!(clip.slice(&clip.video[0]).len(), CHUNK_SIZE + 4096);
         assert_eq!(clip.audio_names, vec!["Mix", "System", "Microphone"]);
         assert_eq!(clip.audio.len(), 3);
 
@@ -689,7 +770,7 @@ mod tests {
             assert!(!track.is_empty(), "track {t_idx} should have packets");
             for pkt in track {
                 assert!(pkt.pts >= t0 && pkt.pts <= newest);
-                assert_eq!(pkt.data[0], (t_idx + 10) as u8);
+                assert_eq!(clip.slice(pkt)[0], (t_idx + 10) as u8);
             }
         }
     }
@@ -710,5 +791,66 @@ mod tests {
         ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40, 0x01]));
         assert_eq!(ring.bytes_used(), 0);
         assert_eq!(ring.format().unwrap().codec, VideoCodec::Hevc);
+    }
+
+    #[test]
+    fn zero_copy_arc_snapshot_sharing_and_immutability_across_appends_and_shrink() {
+        let mut ring = RingBuffer::new(30, 64 * 1024 * 1024);
+        ring.reconfigure(30, 64 * 1024 * 1024, vec!["Mix".to_string()]);
+        ring.set_format(sample_format(VideoCodec::Av1, vec![0x0A, 0x05]));
+
+        let frame0: Vec<u8> = (0..4096).map(|i| (i & 0xFF) as u8).collect();
+        let frame1: Vec<u8> = (0..2048).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        let audio0: Vec<u8> = vec![0x5A; 384];
+
+        ring.push_video_slice(0, true, &frame0);
+        ring.push_video_slice(SECOND / 60, false, &frame1);
+        ring.push_audio_slice(0, 0, true, &audio0);
+
+        // Two snapshots share the exact same underlying Arc<Vec<u8>> chunk (zero copies).
+        let snap1 = ring.snapshot(30).expect("snap1");
+        let snap2 = ring.snapshot(30).expect("snap2");
+        assert_eq!(snap1.chunks.len(), 1);
+        assert_eq!(snap2.chunks.len(), 1);
+        assert!(Arc::ptr_eq(&snap1.chunks[0], &snap2.chunks[0]));
+        assert_eq!(Arc::strong_count(&snap1.chunks[0]), 3); // ring + snap1 + snap2
+
+        // Appending more data while snapshots are alive seals the shared tail chunk
+        // and starts a new chunk without touching snap1/snap2's shared buffer.
+        let frame2 = vec![0xCC; 4096];
+        ring.push_video_slice(2 * (SECOND / 60), false, &frame2);
+        let snap3 = ring.snapshot(30).expect("snap3");
+        assert_eq!(snap3.chunks.len(), 2);
+        assert!(Arc::ptr_eq(&snap1.chunks[0], &snap3.chunks[0]));
+        assert_eq!(snap3.slice(&snap3.video[2]), frame2.as_slice());
+
+        // Clearing & shrinking the ring releases all ring memory while live snapshots remain valid.
+        ring.clear_and_shrink();
+        assert_eq!(ring.allocated_bytes(), 0);
+        assert_eq!(ring.bytes_used(), 0);
+        assert!(ring.format().is_none());
+
+        assert_eq!(snap1.slice(&snap1.video[0]), frame0.as_slice());
+        assert_eq!(snap1.slice(&snap1.video[1]), frame1.as_slice());
+        assert_eq!(snap1.slice(&snap1.audio[0][0]), audio0.as_slice());
+        assert_eq!(snap2.slice(&snap2.video[0]), frame0.as_slice());
+    }
+
+    #[test]
+    fn clear_and_shrink_empties_recycle_pool_to_zero_allocated_bytes() {
+        let mut ring = RingBuffer::new(4, 64 * 1024 * 1024);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40]));
+
+        // Push enough keyframes across multiple chunks so earlier chunks are reclaimed into recycle_pool.
+        for sec in 0..10 {
+            ring.push_video_slice(sec * SECOND, true, &vec![sec as u8; 600_000]);
+        }
+        assert!(ring.allocated_bytes() >= CHUNK_SIZE);
+
+        ring.clear_and_shrink();
+        assert_eq!(ring.allocated_bytes(), 0);
+        assert_eq!(ring.bytes_used(), 0);
+        assert!(ring.format().is_none());
+        assert!(ring.snapshot(4).is_none());
     }
 }
