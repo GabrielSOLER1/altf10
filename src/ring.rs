@@ -1,7 +1,7 @@
 //! Low-fragmentation chunked ring buffer with zero-copy `Arc<Vec<u8>>` snapshots.
 //!
 //! Stores compressed video and multi-track audio payloads inside lazily allocated
-//! 1 MiB slab chunks managed in a `VecDeque`, avoiding tens of thousands of rotating
+//! 512 KiB slab chunks managed in a `VecDeque`, avoiding tens of thousands of rotating
 //! per-packet heap allocations over a 2m30 (150 s) replay window.
 //!
 //! Taking a snapshot clones only the `Arc` handles of the referenced chunks (zero payload copies,
@@ -15,12 +15,12 @@ use std::sync::Arc;
 use crate::clock::SECOND;
 use crate::types::{ClipSnapshot, EncodedPacket, PacketRef, VideoFormat};
 
-/// Backing size for standard slab chunks (1 MiB).
-const CHUNK_SIZE: usize = 1024 * 1024;
+/// Backing size for standard slab chunks (512 KiB).
+const CHUNK_SIZE: usize = 512 * 1024;
 
-/// Maximum number of empty 1 MiB chunks retained for immediate reuse during steady-state rotation.
+/// Maximum number of empty 512 KiB chunks retained for immediate reuse during steady-state rotation.
 /// Excess chunks are dropped promptly so process RSS shrinks during idle/VFR periods.
-const MAX_RECYCLE_CHUNKS: usize = 2;
+const MAX_RECYCLE_CHUNKS: usize = 1;
 
 /// Compact metadata describing a single packet stored inside `ChunkedSlab`.
 #[derive(Clone, Copy, Debug)]
@@ -101,7 +101,7 @@ impl ChunkedSlab {
             }
         }
 
-        // Otherwise pop a recycled 1 MiB chunk or allocate a fresh one lazily.
+        // Otherwise pop a recycled 512 KiB chunk or allocate a fresh one lazily.
         let mut buf = self
             .recycle_pool
             .pop()
@@ -775,7 +775,7 @@ mod tests {
         // Push 10 seconds of video (2s GOPs) and 3 audio tracks.
         for sec in 0..10 {
             let is_kf = sec % 2 == 0;
-            // Include an oversized packet (> 1 MiB) at sec == 4 to verify dedicated chunk handling.
+            // Include an oversized packet (> 512 KiB) at sec == 4 to verify dedicated chunk handling.
             let size = if sec == 4 { CHUNK_SIZE + 4096 } else { 4096 };
             ring.push_video(make_pkt(sec * 1000, is_kf, size, sec as u8));
             for track in 0..3 {
@@ -880,7 +880,7 @@ mod tests {
 
         // Push enough keyframes across multiple chunks so earlier chunks are reclaimed into recycle_pool.
         for sec in 0..10 {
-            ring.push_video_slice(sec * SECOND, true, &vec![sec as u8; 600_000]);
+            ring.push_video_slice(sec * SECOND, true, &vec![sec as u8; 300_000]);
         }
         assert!(ring.allocated_bytes() >= CHUNK_SIZE);
 
