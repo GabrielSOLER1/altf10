@@ -40,13 +40,18 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetThreadInformation,
+    SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
 };
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1747,5 +1752,37 @@ pub fn open_log_file() {
                 SW_SHOWNORMAL,
             );
         }
+    }
+}
+
+/// Trim the process working set to reclaim cold pages back to Windows.
+///
+/// Call ONLY on pause, session lock, system suspend, or settings UI close — NEVER during active gaming!
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Enable background CPU/I/O priority and Windows 11 EcoQoS on the calling save worker thread
+/// so MP4 muxing and disk writes never contend with game asset streaming or P-cores.
+pub fn enable_background_save_thread_qos() {
+    unsafe {
+        let thread = GetCurrentThread();
+        if SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN).is_err() {
+            let _ = SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+        }
+
+        let throttling = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            &throttling as *const THREAD_POWER_THROTTLING_STATE as *const c_void,
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
     }
 }
