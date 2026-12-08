@@ -1,14 +1,17 @@
 //! Build script for `altf10`:
 //! 1. Exports `ALTF10_GIT_SHA` (7-char short commit hash) for GitHub update checks (`F3`).
-//! 2. On Windows MSVC, generates a zero-dependency Win32 `.res` resource file containing
+//! 2. Precompiles `src/cursor_shader.hlsl` into DXBC (`cursor_vs.dxbc` / `cursor_ps.dxbc`) on
+//!    Windows hosts via system `d3dcompiler_47.dll` so the runtime binary never loads it.
+//! 3. On Windows MSVC, generates a zero-dependency Win32 `.res` resource file containing
 //!    a multi-size RGBA application icon (`16`, `32`, `48` px DIB + `256` px PNG) and
 //!    standard `VS_VERSION_INFO`, passing both `.res` and `altf10.manifest` to `link.exe`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=altf10.manifest");
+    println!("cargo:rerun-if-changed=src/cursor_shader.hlsl");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads/main");
 
@@ -17,9 +20,12 @@ fn main() {
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+
+    build_cursor_shaders(&out_dir, &target_os);
 
     if target_os == "windows" && target_env == "msvc" && cfg!(target_os = "windows") {
-        let manifest = std::path::Path::new("altf10.manifest")
+        let manifest = Path::new("altf10.manifest")
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from("altf10.manifest"));
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
@@ -28,13 +34,171 @@ fn main() {
             manifest.display()
         );
 
-        if let Ok(out_dir) = std::env::var("OUT_DIR") {
-            let res_path = PathBuf::from(out_dir).join("altf10.res");
-            let res_bytes = build_win32_res_file();
-            if std::fs::write(&res_path, res_bytes).is_ok() {
-                println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        let res_path = out_dir.join("altf10.res");
+        let res_bytes = build_win32_res_file();
+        if std::fs::write(&res_path, res_bytes).is_ok() {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+    }
+}
+
+fn build_cursor_shaders(out_dir: &Path, target_os: &str) {
+    #[cfg(target_os = "windows")]
+    if target_os == "windows" {
+        d3dcompiler::compile_cursor_shaders(out_dir);
+        return;
+    }
+
+    let _ = target_os;
+    std::fs::write(out_dir.join("cursor_vs.dxbc"), b"")
+        .expect("failed to write placeholder cursor_vs.dxbc");
+    std::fs::write(out_dir.join("cursor_ps.dxbc"), b"")
+        .expect("failed to write placeholder cursor_ps.dxbc");
+}
+
+#[cfg(target_os = "windows")]
+mod d3dcompiler {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::path::Path;
+
+    const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    type D3DCompileFn = unsafe extern "system" fn(
+        p_src_data: *const c_void,
+        src_data_size: usize,
+        p_source_name: *const c_char,
+        p_defines: *const c_void,
+        p_include: *const c_void,
+        p_entrypoint: *const c_char,
+        p_target: *const c_char,
+        flags1: u32,
+        flags2: u32,
+        pp_code: *mut *mut c_void,
+        pp_error_msgs: *mut *mut c_void,
+    ) -> i32;
+
+    #[repr(C)]
+    struct ID3DBlobVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+        get_buffer_pointer: unsafe extern "system" fn(this: *mut c_void) -> *const c_void,
+        get_buffer_size: unsafe extern "system" fn(this: *mut c_void) -> usize,
+    }
+
+    #[repr(C)]
+    struct ID3DBlobRaw {
+        vtbl: *const ID3DBlobVtbl,
+    }
+
+    struct LoadedDll(*mut c_void);
+
+    impl Drop for LoadedDll {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
             }
         }
+    }
+
+    unsafe fn read_and_release_blob(blob: *mut c_void) -> Vec<u8> {
+        if blob.is_null() {
+            return Vec::new();
+        }
+        let raw = blob as *const ID3DBlobRaw;
+        let vtbl = unsafe { &*(*raw).vtbl };
+        let ptr = unsafe { (vtbl.get_buffer_pointer)(blob) } as *const u8;
+        let len = unsafe { (vtbl.get_buffer_size)(blob) };
+        let bytes = if ptr.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        };
+        unsafe { (vtbl.release)(blob) };
+        bytes
+    }
+
+    fn compile_one(
+        d3d_compile: D3DCompileFn,
+        src: &[u8],
+        entry: &CStr,
+        target: &CStr,
+    ) -> Vec<u8> {
+        let mut code_blob: *mut c_void = std::ptr::null_mut();
+        let mut err_blob: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            d3d_compile(
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+                c"src/cursor_shader.hlsl".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                entry.as_ptr(),
+                target.as_ptr(),
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+            )
+        };
+
+        let err_bytes = unsafe { read_and_release_blob(err_blob) };
+        if hr < 0 {
+            let _ = unsafe { read_and_release_blob(code_blob) };
+            let err_msg = String::from_utf8_lossy(&err_bytes);
+            panic!(
+                "D3DCompile failed for {}/{} (HRESULT={hr:#010x}): {}",
+                entry.to_string_lossy(),
+                target.to_string_lossy(),
+                err_msg.trim()
+            );
+        }
+
+        let code_bytes = unsafe { read_and_release_blob(code_blob) };
+        assert!(
+            code_bytes.len() >= 4 && &code_bytes[..4] == b"DXBC",
+            "D3DCompile produced invalid DXBC bytecode for {}/{} ({} bytes)",
+            entry.to_string_lossy(),
+            target.to_string_lossy(),
+            code_bytes.len()
+        );
+        code_bytes
+    }
+
+    pub fn compile_cursor_shaders(out_dir: &Path) {
+        let src = std::fs::read("src/cursor_shader.hlsl")
+            .expect("failed to read src/cursor_shader.hlsl");
+
+        let module = unsafe { LoadLibraryA(c"d3dcompiler_47.dll".as_ptr()) };
+        assert!(
+            !module.is_null(),
+            "LoadLibraryA(\"d3dcompiler_47.dll\") failed; ensure d3dcompiler_47.dll is available"
+        );
+        let _dll = LoadedDll(module);
+
+        let proc = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr()) };
+        assert!(
+            !proc.is_null(),
+            "GetProcAddress(\"D3DCompile\") failed in d3dcompiler_47.dll"
+        );
+        let d3d_compile = unsafe { std::mem::transmute::<*const c_void, D3DCompileFn>(proc) };
+
+        let vs_dxbc = compile_one(d3d_compile, &src, c"vs_main", c"vs_4_0");
+        let ps_dxbc = compile_one(d3d_compile, &src, c"ps_main", c"ps_4_0");
+
+        std::fs::write(out_dir.join("cursor_vs.dxbc"), &vs_dxbc)
+            .expect("failed to write cursor_vs.dxbc");
+        std::fs::write(out_dir.join("cursor_ps.dxbc"), &ps_dxbc)
+            .expect("failed to write cursor_ps.dxbc");
     }
 }
 

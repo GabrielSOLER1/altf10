@@ -1,15 +1,14 @@
 //! Zero-CPU-readback 100% GPU D3D11 cursor overlay for DXGI Desktop Duplication.
 //!
-//! Compiles a tiny HLSL quad shader once at startup using the Windows system `d3dcompiler_47.dll`,
-//! uploads cursor pixels ONLY when the cursor shape changes (`PointerShapeBufferSize > 0`),
-//! and composites color, masked-color (XOR), and monochrome (AND/XOR) cursors purely on the GPU
-//! with zero `Map(READ)` stalls.
+//! Embeds precompiled DXBC quad shaders built from `src/cursor_shader.hlsl` in `build.rs`
+//! (zero runtime `d3dcompiler_47.dll` dependency), uploads cursor pixels ONLY when the cursor
+//! shape changes (`PointerShapeBufferSize > 0`), and composites color, masked-color (XOR),
+//! and monochrome (AND/XOR) cursors purely on the GPU with zero `Map(READ)` stalls.
 
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CULL_NONE,
     D3D11_FILL_SOLID, D3D11_RASTERIZER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
@@ -22,72 +21,12 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
-use windows::core::{Error, PCSTR, Result};
+use windows::core::{Error, Result};
 
 use crate::log_info;
 
-const CURSOR_HLSL: &str = r#"
-cbuffer CursorParams : register(b0) {
-    float2 screen_size;
-    float2 cursor_pos;
-    float2 cursor_size;
-    uint   mode;
-    uint   _pad;
-};
-
-Texture2D<float4> cursor_tex  : register(t0);
-Texture2D<float4> desktop_tex : register(t1);
-
-struct VsOut {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-VsOut vs_main(uint vid : SV_VertexID) {
-    float2 corner = float2((vid & 1u) != 0u ? 1.0 : 0.0, (vid & 2u) != 0u ? 1.0 : 0.0);
-    float2 px = cursor_pos + corner * cursor_size;
-    float2 ndc = float2(
-        (px.x / screen_size.x) * 2.0 - 1.0,
-        1.0 - (px.y / screen_size.y) * 2.0
-    );
-    VsOut o;
-    o.pos = float4(ndc, 0.0, 1.0);
-    o.uv = corner;
-    return o;
-}
-
-float4 ps_main(VsOut inp) : SV_Target {
-    int2 ccoord = int2(inp.uv * cursor_size);
-    int2 scoord = int2(inp.pos.xy);
-    float4 cur = cursor_tex.Load(int3(ccoord, 0));
-    float4 bg  = desktop_tex.Load(int3(scoord, 0));
-
-    if (mode == 0u) {
-        // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR (straight alpha BGRA)
-        if (cur.a <= 0.001) discard;
-        return float4(lerp(bg.rgb, cur.rgb, cur.a), 1.0);
-    } else if (mode == 1u) {
-        // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR
-        if (cur.a < 0.5) {
-            return float4(cur.rgb, 1.0);
-        } else {
-            uint3 b = uint3(round(bg.rgb * 255.0));
-            uint3 c = uint3(round(cur.rgb * 255.0));
-            return float4(float3(b ^ c) / 255.0, 1.0);
-        }
-    } else {
-        // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME (unpacked: a<0.5 => opaque, a>=0.5 & r>0.5 => invert)
-        if (cur.a < 0.5) {
-            return float4(cur.rgb, 1.0);
-        } else if (cur.r > 0.5) {
-            return float4(1.0 - bg.rgb, 1.0);
-        } else {
-            discard;
-        }
-    }
-    return float4(bg.rgb, 1.0);
-}
-"#;
+const CURSOR_VS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cursor_vs.dxbc"));
+const CURSOR_PS_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cursor_ps.dxbc"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -122,28 +61,16 @@ pub struct GpuCursorOverlay {
 
 impl GpuCursorOverlay {
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<Self> {
-        let vs_blob = compile_shader(CURSOR_HLSL, b"vs_main\0", b"vs_4_0\0")?;
-        let ps_blob = compile_shader(CURSOR_HLSL, b"ps_main\0", b"ps_4_0\0")?;
-
-        let vs_bytes = unsafe {
-            std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            )
-        };
-        let ps_bytes = unsafe {
-            std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            )
-        };
+        if CURSOR_VS_DXBC.is_empty() || CURSOR_PS_DXBC.is_empty() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
 
         let mut vs_opt: Option<ID3D11VertexShader> = None;
-        unsafe { device.CreateVertexShader(vs_bytes, None, Some(&mut vs_opt))? };
+        unsafe { device.CreateVertexShader(CURSOR_VS_DXBC, None, Some(&mut vs_opt))? };
         let vs = vs_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
 
         let mut ps_opt: Option<ID3D11PixelShader> = None;
-        unsafe { device.CreatePixelShader(ps_bytes, None, Some(&mut ps_opt))? };
+        unsafe { device.CreatePixelShader(CURSOR_PS_DXBC, None, Some(&mut ps_opt))? };
         let ps = ps_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
 
         let cb_desc = D3D11_BUFFER_DESC {
@@ -168,7 +95,7 @@ impl GpuCursorOverlay {
         unsafe { device.CreateRasterizerState(&rs_desc, Some(&mut rs_opt))? };
         let rasterizer = rs_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
 
-        log_info!("DXGI GPU cursor shader initialized (zero CPU readback)");
+        log_info!("DXGI GPU cursor shader initialized (precompiled DXBC, zero CPU readback)");
 
         Ok(Self {
             device: device.clone(),
@@ -351,40 +278,6 @@ impl GpuCursorOverlay {
 
         Ok(())
     }
-}
-
-fn compile_shader(src: &str, entry: &[u8], target: &[u8]) -> Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    let res = unsafe {
-        D3DCompile(
-            src.as_ptr().cast::<c_void>(),
-            src.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = res {
-        if let Some(err_blob) = errors {
-            let msg = unsafe {
-                let slice = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
-                String::from_utf8_lossy(slice).into_owned()
-            };
-            log_info!("Cursor shader compile error: {msg}");
-        }
-        return Err(e);
-    }
-    code.ok_or_else(|| Error::from_hresult(E_FAIL))
 }
 
 fn normalize_rows(w: u32, h: u32, pitch: usize, raw: &[u8]) -> Vec<u8> {
