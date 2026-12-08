@@ -54,8 +54,8 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
-    IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1,
+    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
@@ -82,7 +82,7 @@ use crate::log_info;
 use crate::ring::RingBuffer;
 use crate::types::{MonitorInfo, PipelineStatus, VideoCaptureConfig, VideoCodec, VideoFormat};
 
-const NV12_POOL_SIZE: usize = 3;
+const NV12_POOL_SIZE: usize = 2;
 
 /// RAII wrapper around a Win32 kernel `HANDLE` (Event or Waitable Timer).
 struct OwnedHandle(HANDLE);
@@ -353,6 +353,22 @@ fn create_d3d11_device(
             let _ = mt.SetMultithreadProtected(true);
         }
     }
+
+    // Lowest GPU thread priority (-7) + frame latency 1 so games always preempt VideoProcessorBlt
+    // on WDDM/HAGS and our capture command queue never backs up.
+    let gpu_prio_ok = device
+        .cast::<IDXGIDevice>()
+        .ok()
+        .and_then(|dxgi_dev| unsafe { dxgi_dev.SetGPUThreadPriority(-7) }.ok())
+        .is_some();
+    let max_lat_ok = device
+        .cast::<IDXGIDevice1>()
+        .ok()
+        .and_then(|dxgi_dev1| unsafe { dxgi_dev1.SetMaximumFrameLatency(1) }.ok())
+        .is_some();
+    log_info!(
+        "D3D11 device tuned for low-impact capture (gpu_priority=-7:{gpu_prio_ok}, max_frame_latency=1:{max_lat_ok})"
+    );
 
     Ok((device, context))
 }
@@ -1135,6 +1151,7 @@ struct DxgiBackend {
     has_cursor_shape: bool,
     cursor_pos: POINT,
     cursor_visible: bool,
+    cursor_hidden_since: Option<Instant>,
 }
 
 impl DxgiBackend {
@@ -1181,6 +1198,7 @@ impl DxgiBackend {
             has_cursor_shape: false,
             cursor_pos: POINT::default(),
             cursor_visible: false,
+            cursor_hidden_since: None,
         })
     }
 
@@ -1199,7 +1217,12 @@ impl DxgiBackend {
 
         match res {
             Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return CaptureEvent::Timeout,
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if !(self.capture_cursor && self.cursor_visible && self.has_cursor_shape) {
+                    self.maybe_release_idle_cursor_textures();
+                }
+                return CaptureEvent::Timeout;
+            }
             Err(e)
                 if e.code() == DXGI_ERROR_ACCESS_LOST
                     || e.code() == DXGI_ERROR_DEVICE_REMOVED
@@ -1258,6 +1281,7 @@ impl DxgiBackend {
             self.capture_cursor && self.cursor_visible && self.has_cursor_shape;
 
         if need_cursor_composite {
+            self.cursor_hidden_since = None;
             if !desktop_updated && !mouse_updated {
                 drop(acquired_tex);
                 drop(release_guard);
@@ -1315,6 +1339,7 @@ impl DxgiBackend {
             // Cursor is hidden, disabled, or shape unavailable: zero-copy direct DXGI path!
             // Pass the acquired DXGI texture straight to `VideoProcessorConverter::convert`
             // without any full-screen `CopyResource` to `desktop_bgra`.
+            self.maybe_release_idle_cursor_textures();
             let cursor_just_hid = self.capture_cursor && mouse_updated && self.composited_valid;
             if !desktop_updated && !cursor_just_hid {
                 drop(acquired_tex);
@@ -1351,6 +1376,24 @@ impl DxgiBackend {
         }
     }
 
+    fn maybe_release_idle_cursor_textures(&mut self) {
+        if self.desktop_bgra.is_some() || self.composited_bgra.is_some() {
+            let since = *self.cursor_hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(5) {
+                self.desktop_bgra = None;
+                self.desktop_cache_valid = false;
+                self.composited_bgra = None;
+                self.composited_valid = false;
+                self.prev_cursor_rect = None;
+                self.cursor_hidden_since = None;
+                if let Some(gpu) = self.gpu_cursor.as_mut() {
+                    gpu.invalidate_surface_views();
+                }
+                log_info!("Released idle DXGI cursor compositing textures after 5s hidden cursor");
+            }
+        }
+    }
+
     fn sync_dimensions_from_tex(&mut self, tex: &ID3D11Texture2D) {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
@@ -1362,6 +1405,7 @@ impl DxgiBackend {
             self.composited_bgra = None;
             self.composited_valid = false;
             self.prev_cursor_rect = None;
+            self.cursor_hidden_since = None;
             if let Some(gpu) = self.gpu_cursor.as_mut() {
                 gpu.invalidate_surface_views();
             }
@@ -2419,6 +2463,7 @@ fn recreate_session(
         )
         .map_err(|e| format!("Failed to recreate converter for {new_w}x{new_h}: {e}"))?;
         session.converter = new_converter;
+        session.encoder.clear_input_sample_cache();
         session.src_w = new_w;
         session.src_h = new_h;
         return Ok(());

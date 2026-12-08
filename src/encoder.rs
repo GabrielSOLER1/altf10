@@ -127,6 +127,7 @@ pub struct HardwareEncoder {
     _device_manager: IMFDXGIDeviceManager,
     activate: Option<IMFActivate>,
     reusable_output: Option<(IMFSample, IMFMediaBuffer)>,
+    input_sample_cache: Vec<(usize, IMFSample)>,
     codec: VideoCodec,
     ten_bit: bool,
     name: String,
@@ -372,6 +373,7 @@ impl HardwareEncoder {
             _device_manager: device_manager,
             activate: Some(activate),
             reusable_output: None,
+            input_sample_cache: Vec::with_capacity(4),
             codec,
             ten_bit,
             name: friendly_name.to_string(),
@@ -413,6 +415,11 @@ impl HardwareEncoder {
         }
     }
 
+    /// Release cached input `IMFSample` wrappers (e.g. when the converter's D3D11 texture pool is recreated).
+    pub fn clear_input_sample_cache(&mut self) {
+        self.input_sample_cache.clear();
+    }
+
     /// Submit one GPU-resident NV12 `ID3D11Texture2D` and stream any ready compressed packets
     /// directly to `on_packet(pts_100ns, is_keyframe, payload)` with zero per-frame heap allocations.
     pub fn encode_into(
@@ -427,23 +434,6 @@ impl HardwareEncoder {
             emitted.set(emitted.get() + 1);
             on_packet(pts, is_keyframe, data);
         };
-
-        // Wrap the D3D11 texture in a zero-copy DXGI surface buffer.
-        let buffer = unsafe {
-            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)?
-        };
-        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>()
-            && let Ok(len) = unsafe { buf2d.GetContiguousLength() }
-        {
-            let _ = unsafe { buffer.SetCurrentLength(len) };
-        }
-
-        let sample = unsafe { MFCreateSample()? };
-        unsafe {
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(pts_100ns)?;
-            sample.SetSampleDuration(duration_100ns)?;
-        }
 
         // Wait (with bounded timeout) for at least one METransformNeedInput token,
         // draining any METransformHaveOutput events along the way so the MFT never stalls.
@@ -470,8 +460,43 @@ impl HardwareEncoder {
             return Ok(());
         }
 
+        // Reuse the cached (IMFSample, IMFMediaBuffer) wrapper for this pool texture (zero COM
+        // allocations per frame in steady state).
+        let tex_ptr = nv12_tex.as_raw() as usize;
+        let cache_idx = if let Some(idx) = self
+            .input_sample_cache
+            .iter()
+            .position(|(ptr, _)| *ptr == tex_ptr)
+        {
+            idx
+        } else {
+            let buffer = unsafe {
+                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)?
+            };
+            if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>()
+                && let Ok(len) = unsafe { buf2d.GetContiguousLength() }
+            {
+                let _ = unsafe { buffer.SetCurrentLength(len) };
+            }
+            let sample = unsafe { MFCreateSample()? };
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            if self.input_sample_cache.len() >= 4 {
+                self.input_sample_cache.clear();
+            }
+            self.input_sample_cache.push((tex_ptr, sample));
+            self.input_sample_cache.len() - 1
+        };
+
+        let sample = &self.input_sample_cache[cache_idx].1;
+        unsafe {
+            sample.SetSampleTime(pts_100ns)?;
+            sample.SetSampleDuration(duration_100ns)?;
+        }
+
         self.pending_need_input -= 1;
-        if let Err(e) = unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) } {
+        if let Err(e) = unsafe { self.transform.ProcessInput(self.input_stream_id, sample, 0) } {
             log_info!(
                 "MFT ProcessInput failed on '{}' ({} {}): {e}",
                 self.name,
@@ -707,6 +732,7 @@ impl Drop for HardwareEncoder {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
+        self.input_sample_cache.clear();
         if let Some(ref activate) = self.activate {
             unsafe {
                 let _ = activate.ShutdownObject();
