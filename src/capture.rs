@@ -31,20 +31,21 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC,
 };
@@ -591,22 +592,27 @@ impl VideoProcessorConverter {
         };
 
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc)? };
+
+        let out_format = if ten_bit {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        if ten_bit {
+            let support = unsafe { enumerator.CheckVideoProcessorFormat(out_format)? };
+            if (support & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32)) == 0 {
+                log_info!(
+                    "D3D11 VideoProcessor does not support P010 output on this adapter (flags={support:#x})"
+                );
+                return Err(Error::from_hresult(E_FAIL));
+            }
+        }
+
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0)? };
 
         // Configure progressive stream, BT.709 color space, and exact source/dest rects.
-        // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield layout:
-        //   bit 0     : Usage (0 = playback)
-        //   bit 1     : RGB_Range (0 = 0-255 full range, 1 = 16-235)
-        //   bit 2     : YCbCr_Matrix (0 = BT.601, 1 = BT.709)
-        //   bit 3     : YCbCr_xvYCC (0 = conventional)
-        //   bits 4..5 : Nominal_Range (1 = 16-235 studio, 2 = 0-255 full)
-        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (2 << 4), // Full-range RGB input with BT.709 matrix
-        };
-        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (1 << 4), // BT.709 limited-range YUV output (standard MP4)
-        };
-
+        // Prefer ID3D11VideoContext1 DXGI color spaces (required for accurate 10-bit P010
+        // conversion on modern drivers), falling back to legacy D3D11.0 color-space bitfields.
         let src_rect = RECT {
             left: 0,
             top: 0,
@@ -627,8 +633,29 @@ impl VideoProcessorConverter {
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
-            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
-            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            } else {
+                // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield layout:
+                //   bit 2     : YCbCr_Matrix (0 = BT.601, 1 = BT.709)
+                //   bits 4..5 : Nominal_Range (1 = 16-235 studio, 2 = 0-255 full)
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (2 << 4),
+                };
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
@@ -636,12 +663,9 @@ impl VideoProcessorConverter {
 
         // Allocate a small pool of NV12/P010 textures so the async hardware encoder can read the
         // previous frame while VideoProcessorBlt writes the next one without stalling the GPU.
-        let out_format = if ten_bit {
-            DXGI_FORMAT_P010
-        } else {
-            DXGI_FORMAT_NV12
-        };
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
+        // For P010, include SHADER_RESOURCE when accepted so hardware MFTs that bind input
+        // surfaces as SRVs never reject them at ProcessInput time.
+        let mut nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: dst_w,
             Height: dst_h,
             MipLevels: 1,
@@ -652,7 +676,11 @@ impl VideoProcessorConverter {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: if ten_bit {
+                (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32
+            } else {
+                D3D11_BIND_RENDER_TARGET.0 as u32
+            },
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -664,9 +692,16 @@ impl VideoProcessorConverter {
         };
 
         let mut nv12_pool = Vec::with_capacity(NV12_POOL_SIZE);
-        for _ in 0..NV12_POOL_SIZE {
+        for slot_idx in 0..NV12_POOL_SIZE {
             let mut tex_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut tex_opt))? };
+            let create_res =
+                unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut tex_opt)) };
+            if create_res.is_err() && ten_bit && slot_idx == 0 {
+                nv12_desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut tex_opt))? };
+            } else {
+                create_res?;
+            }
             let tex = tex_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
             let res: ID3D11Resource = tex.cast()?;
             let mut vpov_opt: Option<ID3D11VideoProcessorOutputView> = None;
@@ -1985,6 +2020,8 @@ pub fn run(
         cfg.backend
     );
 
+    let mut effective_cfg = cfg;
+
     while !stop.load(Ordering::Relaxed) {
         update_status(
             &status,
@@ -2012,7 +2049,7 @@ pub fn run(
             continue;
         }
 
-        let target = select_target(&targets, cfg.follow_primary, cfg.monitor);
+        let target = select_target(&targets, effective_cfg.follow_primary, effective_cfg.monitor);
         let (device, context) = match create_d3d11_device(&target.adapter) {
             Ok(pair) => pair,
             Err(e) => {
@@ -2032,11 +2069,11 @@ pub fn run(
         };
 
         let mut backend = match CaptureBackend::open(
-            cfg.backend,
+            effective_cfg.backend,
             &device,
             &context,
             target,
-            cfg.capture_cursor,
+            effective_cfg.capture_cursor,
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -2064,7 +2101,7 @@ pub fn run(
             &context,
             target.adapter_luid,
             &target.gdi_device_name,
-            &cfg,
+            &effective_cfg,
             src_w,
             src_h,
         ) {
@@ -2085,26 +2122,27 @@ pub fn run(
             }
         };
 
-        session.publish_format(&ring, cfg.fps.max(1));
+        let session_was_ten_bit = session.encoder.is_ten_bit();
+        session.publish_format(&ring, effective_cfg.fps.max(1));
         update_status(
             &status,
             true,
             backend.name(),
             session.encoder.name(),
             Some(session.encoder.codec()),
-            session.encoder.is_ten_bit(),
+            session_was_ten_bit,
             format_active_status(
                 session.converter.dst_w,
                 session.converter.dst_h,
-                cfg.fps,
+                effective_cfg.fps,
                 session.encoder.codec(),
-                session.encoder.is_ten_bit(),
+                session_was_ten_bit,
                 backend.name(),
             ),
         );
 
         let reset_reason = run_capture_loop(
-            &cfg,
+            &effective_cfg,
             &device,
             &context,
             target.adapter_luid,
@@ -2128,7 +2166,21 @@ pub fn run(
         }
 
         if let Some(reason) = reset_reason {
-            log_info!("Capture session resetting: {reason}");
+            // If 10-bit P010 succeeded at MFT init but failed lazily on VideoProcessorBlt /
+            // ProcessInput / ProcessOutput, permanently fall back to 8-bit NV12 so the buffer
+            // never enters a 1-second crash/restart loop.
+            let is_encode_error = reason.starts_with("Encode failed:")
+                || reason.starts_with("Keepalive encode failed:")
+                || reason.starts_with("CFR repeat encode failed:")
+                || reason.starts_with("VideoProcessorBlt failed:");
+            if session_was_ten_bit && effective_cfg.ten_bit && is_encode_error {
+                log_info!(
+                    "10-bit P010 failed at runtime ({reason}); permanently falling back to 8-bit NV12 for this session"
+                );
+                effective_cfg.ten_bit = false;
+            } else {
+                log_info!("Capture session resetting: {reason}");
+            }
             sleep_interruptible(250, &stop);
         }
     }
@@ -2211,7 +2263,7 @@ fn run_capture_loop(
                     }
 
                     let pts = clock::now();
-                    if let Err(e) = convert_and_encode_frame(
+                    if let Err(reason) = convert_and_encode_frame(
                         backend,
                         session,
                         frame,
@@ -2220,7 +2272,7 @@ fn run_capture_loop(
                         ring,
                         fps,
                     ) {
-                        return Some(format!("Encode failed: {e}"));
+                        return Some(reason);
                     }
                     last_encode_pts = pts;
                     has_encoded = true;
@@ -2276,7 +2328,7 @@ fn run_capture_loop(
                     }
 
                     let pts = clock::now();
-                    if let Err(e) = convert_and_encode_frame(
+                    if let Err(reason) = convert_and_encode_frame(
                         backend,
                         session,
                         frame,
@@ -2285,7 +2337,7 @@ fn run_capture_loop(
                         ring,
                         fps,
                     ) {
-                        return Some(format!("Encode failed: {e}"));
+                        return Some(reason);
                     }
                     last_encode_pts = pts;
                     has_encoded = true;
@@ -2416,13 +2468,15 @@ fn convert_and_encode_frame(
     duration_100ns: i64,
     ring: &Arc<Mutex<RingBuffer>>,
     fps: u32,
-) -> Result<()> {
+) -> std::result::Result<(), String> {
     // Convert on GPU via `VideoProcessorBlt`, then immediately release the acquired
     // DXGI texture + `ReleaseFrame()` (or WGC pool frame) BEFORE invoking the encoder.
     let conv_res = frame.convert_and_release(&mut session.converter);
     backend.release_active_frame();
-    let nv12 = conv_res?;
-    session.encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps)
+    let nv12 = conv_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
+    session
+        .encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps)
+        .map_err(|e| format!("Encode failed: {e}"))
 }
 
 fn encode_keepalive_frame(

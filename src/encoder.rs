@@ -28,11 +28,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, MFSampleExtension_CleanPoint, eAVEncCommonRateControlMode_CBR,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_VIDEO_PROFILE, MF_MT_YUV_MATRIX,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint,
+    eAVEncAV1VProfile_Main_420_10, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
     eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
@@ -308,10 +309,16 @@ impl HardwareEncoder {
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
 
         // Configure output media type first (required by Media Foundation video encoders).
-        let use_profile = !matches!(codec, VideoCodec::Av1);
+        // For 10-bit HEVC, never silently drop the Main10 profile (doing so configures an 8-bit
+        // encoder that accepts SetInputType(P010) and then fails lazily on the first ProcessInput).
+        // For 10-bit AV1, try explicit Main_420_10 first and allow default profile fallback because
+        // NVIDIA's AV1 MFT negotiates 10-bit via P010 input on some driver versions.
+        let use_profile = !matches!(codec, VideoCodec::Av1) || ten_bit;
         let out_type = build_output_media_type(params, codec, subtype, use_profile, ten_bit)?;
         if let Err(first_err) = unsafe { transform.SetOutputType(output_stream_id, &out_type, 0) } {
-            if use_profile {
+            let allow_profileless_fallback =
+                use_profile && !(ten_bit && matches!(codec, VideoCodec::Hevc));
+            if allow_profileless_fallback {
                 log_info!(
                     "SetOutputType with explicit profile failed on '{friendly_name}' ({first_err}); retrying default profile"
                 );
@@ -320,6 +327,16 @@ impl HardwareEncoder {
             } else {
                 return Err(first_err);
             }
+        }
+
+        // For 10-bit P010, verify the MFT actually exposes P010 as an available input type
+        // for the negotiated output type before proceeding (catches 8-bit-only sessions upfront).
+        if ten_bit && !mft_advertises_input_subtype(&transform, input_stream_id, MFVideoFormat_P010)
+        {
+            log_info!(
+                "MFT '{friendly_name}' does not advertise P010 input for active output type; rejecting 10-bit"
+            );
+            return Err(Error::from_hresult(E_FAIL));
         }
 
         // Configure NV12 or P010 progressive input media type.
@@ -454,9 +471,14 @@ impl HardwareEncoder {
         }
 
         self.pending_need_input -= 1;
-        unsafe {
-            self.transform
-                .ProcessInput(self.input_stream_id, &sample, 0)?;
+        if let Err(e) = unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) } {
+            log_info!(
+                "MFT ProcessInput failed on '{}' ({} {}): {e}",
+                self.name,
+                self.codec.as_str(),
+                if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
+            );
+            return Err(e);
         }
 
         // Drain any immediately available outputs and wait briefly (up to 15ms) for the
@@ -592,15 +614,49 @@ impl HardwareEncoder {
                 Ok(())
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(()),
-            Err(e) => Err(e),
+            Err(e) => {
+                log_info!(
+                    "MFT ProcessOutput failed on '{}' ({} {}): {e}",
+                    self.name,
+                    self.codec.as_str(),
+                    if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
+                );
+                Err(e)
+            }
         }
     }
 
     fn handle_stream_change(&mut self) {
-        if let Ok(new_type) = unsafe {
-            self.transform
-                .GetOutputAvailableType(self.output_stream_id, 0)
-        } {
+        // Re-confirm the output type matching our codec & bit depth (never blindly replace a
+        // 10-bit Main10 output type with index 0 if index 0 defaults to 8-bit).
+        let target_profile = match (self.codec, self.ten_bit) {
+            (VideoCodec::Hevc, true) => Some(eAVEncH265VProfile_Main_420_10.0 as u32),
+            (VideoCodec::Av1, true) => Some(eAVEncAV1VProfile_Main_420_10.0 as u32),
+            _ => None,
+        };
+        let mut chosen: Option<IMFMediaType> = None;
+        for idx in 0..8u32 {
+            let Ok(cand) = (unsafe {
+                self.transform
+                    .GetOutputAvailableType(self.output_stream_id, idx)
+            }) else {
+                break;
+            };
+            if chosen.is_none() {
+                chosen = Some(cand.clone());
+            }
+            if let Some(want_prof) = target_profile {
+                let p1 = unsafe { cand.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
+                let p2 = unsafe { cand.GetUINT32(&MF_MT_VIDEO_PROFILE) }.ok();
+                if p1 == Some(want_prof) || p2 == Some(want_prof) {
+                    chosen = Some(cand);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(new_type) = chosen {
             let _ = unsafe {
                 self.transform
                     .SetOutputType(self.output_stream_id, &new_type, 0)
@@ -768,15 +824,39 @@ fn build_output_media_type(
                     eAVEncH265VProfile_Main_420_8.0 as u32
                 }),
                 VideoCodec::H264 => Some(eAVEncH264VProfile_High.0 as u32),
-                VideoCodec::Av1 => None,
+                VideoCodec::Av1 => ten_bit.then_some(eAVEncAV1VProfile_Main_420_10.0 as u32),
             };
             if let Some(profile) = profile {
                 mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+                if ten_bit {
+                    let _ = mt.SetUINT32(&MF_MT_VIDEO_PROFILE, profile);
+                }
             }
         }
     }
     apply_bt709_vui_attributes(&mt);
     Ok(mt)
+}
+
+fn mft_advertises_input_subtype(
+    transform: &IMFTransform,
+    input_stream_id: u32,
+    wanted: GUID,
+) -> bool {
+    let mut saw_any = false;
+    for idx in 0..32u32 {
+        match unsafe { transform.GetInputAvailableType(input_stream_id, idx) } {
+            Ok(mt) => {
+                saw_any = true;
+                if unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(wanted) {
+                    return true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    // If the MFT returned E_NOTIMPL / no enumerated input types, let SetInputType decide.
+    !saw_any
 }
 
 fn build_input_media_type(params: &EncoderParams, ten_bit: bool) -> Result<IMFMediaType> {
@@ -786,6 +866,11 @@ fn build_input_media_type(params: &EncoderParams, ten_bit: bool) -> Result<IMFMe
     } else {
         MFVideoFormat_NV12
     };
+    let stride = if ten_bit {
+        params.width.saturating_mul(2)
+    } else {
+        params.width
+    };
     unsafe {
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         mt.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
@@ -793,6 +878,7 @@ fn build_input_media_type(params: &EncoderParams, ten_bit: bool) -> Result<IMFMe
         mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(params.width, params.height))?;
         mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(params.fps.max(1), 1))?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+        mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride)?;
         mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
     }
     apply_bt709_vui_attributes(&mt);
