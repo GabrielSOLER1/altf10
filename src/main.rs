@@ -6,7 +6,7 @@ fn main() {
     use altf10::config::Config;
     use altf10::logging;
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
-    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
@@ -33,7 +33,17 @@ fn main() {
         logging::init(&dir.join("altf10.log"));
         altf10::log_info!("altf10 {} starting", env!("CARGO_PKG_VERSION"));
 
-        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+        // Clean up any leftover staging binary from an interrupted self-update.
+        if let Ok(cur_exe) = std::env::current_exe()
+            && let Some(exe_dir) = cur_exe.parent()
+        {
+            let stale_new = exe_dir.join("altf10.exe.new");
+            if stale_new.exists() {
+                let _ = std::fs::remove_file(&stale_new);
+            }
+        }
+
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
             altf10::log_info!("Media Foundation unavailable: {e}");
             CoUninitialize();
             return;
