@@ -135,7 +135,7 @@ pub fn trim_mp4(
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "MP4 contains no video track"))?;
     let video = &parsed.tracks[video_idx];
 
-    if video.sample_count == 0 || video.mdhd.timescale == 0 {
+    if video.sample_count == 0 || video.mdhd.timescale == 0 || video.stts.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "video track contains no samples",
@@ -578,76 +578,58 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.into())
 }
 
-fn read_u16_be(data: &[u8], off: usize) -> io::Result<u16> {
-    let bytes: [u8; 2] = data
-        .get(off..off + 2)
-        .ok_or_else(|| invalid_data("truncated u16 in MP4 box"))?
+fn read_bytes<const N: usize>(data: &[u8], off: usize, what: &str) -> io::Result<[u8; N]> {
+    let end = off
+        .checked_add(N)
+        .ok_or_else(|| invalid_data(format!("offset overflow reading {what}")))?;
+    let slice = data
+        .get(off..end)
+        .ok_or_else(|| invalid_data(format!("truncated {what} in MP4 box")))?;
+    slice
         .try_into()
-        .unwrap();
-    Ok(u16::from_be_bytes(bytes))
+        .map_err(|_| invalid_data(format!("truncated {what} in MP4 box")))
+}
+
+fn read_u16_be(data: &[u8], off: usize) -> io::Result<u16> {
+    Ok(u16::from_be_bytes(read_bytes(data, off, "u16")?))
 }
 
 fn read_i16_be(data: &[u8], off: usize) -> io::Result<i16> {
-    let bytes: [u8; 2] = data
-        .get(off..off + 2)
-        .ok_or_else(|| invalid_data("truncated i16 in MP4 box"))?
-        .try_into()
-        .unwrap();
-    Ok(i16::from_be_bytes(bytes))
+    Ok(i16::from_be_bytes(read_bytes(data, off, "i16")?))
 }
 
 fn read_u32_be(data: &[u8], off: usize) -> io::Result<u32> {
-    let bytes: [u8; 4] = data
-        .get(off..off + 4)
-        .ok_or_else(|| invalid_data("truncated u32 in MP4 box"))?
-        .try_into()
-        .unwrap();
-    Ok(u32::from_be_bytes(bytes))
+    Ok(u32::from_be_bytes(read_bytes(data, off, "u32")?))
 }
 
 fn read_i32_be(data: &[u8], off: usize) -> io::Result<i32> {
-    let bytes: [u8; 4] = data
-        .get(off..off + 4)
-        .ok_or_else(|| invalid_data("truncated i32 in MP4 box"))?
-        .try_into()
-        .unwrap();
-    Ok(i32::from_be_bytes(bytes))
+    Ok(i32::from_be_bytes(read_bytes(data, off, "i32")?))
 }
 
 fn read_u64_be(data: &[u8], off: usize) -> io::Result<u64> {
-    let bytes: [u8; 8] = data
-        .get(off..off + 8)
-        .ok_or_else(|| invalid_data("truncated u64 in MP4 box"))?
-        .try_into()
-        .unwrap();
-    Ok(u64::from_be_bytes(bytes))
+    Ok(u64::from_be_bytes(read_bytes(data, off, "u64")?))
 }
 
 fn read_i64_be(data: &[u8], off: usize) -> io::Result<i64> {
-    let bytes: [u8; 8] = data
-        .get(off..off + 8)
-        .ok_or_else(|| invalid_data("truncated i64 in MP4 box"))?
-        .try_into()
-        .unwrap();
-    Ok(i64::from_be_bytes(bytes))
+    Ok(i64::from_be_bytes(read_bytes(data, off, "i64")?))
 }
 
 fn iter_boxes(data: &[u8]) -> io::Result<Vec<BoxSlice<'_>>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
-        if pos + 8 > data.len() {
+        if data.len() - pos < 8 {
             return Err(invalid_data("truncated MP4 box header"));
         }
-        let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as u64;
-        let tag: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        let size32 = u64::from(read_u32_be(data, pos)?);
+        let tag = read_bytes::<4>(data, pos + 4, "box tag")?;
         let (total_size, header_len) = match size32 {
             0 => ((data.len() - pos) as u64, 8usize),
             1 => {
-                if pos + 16 > data.len() {
+                if data.len() - pos < 16 {
                     return Err(invalid_data("truncated 64-bit MP4 box header"));
                 }
-                let size64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+                let size64 = read_u64_be(data, pos + 8)?;
                 (size64, 16usize)
             }
             n => (n, 8usize),
@@ -683,8 +665,8 @@ fn parse_mp4_metadata(path: &Path) -> io::Result<ParsedMp4> {
         file.seek(SeekFrom::Start(offset))?;
         let mut hdr = [0u8; 8];
         file.read_exact(&mut hdr)?;
-        let size32 = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as u64;
-        let tag: [u8; 4] = hdr[4..8].try_into().unwrap();
+        let size32 = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let tag: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
 
         let (total_size, header_len) = match size32 {
             0 => (file_size - offset, 8u64),
@@ -890,19 +872,15 @@ fn parse_trak(payload: &[u8]) -> io::Result<ParsedTrack> {
     let mdia_payload = mdia_payload.ok_or_else(|| invalid_data("trak is missing mdia"))?;
 
     let mut mdhd: Option<ParsedMdhd> = None;
-    let mut handler_type: Option<[u8; 4]> = None;
-    let mut raw_hdlr: Option<Vec<u8>> = None;
+    let mut hdlr: Option<([u8; 4], Vec<u8>)> = None;
     let mut minf_payload: Option<&[u8]> = None;
 
     for b in iter_boxes(mdia_payload)? {
         match &b.tag {
             b"mdhd" => mdhd = Some(parse_mdhd(b.payload)?),
             b"hdlr" => {
-                if b.payload.len() < 12 {
-                    return Err(invalid_data("truncated hdlr box"));
-                }
-                handler_type = Some(b.payload[8..12].try_into().unwrap());
-                raw_hdlr = Some(b.raw.to_vec());
+                let htype = read_bytes::<4>(b.payload, 8, "hdlr handler_type")?;
+                hdlr = Some((htype, b.raw.to_vec()));
             }
             b"minf" => minf_payload = Some(b.payload),
             _ => {}
@@ -910,8 +888,7 @@ fn parse_trak(payload: &[u8]) -> io::Result<ParsedTrack> {
     }
 
     let mdhd = mdhd.ok_or_else(|| invalid_data("mdia is missing mdhd"))?;
-    let handler_type = handler_type.ok_or_else(|| invalid_data("mdia is missing hdlr"))?;
-    let raw_hdlr = raw_hdlr.unwrap();
+    let (handler_type, raw_hdlr) = hdlr.ok_or_else(|| invalid_data("mdia is missing hdlr"))?;
     let minf_payload = minf_payload.ok_or_else(|| invalid_data("mdia is missing minf"))?;
 
     let mut raw_media_header: Option<Vec<u8>> = None;
@@ -2258,6 +2235,316 @@ mod tests {
         let half = estimate_trimmed_bytes(&info, 0.0, info.duration_secs / 2.0);
         assert!((half as i64 - (info.file_size_bytes / 2) as i64).abs() <= 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_mvhd_box() -> Vec<u8> {
+        let mut p = vec![0u8; 96];
+        p[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
+        p[16..20].copy_from_slice(&1000u32.to_be_bytes()); // duration
+        make_box(b"mvhd", &p)
+    }
+
+    fn minimal_tkhd_box() -> Vec<u8> {
+        let mut p = vec![0u8; 84];
+        p[3] = 1; // flags
+        p[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id
+        p[20..24].copy_from_slice(&1000u32.to_be_bytes()); // duration
+        make_box(b"tkhd", &p)
+    }
+
+    fn minimal_mdhd_box() -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        p[12..16].copy_from_slice(&30u32.to_be_bytes()); // timescale
+        p[16..20].copy_from_slice(&30u32.to_be_bytes()); // duration
+        make_box(b"mdhd", &p)
+    }
+
+    fn minimal_hdlr_vide_box() -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        p[8..12].copy_from_slice(b"vide");
+        make_box(b"hdlr", &p)
+    }
+
+    fn minimal_stsd_box() -> Vec<u8> {
+        make_box(b"stsd", &[0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn malformed_and_truncated_mp4_inputs_return_err_without_panic() {
+        let dir = unique_temp_dir("malformed");
+        let out_path = dir.join("out.mp4");
+
+        let check_err = |name: &str, bytes: &[u8], also_trim: bool| {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert!(
+                probe_mp4(&p).is_err(),
+                "{name}: probe_mp4 should return Err"
+            );
+            if also_trim {
+                assert!(
+                    trim_mp4(&p, &out_path, 0.0, 1.0).is_err(),
+                    "{name}: trim_mp4 should return Err"
+                );
+            }
+        };
+
+        // 1. Empty file
+        check_err("empty.mp4", &[], true);
+
+        // 2. Truncated header (< 8 bytes) & truncated 64-bit header (< 16 bytes)
+        check_err("trunc_hdr.mp4", &[0, 0, 0, 8, b'm', b'o'], true);
+        check_err(
+            "trunc_hdr64.mp4",
+            &[0, 0, 0, 1, b'm', b'o', b'o', b'v', 0, 0, 0, 0],
+            true,
+        );
+
+        // 3. Box size smaller than 8 (or < 16 for 64-bit)
+        check_err("size_lt8.mp4", &[0, 0, 0, 4, b'f', b't', b'y', b'p'], true);
+        check_err(
+            "size64_lt16.mp4",
+            &[0, 0, 0, 1, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 12],
+            true,
+        );
+
+        // 4. Box size exceeding EOF
+        check_err(
+            "size_gt_eof.mp4",
+            &[0, 0, 1, 0, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'],
+            true,
+        );
+
+        // 5. Missing moov
+        let ftyp_only = make_box(b"ftyp", b"isom\0\0\x02\0isom");
+        check_err("no_moov.mp4", &ftyp_only, true);
+
+        // 6. Missing hdlr in mdia
+        let stbl_ok = make_box(
+            b"stbl",
+            &[
+                minimal_stsd_box(),
+                make_box(b"stts", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+                make_box(b"stsz", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4]),
+            ]
+            .concat(),
+        );
+        let minf_ok = make_box(b"minf", &stbl_ok);
+        let no_hdlr = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(b"mdia", &[minimal_mdhd_box(), minf_ok.clone()].concat()),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("no_hdlr.mp4", &no_hdlr, true);
+
+        // 7. Missing mdhd in mdia
+        let no_mdhd = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(b"mdia", &[minimal_hdlr_vide_box(), minf_ok].concat()),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("no_mdhd.mp4", &no_mdhd, true);
+
+        // 8. Missing stbl in minf
+        let no_stbl = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(
+                            b"mdia",
+                            &[
+                                minimal_mdhd_box(),
+                                minimal_hdlr_vide_box(),
+                                make_box(b"minf", &[]),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("no_stbl.mp4", &no_stbl, true);
+
+        // 9. stts empty (0-byte payload -> probe & trim Err; 0-entry stts -> trim Err)
+        let stts_empty_payload = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(
+                            b"mdia",
+                            &[
+                                minimal_mdhd_box(),
+                                minimal_hdlr_vide_box(),
+                                make_box(
+                                    b"minf",
+                                    &make_box(
+                                        b"stbl",
+                                        &[minimal_stsd_box(), make_box(b"stts", &[])].concat(),
+                                    ),
+                                ),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("stts_empty_payload.mp4", &stts_empty_payload, true);
+
+        let stts_zero_entries = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(
+                            b"mdia",
+                            &[
+                                minimal_mdhd_box(),
+                                minimal_hdlr_vide_box(),
+                                make_box(
+                                    b"minf",
+                                    &make_box(
+                                        b"stbl",
+                                        &[
+                                            minimal_stsd_box(),
+                                            make_box(b"stts", &[0, 0, 0, 0, 0, 0, 0, 0]),
+                                            make_box(
+                                                b"stsz",
+                                                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4],
+                                            ),
+                                        ]
+                                        .concat(),
+                                    ),
+                                ),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let stts_zero_path = dir.join("stts_zero_entries.mp4");
+        fs::write(&stts_zero_path, &stts_zero_entries).unwrap();
+        assert!(trim_mp4(&stts_zero_path, &out_path, 0.0, 1.0).is_err());
+
+        // 10. stsz truncated (short header & declared sample_count exceeding box bytes)
+        let stsz_trunc_hdr = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(
+                            b"mdia",
+                            &[
+                                minimal_mdhd_box(),
+                                minimal_hdlr_vide_box(),
+                                make_box(
+                                    b"minf",
+                                    &make_box(
+                                        b"stbl",
+                                        &[minimal_stsd_box(), make_box(b"stsz", &[0, 0, 0, 0])]
+                                            .concat(),
+                                    ),
+                                ),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("stsz_trunc_hdr.mp4", &stsz_trunc_hdr, true);
+
+        let stsz_trunc_entries = make_box(
+            b"moov",
+            &[
+                minimal_mvhd_box(),
+                make_box(
+                    b"trak",
+                    &[
+                        minimal_tkhd_box(),
+                        make_box(
+                            b"mdia",
+                            &[
+                                minimal_mdhd_box(),
+                                minimal_hdlr_vide_box(),
+                                make_box(
+                                    b"minf",
+                                    &make_box(
+                                        b"stbl",
+                                        &[
+                                            minimal_stsd_box(),
+                                            make_box(
+                                                b"stsz",
+                                                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 10],
+                                            ),
+                                        ]
+                                        .concat(),
+                                    ),
+                                ),
+                            ]
+                            .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        check_err("stsz_trunc_entries.mp4", &stsz_trunc_entries, true);
+
+        assert!(!out_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
