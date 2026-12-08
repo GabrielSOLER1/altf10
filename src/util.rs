@@ -4,7 +4,10 @@
 //! theme detection, and shell actions.
 
 use std::ffi::c_void;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, POINT, RECT};
@@ -19,9 +22,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -64,6 +68,10 @@ pub const BUILD_GIT_SHA: &str = env!("ALTF10_GIT_SHA");
 
 /// Public GitHub release page opened when a newer build is available.
 pub const RELEASE_PAGE_URL: &str = "https://github.com/gabbackx/altf10/releases/tag/latest";
+
+/// Direct download URL for the latest Windows executable published on GitHub Releases.
+pub const RELEASE_EXE_URL: &str =
+    "https://github.com/gabbackx/altf10/releases/download/latest/altf10.exe";
 
 /// Result of checking GitHub Releases for a newer build of `altf10`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -944,6 +952,234 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
         search_from = after_key;
     }
     None
+}
+
+/// Download the latest `altf10.exe` release asset via native WinHTTP (following GitHub's 302
+/// redirect to `objects.githubusercontent.com`) into `<exe_dir>\altf10.exe.new`.
+/// Verifies HTTP 200, size > 100 KiB, and PE `MZ` header before returning the staging path.
+pub fn download_update_binary() -> Result<PathBuf, String> {
+    const MIN_EXE_BYTES: u64 = 100 * 1024;
+    const MAX_EXE_BYTES: u64 = 50 * 1024 * 1024;
+
+    let cur_exe =
+        std::env::current_exe().map_err(|e| format!("Failed to resolve current exe: {e}"))?;
+    let exe_dir = cur_exe
+        .parent()
+        .ok_or_else(|| "Failed to resolve executable directory".to_string())?;
+    let new_exe = exe_dir.join("altf10.exe.new");
+    let _ = std::fs::remove_file(&new_exe);
+
+    let without_scheme = RELEASE_EXE_URL
+        .strip_prefix("https://")
+        .ok_or_else(|| "Invalid release download URL".to_string())?;
+    let (host, rel_path) = without_scheme
+        .split_once('/')
+        .ok_or_else(|| "Malformed release download URL".to_string())?;
+    let host_w = wide(host);
+    let path_w = wide(&format!("/{rel_path}"));
+
+    unsafe {
+        let session = OwnedWinHttp(WinHttpOpen(
+            w!("altf10"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+
+        let conn = OwnedWinHttp(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0));
+        if conn.0.is_null() {
+            return Err("WinHttpConnect failed".to_string());
+        }
+
+        let req = OwnedWinHttp(WinHttpOpenRequest(
+            conn.0,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+
+        // Follow GitHub's 302 redirect to `objects.githubusercontent.com` automatically.
+        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let policy_bytes = std::slice::from_raw_parts(
+            &redirect_policy as *const u32 as *const u8,
+            std::mem::size_of::<u32>(),
+        );
+        let _ = WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(policy_bytes),
+        );
+
+        if WinHttpSendRequest(req.0, None, None, 0, 0, 0).is_err() {
+            return Err("Network request failed".to_string());
+        }
+
+        if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
+            return Err("No response from GitHub".to_string());
+        }
+
+        let mut status_code = 0u32;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .is_err()
+        {
+            return Err("Failed to query HTTP status".to_string());
+        }
+        if status_code != 200 {
+            return Err(format!("GitHub HTTP {status_code}"));
+        }
+
+        let mut file = std::fs::File::create(&new_exe)
+            .map_err(|e| format!("Failed to create staging binary: {e}"))?;
+        let mut chunk = vec![0u8; 32 * 1024];
+        let mut total_bytes = 0u64;
+        let mut magic = [0u8; 2];
+        let mut magic_filled = 0usize;
+
+        loop {
+            let mut read = 0u32;
+            if WinHttpReadData(
+                req.0,
+                chunk.as_mut_ptr() as *mut c_void,
+                chunk.len() as u32,
+                &mut read,
+            )
+            .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&new_exe);
+                return Err("Failed while downloading binary".to_string());
+            }
+            if read == 0 {
+                break;
+            }
+            let slice = &chunk[..read as usize];
+            if magic_filled < 2 {
+                let take = (2 - magic_filled).min(slice.len());
+                magic[magic_filled..magic_filled + take].copy_from_slice(&slice[..take]);
+                magic_filled += take;
+            }
+            total_bytes = total_bytes.saturating_add(slice.len() as u64);
+            if total_bytes > MAX_EXE_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&new_exe);
+                return Err("Downloaded binary exceeds safety limit".to_string());
+            }
+            if let Err(e) = file.write_all(slice) {
+                drop(file);
+                let _ = std::fs::remove_file(&new_exe);
+                return Err(format!("Failed writing staging binary: {e}"));
+            }
+        }
+
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&new_exe);
+            return Err(format!("Failed flushing staging binary: {e}"));
+        }
+        drop(file);
+
+        if total_bytes <= MIN_EXE_BYTES || &magic != b"MZ" {
+            let _ = std::fs::remove_file(&new_exe);
+            return Err(format!(
+                "Invalid downloaded executable ({total_bytes} bytes)"
+            ));
+        }
+
+        Ok(new_exe)
+    }
+}
+
+fn clean_batch_path(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    if stripped.is_empty() || stripped.contains(['"', '\r', '\n']) {
+        return Err("Unsupported characters in executable path".to_string());
+    }
+    // Escape `%` for batch `set "VAR=..."` expansion safety.
+    Ok(stripped.replace('%', "%%"))
+}
+
+/// Spawn a detached, windowless `.cmd` helper that waits for the current PID to exit,
+/// atomically swaps `new_exe` over the running executable (with retries), relaunches it,
+/// and deletes itself.
+pub fn launch_self_update_script(new_exe: &Path) -> Result<(), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let cur_exe =
+        std::env::current_exe().map_err(|e| format!("Failed to resolve current exe: {e}"))?;
+    let cur_str = clean_batch_path(&cur_exe)?;
+    let new_str = clean_batch_path(new_exe)?;
+    let pid = std::process::id();
+
+    let script_path = std::env::temp_dir().join(format!("altf10_update_{pid}.cmd"));
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"PID={pid}\"\r\n\
+         set \"NEW_EXE={new_str}\"\r\n\
+         set \"CUR_EXE={cur_str}\"\r\n\
+         set /a TRIES=0\r\n\
+         :wait_exit\r\n\
+         tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
+         if %ERRORLEVEL%==0 (\r\n\
+           set /a TRIES+=1\r\n\
+           if %TRIES% GEQ 15 goto do_swap\r\n\
+           ping -n 2 127.0.0.1 >NUL\r\n\
+           goto wait_exit\r\n\
+         )\r\n\
+         :do_swap\r\n\
+         set /a SWAPS=0\r\n\
+         :retry_swap\r\n\
+         move /Y \"%NEW_EXE%\" \"%CUR_EXE%\" >NUL 2>&1\r\n\
+         if %ERRORLEVEL%==0 goto launch_new\r\n\
+         set /a SWAPS+=1\r\n\
+         if %SWAPS% GEQ 5 goto cleanup\r\n\
+         ping -n 2 127.0.0.1 >NUL\r\n\
+         goto retry_swap\r\n\
+         :launch_new\r\n\
+         start \"\" \"%CUR_EXE%\"\r\n\
+         :cleanup\r\n\
+         (goto) 2>nul & del \"%~f0\"\r\n"
+    );
+
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("Failed to write update script: {e}"))?;
+
+    Command::new("cmd.exe")
+        .arg("/C")
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("Failed to launch update script: {e}"))?;
+
+    Ok(())
 }
 
 /// Open a URL in the user's default browser via `ShellExecuteW("open")`.

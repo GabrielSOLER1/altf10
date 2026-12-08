@@ -137,6 +137,9 @@ pub struct Clip {
 /// Video capture & encode pipeline settings derived from `Config`.
 #[derive(Clone, Debug)]
 pub struct VideoCaptureConfig {
+    /// When true, automatically track whichever monitor is currently Windows Primary
+    /// (ideal for virtual display tools like Rubylight / Moonlight).
+    pub follow_primary: bool,
     pub monitor: usize,
     /// Target output height in pixels, or 0 for native monitor height.
     pub height: u32,
@@ -169,6 +172,10 @@ pub struct AudioCaptureConfig {
     pub mic_device_id: String,
     /// Microphone linear gain percentage (0..=200, 100 = 1.0x).
     pub mic_volume: u32,
+    /// Microphone noise gate open threshold in dBFS (`<= -60` = disabled, `-50..=-20` = active).
+    pub mic_noise_gate_db: i32,
+    /// Enable 80 Hz biquad high-pass filter on the microphone input.
+    pub mic_highpass: bool,
     /// When true, track 0 = full mix, track 1 = system audio, track 2 = mic (as enabled).
     pub separate_tracks: bool,
 }
@@ -218,6 +225,8 @@ pub struct PipelineStatus {
     pub encoder_name: String,
     pub codec: Option<VideoCodec>,
     pub ten_bit: bool,
+    /// Actual encoded frames per second over the last 1-second window (`0` when idle/VFR-skipped).
+    pub actual_fps: u32,
     pub message: String,
 }
 
@@ -230,6 +239,7 @@ impl Default for PipelineStatus {
             encoder_name: String::new(),
             codec: None,
             ten_bit: false,
+            actual_fps: 0,
             message: "Starting...".to_string(),
         }
     }

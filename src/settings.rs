@@ -4,18 +4,19 @@
 //! when opened and completely destroyed in `WM_DESTROY` / `WM_NCDESTROY`.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
     EndPaint, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC,
     HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, ScreenToClient,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,13 +36,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
     CBS_DROPDOWNLIST, CallWindowProcW, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
-    DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowTextW, HICON, HMENU,
-    IDC_ARROW, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    DestroyIcon, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, HICON, HMENU, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MB_ICONERROR, MB_OK,
+    MessageBoxW, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
     WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SETICON,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -52,6 +54,7 @@ use crate::config::{
     CaptureBackendPref, Config, LanguagePref, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
     QualityPreset, RateControlMode, ThemePref, VK_F10, VideoCodecPref,
 };
+use crate::trim::{self, Mp4Info};
 use crate::types::{AudioDeviceInfo, MonitorInfo};
 use crate::util::{self, BUILD_GIT_SHA, TrayIconState, UpdateCheckResult};
 
@@ -63,6 +66,7 @@ const CLIENT_H: i32 = 540;
 
 const TIMER_VU: usize = 1;
 const WM_SETTINGS_UPDATE_RESULT: u32 = WM_APP + 30;
+const WM_SETTINGS_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 31;
 
 // Standard Win32 STATIC control style bits (`WinUser.h`)
 const SS_NOPREFIX: u32 = 0x0080;
@@ -115,6 +119,9 @@ const IDC_LBL_MIC_DEVICE: i32 = 1251;
 const IDC_MIC_DEVICE: i32 = 1204;
 const IDC_LBL_MIC_VOL: i32 = 1252;
 const IDC_MIC_VOL: i32 = 1205;
+const IDC_LBL_MIC_GATE: i32 = 1255;
+const IDC_MIC_GATE: i32 = 1209;
+const IDC_MIC_HIGHPASS: i32 = 1210;
 const IDC_MIC_MUTED: i32 = 1207;
 const IDC_SEPARATE_TRACKS: i32 = 1206;
 const IDC_LBL_VU_METER: i32 = 1253;
@@ -146,6 +153,7 @@ const IDC_AUTOSTART: i32 = 1306;
 const IDC_HDR_UPDATES: i32 = 1363;
 const IDC_VERSION_LBL: i32 = 1364;
 const IDC_CHECK_UPDATES: i32 = 1322;
+const IDC_INSTALL_UPDATE: i32 = 1323;
 const IDC_OPEN_LOG: i32 = 1403;
 const IDC_UPDATE_STATUS: i32 = 1365;
 
@@ -193,6 +201,9 @@ const TAB_AUDIO_IDS: &[i32] = &[
     IDC_MIC_DEVICE,
     IDC_LBL_MIC_VOL,
     IDC_MIC_VOL,
+    IDC_LBL_MIC_GATE,
+    IDC_MIC_GATE,
+    IDC_MIC_HIGHPASS,
     IDC_MIC_MUTED,
     IDC_SEPARATE_TRACKS,
     IDC_LBL_VU_METER,
@@ -226,6 +237,7 @@ const TAB_SYSTEM_IDS: &[i32] = &[
     IDC_HDR_UPDATES,
     IDC_VERSION_LBL,
     IDC_CHECK_UPDATES,
+    IDC_INSTALL_UPDATE,
     IDC_OPEN_LOG,
     IDC_UPDATE_STATUS,
 ];
@@ -245,6 +257,7 @@ const COMBO_IDS: &[i32] = &[
     IDC_SYS_DEVICE,
     IDC_MIC_DEVICE,
     IDC_MIC_VOL,
+    IDC_MIC_GATE,
     IDC_REPLAY_LEN,
     IDC_THEME,
     IDC_LANGUAGE,
@@ -258,6 +271,7 @@ const EXPLORER_IDS: &[i32] = &[
     IDC_IDLE_SKIP,
     IDC_SYS_AUDIO,
     IDC_MIC_AUDIO,
+    IDC_MIC_HIGHPASS,
     IDC_MIC_MUTED,
     IDC_SEPARATE_TRACKS,
     IDC_HOTKEY_BTN,
@@ -270,9 +284,27 @@ const EXPLORER_IDS: &[i32] = &[
     IDC_GAMES_ONLY,
     IDC_AUTOSTART,
     IDC_CHECK_UPDATES,
+    IDC_INSTALL_UPDATE,
     IDC_OPEN_LOG,
     IDC_RESET_DEFAULTS,
     IDC_CANCEL,
+    IDC_SAVE,
+];
+
+/// Control IDs that use `font_bold` (used when recreating fonts on `WM_DPICHANGED`).
+const BOLD_CTRL_IDS: &[i32] = &[
+    IDC_STATUS_BANNER,
+    IDC_TAB_VIDEO,
+    IDC_TAB_AUDIO,
+    IDC_TAB_CLIPS,
+    IDC_TAB_SYSTEM,
+    IDC_RAM_EST,
+    IDC_SYS_AUDIO,
+    IDC_MIC_AUDIO,
+    IDC_LBL_VU_METER,
+    IDC_GAMES_ONLY,
+    IDC_HDR_UPDATES,
+    IDC_INSTALL_UPDATE,
     IDC_SAVE,
 ];
 
@@ -303,6 +335,7 @@ struct ThemeColors {
     vu_green_brush: HBRUSH,
     vu_amber_brush: HBRUSH,
     vu_red_brush: HBRUSH,
+    vu_gate_brush: HBRUSH,
 }
 
 impl ThemeColors {
@@ -368,6 +401,11 @@ impl ThemeColors {
                 vu_green_brush: CreateSolidBrush(rgb(34, 197, 94)),
                 vu_amber_brush: CreateSolidBrush(rgb(245, 158, 11)),
                 vu_red_brush: CreateSolidBrush(rgb(239, 68, 68)),
+                vu_gate_brush: CreateSolidBrush(if dark {
+                    rgb(255, 245, 200)
+                } else {
+                    rgb(217, 119, 6)
+                }),
             }
         }
     }
@@ -389,6 +427,7 @@ impl Drop for ThemeColors {
                 self.vu_green_brush,
                 self.vu_amber_brush,
                 self.vu_red_brush,
+                self.vu_gate_brush,
             ] {
                 if !brush.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(brush.0));
@@ -399,6 +438,7 @@ impl Drop for ThemeColors {
 }
 
 struct SettingsState {
+    owner: HWND,
     base_cfg: Config,
     live_status: String,
     mic_level: Arc<AtomicU32>,
@@ -406,6 +446,8 @@ struct SettingsState {
     active_tab: usize,
     lang: LanguagePref,
     checking_updates: bool,
+    installing_update: bool,
+    update_available_sha: Option<String>,
     on_apply: Box<dyn Fn(Config) + Send + 'static>,
     dpi: i32,
     hotkey_mods: u32,
@@ -423,6 +465,8 @@ struct SettingsState {
     output_devices: Vec<AudioDeviceInfo>,
     input_devices: Vec<AudioDeviceInfo>,
     mic_vol_values: Vec<u32>,
+    mic_gate_values: Vec<i32>,
+    selected_gate_db: i32,
 
     font_ui: HFONT,
     font_bold: HFONT,
@@ -489,6 +533,57 @@ fn preferred_ui_font_face() -> PCWSTR {
         w!("Segoe UI Variable Text")
     } else {
         w!("Segoe UI")
+    }
+}
+
+/// Return `true` when the Settings window is currently open (zero-cost atomic check when closed).
+pub fn is_open() -> bool {
+    ACTIVE_SETTINGS_HWND.load(Ordering::Relaxed) != 0
+}
+
+/// Refresh the top live telemetry banner in the Settings window while it is open.
+///
+/// # Safety
+/// Must be called from the UI thread that owns the Settings window.
+pub unsafe fn update_live_status(text: &str) {
+    let raw = ACTIVE_SETTINGS_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if let Some(st) = ptr.as_mut() {
+                if st.live_status == text {
+                    return;
+                }
+                st.live_status = text.to_string();
+            }
+            set_text_id(hwnd, IDC_STATUS_BANNER, text);
+        } else {
+            ACTIVE_SETTINGS_HWND.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Swap the live microphone level atomic handle after a pipeline restart while Settings is open.
+///
+/// # Safety
+/// Must be called from the UI thread that owns the Settings window.
+pub unsafe fn update_mic_level_handle(mic_level: Arc<AtomicU32>) {
+    let raw = ACTIVE_SETTINGS_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+            if let Some(st) = ptr.as_mut() {
+                st.mic_level = mic_level;
+            }
+        }
     }
 }
 
@@ -595,39 +690,7 @@ pub fn open_or_focus(
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
 
-        let font_face = preferred_ui_font_face();
-        let font_ui = CreateFontW(
-            -s(13),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
-            font_face,
-        );
-        let font_bold = CreateFontW(
-            -s(13),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
-            font_face,
-        );
+        let (font_ui, font_bold) = create_ui_fonts(dpi);
 
         let icon = util::create_tray_icon(TrayIconState::Active);
         if !icon.is_invalid() {
@@ -686,12 +749,19 @@ pub fn open_or_focus(
             mic_vol_values.push(current.mic_volume);
             mic_vol_values.sort_unstable();
         }
+        let mut mic_gate_values = vec![-60, -50, -45, -40, -35, -30];
+        let clamped_gate = current.mic_noise_gate_db.clamp(-60, -20);
+        if !mic_gate_values.contains(&clamped_gate) {
+            mic_gate_values.push(clamped_gate);
+            mic_gate_values.sort_unstable();
+        }
 
         let dark = util::effective_dark_mode(current.theme);
         let lang = current.language;
         util::apply_window_theme(hwnd, current.theme);
 
         let mut state = Box::new(SettingsState {
+            owner,
             hotkey_mods: current.hotkey_mods,
             hotkey_vk: current.hotkey_vk,
             capturing_hotkey: false,
@@ -703,6 +773,8 @@ pub fn open_or_focus(
             active_tab: 0,
             lang,
             checking_updates: false,
+            installing_update: false,
+            update_available_sha: None,
             on_apply,
             dpi,
             replay_values,
@@ -715,6 +787,8 @@ pub fn open_or_focus(
             output_devices,
             input_devices,
             mic_vol_values,
+            mic_gate_values,
+            selected_gate_db: clamped_gate,
             font_ui,
             font_bold,
             icon,
@@ -837,33 +911,40 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         create_static(hwnd, hinst, "", pad_x, y, content_w, 34, IDC_RAM_EST, font_bold, s);
 
         // =========================================================================
-        // TAB 1: AUDIO (with live 20 Hz VU meter)
+        // TAB 1: AUDIO (with Noise Gate, 80 Hz HPF, and live 20 Hz VU meter)
         // =========================================================================
-        let mut ay = 98;
+        let mut ay = 96;
 
         create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_SYS_AUDIO, font_bold, s);
-        ay += 28;
+        ay += 26;
 
         create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_SYS_DEVICE, font_ui, s);
         create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_SYS_DEVICE, font_ui, s);
-        ay += 38;
+        ay += 34;
 
         create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_MIC_AUDIO, font_bold, s);
-        ay += 28;
+        ay += 26;
 
         create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_MIC_DEVICE, font_ui, s);
         create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_MIC_DEVICE, font_ui, s);
-        ay += 30;
+        ay += 28;
 
         create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_MIC_VOL, font_ui, s);
         create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_MIC_VOL, font_ui, s);
-        ay += 32;
+        ay += 28;
+
+        create_static(hwnd, hinst, "", pad_x, ay + 3, label_w, 20, IDC_LBL_MIC_GATE, font_ui, s);
+        create_combo(hwnd, hinst, ctrl_x, ay, ctrl_w, combo_drop_h, IDC_MIC_GATE, font_ui, s);
+        ay += 30;
+
+        create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_MIC_HIGHPASS, font_ui, s);
+        ay += 26;
 
         create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_MIC_MUTED, font_ui, s);
         ay += 26;
 
         create_checkbox(hwnd, hinst, "", pad_x, ay, content_w, 22, IDC_SEPARATE_TRACKS, font_ui, s);
-        ay += 38;
+        ay += 36;
 
         create_static(hwnd, hinst, "", pad_x, ay, content_w, 20, IDC_LBL_VU_METER, font_bold, s);
         ay += 24;
@@ -884,7 +965,7 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
         );
         ay += 30;
 
-        create_static(hwnd, hinst, "", pad_x, ay, content_w, 34, IDC_VU_HINT, font_ui, s);
+        create_static(hwnd, hinst, "", pad_x, ay, content_w, 36, IDC_VU_HINT, font_ui, s);
 
         // =========================================================================
         // TAB 2: CLIPS
@@ -986,7 +1067,7 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
             "",
             pad_x,
             sy,
-            210,
+            190,
             28,
             IDC_CHECK_UPDATES,
             BS_PUSHBUTTON,
@@ -997,13 +1078,26 @@ unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE, st: &mut SettingsState, d
             hwnd,
             hinst,
             "",
-            pad_x + 220,
+            pad_x + 198,
             sy,
-            150,
+            134,
             28,
             IDC_OPEN_LOG,
             BS_PUSHBUTTON,
             font_ui,
+            s,
+        );
+        create_button(
+            hwnd,
+            hinst,
+            "",
+            pad_x + 340,
+            sy,
+            184,
+            28,
+            IDC_INSTALL_UPDATE,
+            BS_PUSHBUTTON,
+            font_bold,
             s,
         );
         sy += 36;
@@ -1141,6 +1235,16 @@ unsafe fn populate_localized_strings(
             if fr { "Périphérique d'entrée" } else { "Input device" },
         );
         set_text_id(hwnd, IDC_LBL_MIC_VOL, if fr { "Volume micro" } else { "Mic volume" });
+        set_text_id(hwnd, IDC_LBL_MIC_GATE, "Noise Gate");
+        set_text_id(
+            hwnd,
+            IDC_MIC_HIGHPASS,
+            if fr {
+                "Filtre passe-haut 80 Hz (coupe grondements)"
+            } else {
+                "80 Hz high-pass filter (cuts desk/fan rumble)"
+            },
+        );
         set_text_id(
             hwnd,
             IDC_MIC_MUTED,
@@ -1164,9 +1268,9 @@ unsafe fn populate_localized_strings(
             hwnd,
             IDC_VU_HINT,
             if fr {
-                "Affiche le niveau micro capturé en direct lorsque le replay buffer est actif."
+                "Affiche le niveau micro capturé en direct (ligne verticale = seuil du Noise Gate)."
             } else {
-                "Shows real-time captured microphone level while the replay buffer is active."
+                "Shows live captured microphone level (vertical marker = Noise Gate threshold)."
             },
         );
 
@@ -1267,6 +1371,17 @@ unsafe fn populate_localized_strings(
                 "Check for updates"
             },
         );
+        set_text_id(
+            hwnd,
+            IDC_INSTALL_UPDATE,
+            if st.installing_update {
+                if fr { "Téléchargement..." } else { "Downloading..." }
+            } else if fr {
+                "Installer la mise à jour"
+            } else {
+                "Install update"
+            },
+        );
         set_text_id(hwnd, IDC_OPEN_LOG, if fr { "Ouvrir les logs" } else { "Open logs" });
 
         // Bottom bar
@@ -1280,21 +1395,25 @@ unsafe fn populate_localized_strings(
 
         // Rebuild localized ComboBoxes (preserving selection when switching language live)
         rebuild_combo(hwnd, IDC_MONITOR, preserve_sel, |cb| {
-            if st.monitors.is_empty() {
+            combo_add(
+                cb,
+                if fr {
+                    "Moniteur principal (Auto)"
+                } else {
+                    "Primary monitor (Auto)"
+                },
+            );
+            for m in &st.monitors {
+                let tag = if m.primary {
+                    if fr { " (Principal)" } else { " (Primary)" }
+                } else {
+                    ""
+                };
+                let prefix = if fr { "Moniteur" } else { "Monitor" };
                 combo_add(
                     cb,
-                    if fr { "Moniteur 1 (Principal)" } else { "Monitor 1 (Primary)" },
+                    &format!("{prefix} {}: {}x{}{tag}", m.index + 1, m.width, m.height),
                 );
-            } else {
-                for m in &st.monitors {
-                    let tag = if m.primary {
-                        if fr { " (Principal)" } else { " (Primary)" }
-                    } else {
-                        ""
-                    };
-                    let prefix = if fr { "Moniteur" } else { "Monitor" };
-                    combo_add(cb, &format!("{prefix} {}: {}x{}{tag}", m.index + 1, m.width, m.height));
-                }
             }
         });
 
@@ -1395,6 +1514,17 @@ unsafe fn populate_localized_strings(
             }
         });
 
+        rebuild_combo(hwnd, IDC_MIC_GATE, preserve_sel, |cb| {
+            for &db in &st.mic_gate_values {
+                let label = if db <= -60 {
+                    if fr { "Désactivé".to_string() } else { "Off".to_string() }
+                } else {
+                    format!("{db} dB")
+                };
+                combo_add(cb, &label);
+            }
+        });
+
         rebuild_combo(hwnd, IDC_REPLAY_LEN, preserve_sel, |cb| {
             for &secs in &st.replay_values {
                 let label = match secs {
@@ -1463,6 +1593,12 @@ unsafe fn switch_tab(hwnd: HWND, st: &mut SettingsState, tab: usize) {
         for (idx, ids) in groups.iter().enumerate() {
             let cmd = if idx == st.active_tab { SW_SHOW } else { SW_HIDE };
             for &id in *ids {
+                if id == IDC_INSTALL_UPDATE && st.update_available_sha.is_none() {
+                    if let Ok(ctrl) = GetDlgItem(Some(hwnd), id) {
+                        let _ = ShowWindow(ctrl, SW_HIDE);
+                    }
+                    continue;
+                }
                 if let Ok(ctrl) = GetDlgItem(Some(hwnd), id) {
                     let _ = ShowWindow(ctrl, cmd);
                 }
@@ -1503,11 +1639,15 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
             .unwrap_or(0);
         combo_set_sel_id(hwnd, IDC_REPLAY_LEN, len_sel);
 
-        let mon_sel = st
-            .monitors
-            .iter()
-            .position(|m| m.index as u32 == cfg.monitor)
-            .unwrap_or(0);
+        let mon_sel = if cfg.follow_primary {
+            0
+        } else {
+            st.monitors
+                .iter()
+                .position(|m| m.index as u32 == cfg.monitor)
+                .map(|pos| pos + 1)
+                .unwrap_or(0)
+        };
         combo_set_sel_id(hwnd, IDC_MONITOR, mon_sel);
 
         let res_sel = st
@@ -1622,6 +1762,16 @@ unsafe fn apply_config_to_controls(hwnd: HWND, st: &mut SettingsState, cfg: &Con
             .unwrap_or(0);
         combo_set_sel_id(hwnd, IDC_MIC_VOL, vol_sel);
 
+        let clamped_gate = cfg.mic_noise_gate_db.clamp(-60, -20);
+        let gate_sel = st
+            .mic_gate_values
+            .iter()
+            .position(|&v| v == clamped_gate)
+            .unwrap_or(0);
+        combo_set_sel_id(hwnd, IDC_MIC_GATE, gate_sel);
+        st.selected_gate_db = st.mic_gate_values.get(gate_sel).copied().unwrap_or(-60);
+
+        set_check_id(hwnd, IDC_MIC_HIGHPASS, cfg.mic_highpass);
         set_check_id(hwnd, IDC_MIC_MUTED, cfg.mic_muted);
         set_check_id(hwnd, IDC_SEPARATE_TRACKS, cfg.separate_audio_tracks);
 
@@ -1824,12 +1974,82 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(0);
                 }
             }
+            WM_DPICHANGED => {
+                let suggested = *(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Some(st) = ptr.as_mut() {
+                    let new_dpi = ((wparam.0 & 0xFFFF) as i32).max(96);
+                    let old_dpi = st.dpi.max(96);
+                    if new_dpi != old_dpi {
+                        let (new_ui, new_bold) = create_ui_fonts(new_dpi);
+                        let old_ui = st.font_ui;
+                        let old_bold = st.font_bold;
+                        st.font_ui = new_ui;
+                        st.font_bold = new_bold;
+                        st.dpi = new_dpi;
+
+                        let all_groups: [&[i32]; 7] = [
+                            &[IDC_STATUS_BANNER],
+                            &TAB_BUTTON_IDS,
+                            TAB_VIDEO_IDS,
+                            TAB_AUDIO_IDS,
+                            TAB_CLIPS_IDS,
+                            TAB_SYSTEM_IDS,
+                            &[IDC_RESET_DEFAULTS, IDC_CANCEL, IDC_SAVE],
+                        ];
+                        for group in all_groups {
+                            rescale_children_for_dpi(
+                                hwnd,
+                                old_dpi,
+                                new_dpi,
+                                group,
+                                BOLD_CTRL_IDS,
+                                COMBO_IDS,
+                                new_ui,
+                                new_bold,
+                            );
+                        }
+                        if !old_ui.is_invalid() {
+                            let _ = DeleteObject(HGDIOBJ(old_ui.0));
+                        }
+                        if !old_bold.is_invalid() {
+                            let _ = DeleteObject(HGDIOBJ(old_bold.0));
+                        }
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+                return LRESULT(0);
+            }
             WM_SETTINGS_UPDATE_RESULT => {
                 let res_ptr = lparam.0 as *mut UpdateCheckResult;
                 if !res_ptr.is_null() {
                     let outcome = Box::from_raw(res_ptr);
                     if let Some(st) = ptr.as_mut() {
                         handle_settings_update_result(hwnd, st, *outcome);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_SETTINGS_UPDATE_DOWNLOAD_DONE => {
+                let res_ptr = lparam.0 as *mut Result<PathBuf, String>;
+                if !res_ptr.is_null() {
+                    let outcome = Box::from_raw(res_ptr);
+                    if let Some(st) = ptr.as_mut() {
+                        handle_settings_update_download_done(hwnd, st, *outcome);
                     }
                 }
                 return LRESULT(0);
@@ -1894,6 +2114,17 @@ unsafe extern "system" fn settings_wnd_proc(
                             update_ram_estimate(hwnd, st);
                             return LRESULT(0);
                         }
+                        (IDC_MIC_GATE, CBN_SELCHANGE) => {
+                            if let Some(&db) =
+                                st.mic_gate_values.get(combo_get_sel(hwnd, IDC_MIC_GATE))
+                            {
+                                st.selected_gate_db = db;
+                            }
+                            if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
+                                let _ = InvalidateRect(Some(vu), None, false);
+                            }
+                            return LRESULT(0);
+                        }
                         (IDC_REPLAY_LEN, CBN_SELCHANGE)
                         | (IDC_BITRATE, CBN_SELCHANGE)
                         | (IDC_GOP, CBN_SELCHANGE) => {
@@ -1913,6 +2144,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         (IDC_CHECK_UPDATES, BN_CLICKED) => {
                             start_settings_update_check(hwnd, st);
+                            return LRESULT(0);
+                        }
+                        (IDC_INSTALL_UPDATE, BN_CLICKED) => {
+                            start_settings_update_download(hwnd, st);
                             return LRESULT(0);
                         }
                         (IDC_OPEN_LOG, BN_CLICKED) => {
@@ -2082,6 +2317,26 @@ unsafe extern "system" fn vu_meter_wnd_proc(
                             }
                         }
 
+                        // Draw crisp 2 px vertical threshold marker when Noise Gate is active.
+                        // `audio::compute_mic_vu_level` maps linear RMS `r` via `db = 20 * log10(r)`
+                        // onto `[-54 dB .. 0 dB] -> [0.0 .. 1.0]`.
+                        if st.selected_gate_db > -60 && inner_w > 2 {
+                            const VU_MIN_DB: f32 = -54.0;
+                            let rms_thresh = 10.0f32.powf(st.selected_gate_db as f32 / 20.0);
+                            let db = 20.0 * rms_thresh.log10();
+                            let norm = ((db - VU_MIN_DB) / (-VU_MIN_DB)).clamp(0.0, 1.0);
+                            let marker_w = 2;
+                            let x = rc.left + pad + ((inner_w as f32) * norm).round() as i32;
+                            let x_clamped = x.clamp(rc.left + pad, rc.right - pad - marker_w);
+                            let marker_rc = RECT {
+                                left: x_clamped,
+                                top: rc.top + 1,
+                                right: x_clamped + marker_w,
+                                bottom: (rc.bottom - 1).max(rc.top + 1),
+                            };
+                            FillRect(hdc, &marker_rc, st.colors.vu_gate_brush);
+                        }
+
                         FrameRect(hdc, &rc, st.colors.vu_border_brush);
                     }
                 }
@@ -2177,6 +2432,10 @@ unsafe fn handle_settings_update_result(
         );
         match outcome {
             UpdateCheckResult::UpToDate { current_sha } => {
+                st.update_available_sha = None;
+                if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
+                    let _ = ShowWindow(btn, SW_HIDE);
+                }
                 let msg = if fr {
                     format!("✓ Vous êtes à jour ({current_sha}).")
                 } else {
@@ -2184,20 +2443,169 @@ unsafe fn handle_settings_update_result(
                 };
                 set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
             }
-            UpdateCheckResult::UpdateAvailable { latest_sha, url } => {
+            UpdateCheckResult::UpdateAvailable { latest_sha, url: _ } => {
+                st.update_available_sha = Some(latest_sha.clone());
+                if st.active_tab == 3
+                    && let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE)
+                {
+                    let _ = EnableWindow(btn, true);
+                    let _ = ShowWindow(btn, SW_SHOW);
+                }
+                set_text_id(
+                    hwnd,
+                    IDC_INSTALL_UPDATE,
+                    if fr { "Installer la mise à jour" } else { "Install update" },
+                );
                 let msg = if fr {
-                    format!("Nouvelle version disponible ({latest_sha}) — page GitHub ouverte.")
+                    format!(
+                        "Nouvelle version ({latest_sha}) disponible — cliquez sur « Installer la mise à jour »."
+                    )
                 } else {
-                    format!("Update available ({latest_sha}) — opened GitHub release page.")
+                    format!(
+                        "Update ({latest_sha}) available — click \"Install update\" to install and restart."
+                    )
                 };
                 set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
-                util::open_url(&url);
             }
             UpdateCheckResult::Error(err) => {
                 let msg = if fr {
                     format!("Erreur lors de la vérification : {err}")
                 } else {
                     format!("Update check failed: {err}")
+                };
+                set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+            }
+        }
+    }
+}
+
+unsafe fn start_settings_update_download(hwnd: HWND, st: &mut SettingsState) {
+    if st.installing_update {
+        return;
+    }
+    st.installing_update = true;
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
+            let _ = EnableWindow(btn, false);
+        }
+        if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+            let _ = EnableWindow(btn, false);
+        }
+        set_text_id(
+            hwnd,
+            IDC_INSTALL_UPDATE,
+            if fr { "Téléchargement..." } else { "Downloading..." },
+        );
+        set_text_id(
+            hwnd,
+            IDC_UPDATE_STATUS,
+            if fr {
+                "Téléchargement de altf10.exe depuis GitHub Releases..."
+            } else {
+                "Downloading altf10.exe from GitHub Releases..."
+            },
+        );
+    }
+
+    let hwnd_raw = hwnd.0 as usize;
+    let res = thread::Builder::new()
+        .name("altf10-settings-dl".to_string())
+        .spawn(move || {
+            let outcome = util::download_update_binary();
+            let target = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(Some(target)).as_bool() {
+                    let raw = Box::into_raw(Box::new(outcome));
+                    if PostMessageW(
+                        Some(target),
+                        WM_SETTINGS_UPDATE_DOWNLOAD_DONE,
+                        WPARAM(0),
+                        LPARAM(raw as isize),
+                    )
+                    .is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+        });
+
+    if res.is_err() {
+        st.installing_update = false;
+        unsafe {
+            if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
+                let _ = EnableWindow(btn, true);
+            }
+            if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+                let _ = EnableWindow(btn, true);
+            }
+            set_text_id(
+                hwnd,
+                IDC_INSTALL_UPDATE,
+                if fr { "Installer la mise à jour" } else { "Install update" },
+            );
+        }
+    }
+}
+
+unsafe fn handle_settings_update_download_done(
+    hwnd: HWND,
+    st: &mut SettingsState,
+    outcome: Result<PathBuf, String>,
+) {
+    st.installing_update = false;
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        match outcome {
+            Ok(new_exe) => match util::launch_self_update_script(&new_exe) {
+                Ok(()) => {
+                    crate::log_info!("Self-update ready from Settings; posting clean quit");
+                    let owner = st.owner;
+                    let _ = PostMessageW(
+                        Some(owner),
+                        crate::app::WM_SELF_UPDATE_QUIT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(err) => {
+                    if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
+                        let _ = EnableWindow(btn, true);
+                    }
+                    if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+                        let _ = EnableWindow(btn, true);
+                    }
+                    set_text_id(
+                        hwnd,
+                        IDC_INSTALL_UPDATE,
+                        if fr { "Installer la mise à jour" } else { "Install update" },
+                    );
+                    let msg = if fr {
+                        format!("Échec de l'installation : {err}")
+                    } else {
+                        format!("Install failed: {err}")
+                    };
+                    set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+                }
+            },
+            Err(err) => {
+                if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
+                    let _ = EnableWindow(btn, true);
+                }
+                if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
+                    let _ = EnableWindow(btn, true);
+                }
+                set_text_id(
+                    hwnd,
+                    IDC_INSTALL_UPDATE,
+                    if fr { "Installer la mise à jour" } else { "Install update" },
+                );
+                let msg = if fr {
+                    format!("Échec du téléchargement : {err}")
+                } else {
+                    format!("Download failed: {err}")
                 };
                 set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
             }
@@ -2319,11 +2727,20 @@ unsafe fn sync_audio_enabled(hwnd: HWND) {
         if let Ok(h) = GetDlgItem(Some(hwnd), IDC_MIC_VOL) {
             let _ = EnableWindow(h, mic_on);
         }
+        if let Ok(h) = GetDlgItem(Some(hwnd), IDC_MIC_GATE) {
+            let _ = EnableWindow(h, mic_on);
+        }
+        if let Ok(h) = GetDlgItem(Some(hwnd), IDC_MIC_HIGHPASS) {
+            let _ = EnableWindow(h, mic_on);
+        }
         if let Ok(h) = GetDlgItem(Some(hwnd), IDC_MIC_MUTED) {
             let _ = EnableWindow(h, mic_on);
         }
         if let Ok(h) = GetDlgItem(Some(hwnd), IDC_SEPARATE_TRACKS) {
             let _ = EnableWindow(h, sys_on || mic_on);
+        }
+        if let Ok(vu) = GetDlgItem(Some(hwnd), IDC_VU_METER) {
+            let _ = InvalidateRect(Some(vu), None, false);
         }
     }
 }
@@ -2391,9 +2808,14 @@ unsafe fn collect_config(hwnd: HWND, st: &SettingsState) -> Config {
             cfg.replay_seconds = secs;
         }
         let mon_idx = combo_get_sel(hwnd, IDC_MONITOR);
-        if let Some(m) = st.monitors.get(mon_idx) {
+        if mon_idx == 0 {
+            cfg.follow_primary = true;
+            cfg.monitor = 0;
+        } else if let Some(m) = st.monitors.get(mon_idx - 1) {
+            cfg.follow_primary = false;
             cfg.monitor = m.index as u32;
         } else {
+            cfg.follow_primary = true;
             cfg.monitor = 0;
         }
         if let Some(&res) = st.res_values.get(combo_get_sel(hwnd, IDC_RESOLUTION)) {
@@ -2465,6 +2887,10 @@ unsafe fn collect_config(hwnd: HWND, st: &SettingsState) -> Config {
         if let Some(&vol) = st.mic_vol_values.get(combo_get_sel(hwnd, IDC_MIC_VOL)) {
             cfg.mic_volume = vol;
         }
+        if let Some(&gate_db) = st.mic_gate_values.get(combo_get_sel(hwnd, IDC_MIC_GATE)) {
+            cfg.mic_noise_gate_db = gate_db;
+        }
+        cfg.mic_highpass = get_check(hwnd, IDC_MIC_HIGHPASS);
         cfg.mic_muted = get_check(hwnd, IDC_MIC_MUTED);
         cfg.separate_audio_tracks = get_check(hwnd, IDC_SEPARATE_TRACKS);
 
@@ -2587,7 +3013,7 @@ unsafe fn create_static(
     unsafe {
         let txt = util::wide(text);
         let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX);
-        if id == IDC_STATUS_BANNER {
+        if id == IDC_STATUS_BANNER || id == IDC_TRIM_FILENAME {
             style |= WINDOW_STYLE(SS_ENDELLIPSIS);
         }
         let h = CreateWindowExW(
@@ -2822,6 +3248,910 @@ unsafe fn get_edit_text(parent: HWND, id: i32) -> String {
             String::new()
         } else {
             String::from_utf16_lossy(&buf[..len as usize])
+        }
+    }
+}
+
+unsafe fn create_ui_fonts(dpi: i32) -> (HFONT, HFONT) {
+    let s = |px: i32| -> i32 { (px * dpi + 48) / 96 };
+    let font_face = preferred_ui_font_face();
+    unsafe {
+        let font_ui = CreateFontW(
+            -s(13),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
+            font_face,
+        );
+        let font_bold = CreateFontW(
+            -s(13),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
+            font_face,
+        );
+        (font_ui, font_bold)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn rescale_children_for_dpi(
+    parent: HWND,
+    old_dpi: i32,
+    new_dpi: i32,
+    ids: &[i32],
+    bold_ids: &[i32],
+    combo_ids: &[i32],
+    font_ui: HFONT,
+    font_bold: HFONT,
+) {
+    let rescale = |v: i32| -> i32 { (v * new_dpi + old_dpi / 2) / old_dpi };
+    let combo_drop_h = (220 * new_dpi + 48) / 96;
+    unsafe {
+        for &id in ids {
+            let Ok(ctrl) = GetDlgItem(Some(parent), id) else {
+                continue;
+            };
+            let mut wr = RECT::default();
+            if GetWindowRect(ctrl, &mut wr).is_ok() {
+                let mut tl = POINT {
+                    x: wr.left,
+                    y: wr.top,
+                };
+                let mut br = POINT {
+                    x: wr.right,
+                    y: wr.bottom,
+                };
+                let _ = ScreenToClient(parent, &mut tl);
+                let _ = ScreenToClient(parent, &mut br);
+                let x = rescale(tl.x);
+                let y = rescale(tl.y);
+                let w = rescale(br.x - tl.x).max(1);
+                let h = if combo_ids.contains(&id) {
+                    combo_drop_h
+                } else {
+                    rescale(br.y - tl.y).max(1)
+                };
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let font = if bold_ids.contains(&id) {
+                font_bold
+            } else {
+                font_ui
+            };
+            set_ctrl_font(ctrl, font);
+        }
+    }
+}
+
+// =============================================================================
+// On-demand Lossless Trim Mini-Window (`U4`) — 0 MB RAM when closed
+// =============================================================================
+
+const TRIM_CLASS: PCWSTR = w!("altf10.TrimWindow");
+const TRIM_W: i32 = 460;
+const TRIM_H: i32 = 312;
+
+const IDC_TRIM_FILENAME: i32 = 3001;
+const IDC_TRIM_META: i32 = 3002;
+const IDC_TRIM_LBL_START: i32 = 3003;
+const IDC_TRIM_START: i32 = 3004;
+const IDC_TRIM_LBL_END: i32 = 3005;
+const IDC_TRIM_END: i32 = 3006;
+const IDC_TRIM_PRESET_15: i32 = 3007;
+const IDC_TRIM_PRESET_30: i32 = 3008;
+const IDC_TRIM_PRESET_60: i32 = 3009;
+const IDC_TRIM_ESTIMATE: i32 = 3010;
+const IDC_TRIM_CLIPBOARD: i32 = 3011;
+const IDC_TRIM_STATUS: i32 = 3012;
+const IDC_TRIM_REVEAL: i32 = 3013;
+const IDC_TRIM_CANCEL: i32 = 3014;
+const IDC_TRIM_EXPORT: i32 = 3015;
+
+const TRIM_ALL_IDS: &[i32] = &[
+    IDC_TRIM_FILENAME,
+    IDC_TRIM_META,
+    IDC_TRIM_LBL_START,
+    IDC_TRIM_START,
+    IDC_TRIM_LBL_END,
+    IDC_TRIM_END,
+    IDC_TRIM_PRESET_15,
+    IDC_TRIM_PRESET_30,
+    IDC_TRIM_PRESET_60,
+    IDC_TRIM_ESTIMATE,
+    IDC_TRIM_CLIPBOARD,
+    IDC_TRIM_STATUS,
+    IDC_TRIM_REVEAL,
+    IDC_TRIM_CANCEL,
+    IDC_TRIM_EXPORT,
+];
+
+const TRIM_BOLD_IDS: &[i32] = &[IDC_TRIM_FILENAME, IDC_TRIM_ESTIMATE, IDC_TRIM_EXPORT];
+
+const TRIM_EXPLORER_IDS: &[i32] = &[
+    IDC_TRIM_START,
+    IDC_TRIM_END,
+    IDC_TRIM_PRESET_15,
+    IDC_TRIM_PRESET_30,
+    IDC_TRIM_PRESET_60,
+    IDC_TRIM_CLIPBOARD,
+    IDC_TRIM_REVEAL,
+    IDC_TRIM_CANCEL,
+    IDC_TRIM_EXPORT,
+];
+
+static ACTIVE_TRIM_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRIM_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+
+struct TrimState {
+    clip_path: PathBuf,
+    info: Mp4Info,
+    lang: LanguagePref,
+    dpi: i32,
+    last_exported: Option<PathBuf>,
+    font_ui: HFONT,
+    font_bold: HFONT,
+    icon: HICON,
+    colors: ThemeColors,
+}
+
+impl Drop for TrimState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font_ui.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.font_ui.0));
+            }
+            if !self.font_bold.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.font_bold.0));
+            }
+            if !self.icon.is_invalid() {
+                let _ = DestroyIcon(self.icon);
+            }
+        }
+    }
+}
+
+/// Open the on-demand Lossless Trim mini-window for `clip_path`.
+/// Single-instance; all GDI handles and state are freed immediately in `WM_NCDESTROY` (0 MB RAM when closed).
+///
+/// # Safety
+/// Must be called from the UI thread with a valid `owner` `HWND`.
+pub unsafe fn open_trim_dialog(
+    owner: HWND,
+    clip_path: PathBuf,
+    theme: ThemePref,
+    language: LanguagePref,
+    default_copy_clipboard: bool,
+) {
+    let fr = language == LanguagePref::Fr;
+
+    unsafe {
+        let existing = ACTIVE_TRIM_HWND.load(Ordering::Relaxed);
+        if existing != 0 {
+            let hwnd = HWND(existing as *mut c_void);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrimState;
+                if let Some(st) = ptr.as_ref()
+                    && st.clip_path == clip_path
+                {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return;
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            ACTIVE_TRIM_HWND.store(0, Ordering::Relaxed);
+        }
+
+        let info = match trim::probe_mp4(&clip_path) {
+            Ok(info) => info,
+            Err(e) => {
+                let title = if fr {
+                    util::wide("Découpe impossible")
+                } else {
+                    util::wide("Cannot trim clip")
+                };
+                let body = if fr {
+                    util::wide(&format!("Impossible d'ouvrir le clip pour la découpe :\n{e}"))
+                } else {
+                    util::wide(&format!("Could not inspect clip for trimming:\n{e}"))
+                };
+                MessageBoxW(
+                    Some(owner),
+                    PCWSTR(body.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+        };
+
+        let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        TRIM_CLASS_REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(trim_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: TRIM_CLASS,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        });
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        let ex_style = WINDOW_EX_STYLE(0);
+        let title_w = if fr {
+            w!("altf10 — Découper le clip")
+        } else {
+            w!("altf10 — Trim clip")
+        };
+
+        let Ok(hwnd) = CreateWindowExW(
+            ex_style,
+            TRIM_CLASS,
+            title_w,
+            style,
+            0,
+            0,
+            TRIM_W,
+            TRIM_H,
+            Some(owner),
+            None,
+            Some(hinstance),
+            None,
+        ) else {
+            return;
+        };
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let s = |px: i32| -> i32 { (px * dpi + 48) / 96 };
+
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: s(TRIM_W),
+            bottom: s(TRIM_H),
+        };
+        let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi as u32);
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let screen_w = GetSystemMetricsForDpi(SM_CXSCREEN, dpi as u32);
+        let screen_h = GetSystemMetricsForDpi(SM_CYSCREEN, dpi as u32);
+        let pos_x = ((screen_w - win_w) / 2).max(0);
+        let pos_y = ((screen_h - win_h) / 2).max(0);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        let (font_ui, font_bold) = create_ui_fonts(dpi);
+        let icon = util::create_tray_icon(TrayIconState::Active);
+        if !icon.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(0)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(1)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+
+        let dark = util::effective_dark_mode(theme);
+        util::apply_window_theme(hwnd, theme);
+
+        let pad_x = 18;
+        let content_w = TRIM_W - pad_x * 2; // 424 px
+        let fname = clip_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clip.mp4")
+            .to_string();
+        let meta_text = format!(
+            "{}x{} • {} ({:.1} s) • {}",
+            info.video_width,
+            info.video_height,
+            format_mmss_tenths(info.duration_secs),
+            info.duration_secs,
+            format_bytes_human(info.file_size_bytes, fr),
+        );
+
+        create_static(
+            hwnd,
+            hinstance,
+            &fname,
+            pad_x,
+            14,
+            content_w,
+            20,
+            IDC_TRIM_FILENAME,
+            font_bold,
+            s,
+        );
+        create_static(
+            hwnd,
+            hinstance,
+            &meta_text,
+            pad_x,
+            36,
+            content_w,
+            20,
+            IDC_TRIM_META,
+            font_ui,
+            s,
+        );
+
+        let start_str = "0.0".to_string();
+        let end_str = format!("{:.1}", info.duration_secs);
+
+        create_static(
+            hwnd,
+            hinstance,
+            if fr { "Début (s)" } else { "Start (s)" },
+            pad_x,
+            71,
+            76,
+            20,
+            IDC_TRIM_LBL_START,
+            font_ui,
+            s,
+        );
+        create_edit(
+            hwnd,
+            hinstance,
+            &start_str,
+            pad_x + 80,
+            68,
+            106,
+            24,
+            IDC_TRIM_START,
+            font_ui,
+            s,
+        );
+        create_static(
+            hwnd,
+            hinstance,
+            if fr { "Fin (s)" } else { "End (s)" },
+            pad_x + 212,
+            71,
+            64,
+            20,
+            IDC_TRIM_LBL_END,
+            font_ui,
+            s,
+        );
+        create_edit(
+            hwnd,
+            hinstance,
+            &end_str,
+            pad_x + 280,
+            68,
+            106,
+            24,
+            IDC_TRIM_END,
+            font_ui,
+            s,
+        );
+
+        create_button(
+            hwnd,
+            hinstance,
+            if fr { "15 dernières s" } else { "Last 15s" },
+            pad_x,
+            104,
+            134,
+            25,
+            IDC_TRIM_PRESET_15,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+        create_button(
+            hwnd,
+            hinstance,
+            if fr { "30 dernières s" } else { "Last 30s" },
+            pad_x + 142,
+            104,
+            134,
+            25,
+            IDC_TRIM_PRESET_30,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+        create_button(
+            hwnd,
+            hinstance,
+            if fr { "60 dernières s" } else { "Last 60s" },
+            pad_x + 284,
+            104,
+            140,
+            25,
+            IDC_TRIM_PRESET_60,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+
+        create_static(
+            hwnd,
+            hinstance,
+            "",
+            pad_x,
+            140,
+            content_w,
+            20,
+            IDC_TRIM_ESTIMATE,
+            font_bold,
+            s,
+        );
+
+        create_checkbox(
+            hwnd,
+            hinstance,
+            if fr {
+                "Copier dans le presse-papiers (Ctrl+V)"
+            } else {
+                "Copy to clipboard (Ctrl+V)"
+            },
+            pad_x,
+            168,
+            content_w,
+            22,
+            IDC_TRIM_CLIPBOARD,
+            font_ui,
+            s,
+        );
+        set_check_id(hwnd, IDC_TRIM_CLIPBOARD, default_copy_clipboard);
+
+        create_static(
+            hwnd,
+            hinstance,
+            if fr {
+                "Découpe instantanée sans ré-encodage (alignée sur l'image clé précédente)."
+            } else {
+                "Instant lossless trim (snaps start to the preceding keyframe)."
+            },
+            pad_x,
+            200,
+            content_w,
+            42,
+            IDC_TRIM_STATUS,
+            font_ui,
+            s,
+        );
+
+        let bar_y = 266;
+        let reveal_btn = create_button(
+            hwnd,
+            hinstance,
+            if fr { "Afficher le fichier" } else { "Show file" },
+            pad_x,
+            bar_y,
+            154,
+            30,
+            IDC_TRIM_REVEAL,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+        let _ = ShowWindow(reveal_btn, SW_HIDE);
+
+        create_button(
+            hwnd,
+            hinstance,
+            if fr { "Annuler" } else { "Cancel" },
+            TRIM_W - pad_x - 102 - 8 - 94,
+            bar_y,
+            94,
+            30,
+            IDC_TRIM_CANCEL,
+            BS_PUSHBUTTON,
+            font_ui,
+            s,
+        );
+        create_button(
+            hwnd,
+            hinstance,
+            if fr { "Exporter" } else { "Export" },
+            TRIM_W - pad_x - 102,
+            bar_y,
+            102,
+            30,
+            IDC_TRIM_EXPORT,
+            BS_DEFPUSHBUTTON,
+            font_bold,
+            s,
+        );
+
+        for &id in TRIM_EXPLORER_IDS {
+            if let Ok(ctrl) = GetDlgItem(Some(hwnd), id) {
+                util::apply_control_theme(ctrl, dark, false);
+            }
+        }
+
+        let state = Box::new(TrimState {
+            clip_path,
+            info,
+            lang: language,
+            dpi,
+            last_exported: None,
+            font_ui,
+            font_bold,
+            icon,
+            colors: ThemeColors::new(dark),
+        });
+        let ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        ACTIVE_TRIM_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+
+        if let Some(st) = ptr.as_ref() {
+            update_trim_estimate(hwnd, st);
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn trim_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimState;
+
+        match msg {
+            WM_ERASEBKGND => {
+                if let Some(st) = ptr.as_ref() {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    FillRect(hdc, &rc, st.colors.bg_brush);
+
+                    let dpi = st.dpi;
+                    let s = |px: i32| -> i32 { (px * dpi + 48) / 96 };
+                    let div_rc = RECT {
+                        left: s(18),
+                        top: s(254),
+                        right: s(TRIM_W - 18),
+                        bottom: s(254) + 1,
+                    };
+                    FillRect(hdc, &div_rc, st.colors.divider_brush);
+                    return LRESULT(1);
+                }
+            }
+            WM_DPICHANGED => {
+                let suggested = *(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Some(st) = ptr.as_mut() {
+                    let new_dpi = ((wparam.0 & 0xFFFF) as i32).max(96);
+                    let old_dpi = st.dpi.max(96);
+                    if new_dpi != old_dpi {
+                        let (new_ui, new_bold) = create_ui_fonts(new_dpi);
+                        let old_ui = st.font_ui;
+                        let old_bold = st.font_bold;
+                        st.font_ui = new_ui;
+                        st.font_bold = new_bold;
+                        st.dpi = new_dpi;
+                        rescale_children_for_dpi(
+                            hwnd,
+                            old_dpi,
+                            new_dpi,
+                            TRIM_ALL_IDS,
+                            TRIM_BOLD_IDS,
+                            &[],
+                            new_ui,
+                            new_bold,
+                        );
+                        if !old_ui.is_invalid() {
+                            let _ = DeleteObject(HGDIOBJ(old_ui.0));
+                        }
+                        if !old_bold.is_invalid() {
+                            let _ = DeleteObject(HGDIOBJ(old_bold.0));
+                        }
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+                return LRESULT(0);
+            }
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                if let Some(st) = ptr.as_ref() {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let ctrl = HWND(lparam.0 as *mut c_void);
+                    let id = GetDlgCtrlID(ctrl);
+                    let color = match id {
+                        IDC_TRIM_ESTIMATE => st.colors.accent,
+                        IDC_TRIM_META | IDC_TRIM_STATUS => st.colors.muted,
+                        _ => st.colors.text,
+                    };
+                    SetTextColor(hdc, color);
+                    SetBkColor(hdc, st.colors.bg);
+                    SetBkMode(hdc, TRANSPARENT);
+                    return LRESULT(st.colors.bg_brush.0 as isize);
+                }
+            }
+            WM_CTLCOLOREDIT => {
+                if let Some(st) = ptr.as_ref() {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    SetTextColor(hdc, st.colors.text);
+                    SetBkColor(hdc, st.colors.input_bg);
+                    return LRESULT(st.colors.input_brush.0 as isize);
+                }
+            }
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if let Some(st) = ptr.as_mut() {
+                    match (id, code) {
+                        (IDC_TRIM_START, EN_CHANGE) | (IDC_TRIM_END, EN_CHANGE) => {
+                            update_trim_estimate(hwnd, st);
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_PRESET_15, BN_CLICKED) => {
+                            apply_trim_last_preset(hwnd, st, 15.0);
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_PRESET_30, BN_CLICKED) => {
+                            apply_trim_last_preset(hwnd, st, 30.0);
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_PRESET_60, BN_CLICKED) => {
+                            apply_trim_last_preset(hwnd, st, 60.0);
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_EXPORT, BN_CLICKED) => {
+                            perform_trim_export(hwnd, st);
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_REVEAL, BN_CLICKED) => {
+                            if let Some(ref exported) = st.last_exported {
+                                util::reveal_file_in_explorer(exported);
+                            }
+                            return LRESULT(0);
+                        }
+                        (IDC_TRIM_CANCEL, BN_CLICKED) => {
+                            let _ = DestroyWindow(hwnd);
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                ACTIVE_TRIM_HWND.store(0, Ordering::Relaxed);
+                if !ptr.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ptr));
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn parse_trim_seconds(raw: &str) -> Option<f64> {
+    let normalized = raw.trim().replace(',', ".");
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Some((m, s)) = normalized.split_once(':') {
+        let mins: f64 = m.trim().parse().ok()?;
+        let secs: f64 = s.trim().parse().ok()?;
+        if mins.is_finite() && secs.is_finite() && mins >= 0.0 && (0.0..60.0).contains(&secs) {
+            return Some(mins * 60.0 + secs);
+        }
+        return None;
+    }
+    let val: f64 = normalized.parse().ok()?;
+    if val.is_finite() { Some(val) } else { None }
+}
+
+fn format_mmss_tenths(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let mins = (clamped / 60.0).floor() as u32;
+    let rem = clamped - (mins as f64) * 60.0;
+    format!("{mins:02}:{rem:04.1}")
+}
+
+fn format_bytes_human(bytes: u64, fr: bool) -> String {
+    if bytes >= 1024 * 1024 {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        if fr {
+            format!("{mb:.1} Mo")
+        } else {
+            format!("{mb:.1} MB")
+        }
+    } else {
+        let kb = (bytes / 1024).max(1);
+        if fr {
+            format!("{kb} Ko")
+        } else {
+            format!("{kb} KB")
+        }
+    }
+}
+
+unsafe fn read_valid_trim_range(hwnd: HWND, info: &Mp4Info) -> Option<(f64, f64)> {
+    unsafe {
+        let start = parse_trim_seconds(&get_edit_text(hwnd, IDC_TRIM_START))?;
+        let end = parse_trim_seconds(&get_edit_text(hwnd, IDC_TRIM_END))?;
+        if start >= 0.0 && end > start && end <= info.duration_secs + 0.1 {
+            Some((start, end.min(info.duration_secs)))
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn apply_trim_last_preset(hwnd: HWND, st: &TrimState, last_secs: f64) {
+    let end = st.info.duration_secs;
+    let start = (end - last_secs).max(0.0);
+    unsafe {
+        set_text_id(hwnd, IDC_TRIM_START, &format!("{start:.1}"));
+        set_text_id(hwnd, IDC_TRIM_END, &format!("{end:.1}"));
+        update_trim_estimate(hwnd, st);
+    }
+}
+
+unsafe fn update_trim_estimate(hwnd: HWND, st: &TrimState) {
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        let text = match read_valid_trim_range(hwnd, &st.info) {
+            Some((start, end)) => {
+                let est = trim::estimate_trimmed_bytes(&st.info, start, end);
+                let dur = (end - start).max(0.0);
+                let size_str = format_bytes_human(est, fr);
+                if fr {
+                    format!("Taille estimée : ~{size_str} ({dur:.1} s — sans ré-encodage)")
+                } else {
+                    format!("Estimated size: ~{size_str} ({dur:.1} s — lossless)")
+                }
+            }
+            None => {
+                if fr {
+                    format!("Plage invalide (0.0 ≤ Début < Fin ≤ {:.1} s)", st.info.duration_secs)
+                } else {
+                    format!("Invalid range (0.0 ≤ Start < End ≤ {:.1} s)", st.info.duration_secs)
+                }
+            }
+        };
+        set_text_id(hwnd, IDC_TRIM_ESTIMATE, &text);
+    }
+}
+
+unsafe fn perform_trim_export(hwnd: HWND, st: &mut TrimState) {
+    let fr = st.lang == LanguagePref::Fr;
+    unsafe {
+        let Some((start, end)) = read_valid_trim_range(hwnd, &st.info) else {
+            let msg = if fr {
+                format!(
+                    "Plage invalide : vérifiez 0.0 ≤ Début < Fin ≤ {:.1} s.",
+                    st.info.duration_secs
+                )
+            } else {
+                format!(
+                    "Invalid range: ensure 0.0 ≤ Start < End ≤ {:.1} s.",
+                    st.info.duration_secs
+                )
+            };
+            set_text_id(hwnd, IDC_TRIM_STATUS, &msg);
+            return;
+        };
+
+        let out_path = trim::default_trim_output_path(&st.clip_path);
+        match trim::trim_mp4(&st.clip_path, &out_path, start, end) {
+            Ok(res) => {
+                let copied = if get_check(hwnd, IDC_TRIM_CLIPBOARD) {
+                    util::copy_file_to_clipboard(&res.output_path)
+                } else {
+                    false
+                };
+                let fname = res
+                    .output_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("clip_trim.mp4")
+                    .to_string();
+                let size_str = format_bytes_human(res.output_bytes, fr);
+                let copied_tag = if copied {
+                    if fr { " • Copié (Ctrl+V)" } else { " • Copied (Ctrl+V)" }
+                } else {
+                    ""
+                };
+                let msg = if fr {
+                    format!(
+                        "✓ Exporté : {fname}\nPlage réelle : {:.1}s – {:.1}s • {size_str}{copied_tag}",
+                        res.actual_start_secs, res.actual_end_secs
+                    )
+                } else {
+                    format!(
+                        "✓ Exported: {fname}\nActual range: {:.1}s – {:.1}s • {size_str}{copied_tag}",
+                        res.actual_start_secs, res.actual_end_secs
+                    )
+                };
+                crate::log_info!(
+                    "Trimmed clip saved: {} ({:.1}s..{:.1}s, {size_str}{})",
+                    res.output_path.display(),
+                    res.actual_start_secs,
+                    res.actual_end_secs,
+                    if copied { ", copied to clipboard" } else { "" }
+                );
+                st.last_exported = Some(res.output_path);
+                set_text_id(hwnd, IDC_TRIM_STATUS, &msg);
+                set_text_id(hwnd, IDC_TRIM_CANCEL, if fr { "Fermer" } else { "Close" });
+                if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_TRIM_REVEAL) {
+                    let _ = ShowWindow(btn, SW_SHOW);
+                }
+            }
+            Err(e) => {
+                crate::log_info!("Lossless trim failed: {e}");
+                let msg = if fr {
+                    format!("Erreur lors de la découpe : {e}")
+                } else {
+                    format!("Trim failed: {e}")
+                };
+                set_text_id(hwnd, IDC_TRIM_STATUS, &msg);
+            }
         }
     }
 }

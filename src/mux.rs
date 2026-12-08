@@ -14,6 +14,9 @@ use crate::types::{
 };
 
 const VIDEO_TIMESCALE: u32 = 90_000;
+const MOVIE_TIMESCALE: u32 = VIDEO_TIMESCALE;
+/// Standard AAC-LC encoder priming delay (1 frame = 1024 samples at 48 kHz = 21.33 ms).
+const AAC_PRIMING_SAMPLES: u64 = 1024;
 const MAX_VFR_FRAME_TICKS: i64 = 5 * VIDEO_TIMESCALE as i64;
 const AUDIO_CHUNK_SAMPLES: usize = 47; // ~1.00 s of 48 kHz AAC-LC frames (47 * 1024 / 48000)
 const FILE_BUFFER_CAPACITY: usize = 256 * 1024;
@@ -49,6 +52,12 @@ struct PreparedAudioTrack {
     orig_index: usize,
     name: String,
     packets: Vec<PacketRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ElstEntry {
+    segment_duration: u64,
+    media_time: i64,
 }
 
 /// Identifies a contiguous chunk of samples written into `mdat` in interleaved order.
@@ -230,18 +239,20 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
         }
     }
 
-    // Compute movie duration in VIDEO_TIMESCALE (max of video and all audio tracks).
+    // Compute per-audio-track `edts`/`elst` edit lists and movie-timescale track durations,
+    // plus overall movie duration (max of video and all audio tracks).
+    let video_t0 = video_samples[0].pts;
     let mut movie_duration = video_duration;
-    let mut audio_mvhd_durations = Vec::with_capacity(audio_tracks.len());
+    let mut audio_edits: Vec<(Vec<ElstEntry>, u64)> = Vec::with_capacity(audio_tracks.len());
     for track in &audio_tracks {
-        let dur_48k = track.packets.len() as u64 * u64::from(AAC_FRAME_SAMPLES);
-        let dur_90k =
-            ((u128::from(dur_48k) * u128::from(VIDEO_TIMESCALE)) / u128::from(AUDIO_SAMPLE_RATE))
-                as u64;
-        audio_mvhd_durations.push(dur_90k);
-        if dur_90k > movie_duration {
-            movie_duration = dur_90k;
+        let total_audio_samples = track.packets.len() as u64 * u64::from(AAC_FRAME_SAMPLES);
+        let audio_t0 = track.packets[0].pts;
+        let (elst_entries, tkhd_dur) =
+            compute_audio_edit_list(video_t0, audio_t0, total_audio_samples);
+        if tkhd_dur > movie_duration {
+            movie_duration = tkhd_dur;
         }
+        audio_edits.push((elst_entries, tkhd_dur));
     }
 
     // 1. Build `ftyp`.
@@ -273,11 +284,13 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
     // Audio tracks (track_id = 2..)
     for (i, track) in audio_tracks.iter().enumerate() {
         let track_id = (2 + i) as u32;
+        let (ref elst_entries, tkhd_dur) = audio_edits[i];
         write_audio_trak(
             &mut moov,
             track_id,
             track,
-            audio_mvhd_durations[i],
+            tkhd_dur,
+            elst_entries,
             &audio_rel_offsets[i],
             &mut co64_patches,
         );
@@ -853,7 +866,7 @@ fn compute_video_stts(samples: &[PreparedVideoSample], fps: u32) -> (Vec<(u32, u
 
 #[inline]
 fn ticks_to_90k(ticks_100ns: i64) -> i64 {
-    let num = i128::from(ticks_100ns) * i128::from(VIDEO_TIMESCALE);
+    let num = i128::from(ticks_100ns) * i128::from(MOVIE_TIMESCALE);
     let half = i128::from(SECOND) / 2;
     let rounded = if num >= 0 {
         (num + half) / i128::from(SECOND)
@@ -861,6 +874,84 @@ fn ticks_to_90k(ticks_100ns: i64) -> i64 {
         (num - half) / i128::from(SECOND)
     };
     rounded as i64
+}
+
+#[inline]
+fn audio_samples_to_movie_ticks(samples: u64) -> u64 {
+    ((u128::from(samples) * u128::from(MOVIE_TIMESCALE) + u128::from(AUDIO_SAMPLE_RATE) / 2)
+        / u128::from(AUDIO_SAMPLE_RATE)) as u64
+}
+
+/// Compute ISO BMFF `elst` entries and resulting `tkhd` duration (in `MOVIE_TIMESCALE`)
+/// to keep an AAC-LC audio track sample-accurately aligned with `video_t0`.
+fn compute_audio_edit_list(
+    video_t0: i64,
+    audio_t0: i64,
+    total_audio_samples: u64,
+) -> (Vec<ElstEntry>, u64) {
+    let max_media_time = total_audio_samples.saturating_sub(1);
+    if audio_t0 > video_t0 {
+        let delta_100ns = audio_t0.saturating_sub(video_t0);
+        let empty_movie_ticks = ticks_to_90k(delta_100ns).max(0) as u64;
+        let media_time = AAC_PRIMING_SAMPLES.min(max_media_time);
+        let playable_samples = total_audio_samples.saturating_sub(media_time);
+        let audio_movie_dur = audio_samples_to_movie_ticks(playable_samples).max(1);
+        if empty_movie_ticks > 0 {
+            let entries = vec![
+                ElstEntry {
+                    segment_duration: empty_movie_ticks,
+                    media_time: -1,
+                },
+                ElstEntry {
+                    segment_duration: audio_movie_dur,
+                    media_time: media_time as i64,
+                },
+            ];
+            return (entries, empty_movie_ticks.saturating_add(audio_movie_dur));
+        }
+        return (
+            vec![ElstEntry {
+                segment_duration: audio_movie_dur,
+                media_time: media_time as i64,
+            }],
+            audio_movie_dur,
+        );
+    }
+
+    let lead_100ns = video_t0.saturating_sub(audio_t0);
+    let lead_samples = ((i128::from(lead_100ns) * i128::from(AUDIO_SAMPLE_RATE)
+        + i128::from(SECOND) / 2)
+        / i128::from(SECOND)) as u64;
+    let media_time = lead_samples
+        .saturating_add(AAC_PRIMING_SAMPLES)
+        .min(max_media_time);
+    let remaining_samples = total_audio_samples.saturating_sub(media_time);
+    let remaining_movie_dur = audio_samples_to_movie_ticks(remaining_samples).max(1);
+    (
+        vec![ElstEntry {
+            segment_duration: remaining_movie_dur,
+            media_time: media_time as i64,
+        }],
+        remaining_movie_dur,
+    )
+}
+
+fn write_edts(buf: &mut Vec<u8>, entries: &[ElstEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let edts_start = begin_box(buf, b"edts");
+    let elst_start = begin_box(buf, b"elst");
+    buf.extend_from_slice(&[1, 0, 0, 0]); // version 1 (64-bit durations/times), flags 0
+    buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for entry in entries {
+        buf.extend_from_slice(&entry.segment_duration.to_be_bytes());
+        buf.extend_from_slice(&entry.media_time.to_be_bytes());
+        buf.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer = 1
+        buf.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction = 0
+    }
+    end_box(buf, elst_start);
+    end_box(buf, edts_start);
 }
 
 fn build_ftyp(codec: VideoCodec) -> Vec<u8> {
@@ -1183,7 +1274,8 @@ fn write_audio_trak(
     buf: &mut Vec<u8>,
     track_id: u32,
     track: &PreparedAudioTrack,
-    mvhd_duration: u64,
+    tkhd_duration: u64,
+    elst_entries: &[ElstEntry],
     rel_offsets: &[u64],
     co64_patches: &mut Vec<(usize, u64)>,
 ) {
@@ -1192,7 +1284,8 @@ fn write_audio_trak(
     // Track 0 (Mix): enabled + in_movie (3). Tracks 1..N: in_movie only (2).
     // All audio tracks share alternate_group = 1 so players play only Mix while NLEs import all.
     let flags = if track.orig_index == 0 { 3 } else { 2 };
-    write_tkhd(buf, track_id, flags, mvhd_duration, 1, 0x0100, 0, 0);
+    write_tkhd(buf, track_id, flags, tkhd_duration, 1, 0x0100, 0, 0);
+    write_edts(buf, elst_entries);
 
     let mdia_start = begin_box(buf, b"mdia");
     let media_duration = track.packets.len() as u64 * u64::from(AAC_FRAME_SAMPLES);
@@ -2183,5 +2276,207 @@ mod tests {
         assert!(!fail_tmp.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn parse_elst_v1(elst_payload: &[u8]) -> Vec<(u64, i64, i16, i16)> {
+        assert!(elst_payload.len() >= 8);
+        assert_eq!(elst_payload[0], 1, "expected version 1 elst");
+        assert_eq!(&elst_payload[1..4], &[0, 0, 0]);
+        let count = u32::from_be_bytes(elst_payload[4..8].try_into().unwrap()) as usize;
+        assert_eq!(elst_payload.len(), 8 + count * 20);
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 20;
+            let seg_dur = u64::from_be_bytes(elst_payload[off..off + 8].try_into().unwrap());
+            let media_time =
+                i64::from_be_bytes(elst_payload[off + 8..off + 16].try_into().unwrap());
+            let rate_int =
+                i16::from_be_bytes(elst_payload[off + 16..off + 18].try_into().unwrap());
+            let rate_frac =
+                i16::from_be_bytes(elst_payload[off + 18..off + 20].try_into().unwrap());
+            entries.push((seg_dur, media_time, rate_int, rate_frac));
+        }
+        entries
+    }
+
+    fn parse_tkhd_duration(tkhd_payload: &[u8]) -> u64 {
+        if tkhd_payload[0] == 1 {
+            u64::from_be_bytes(tkhd_payload[28..36].try_into().unwrap())
+        } else {
+            u64::from(u32::from_be_bytes(tkhd_payload[20..24].try_into().unwrap()))
+        }
+    }
+
+    fn build_audio_sync_test_clip(
+        video_t0: i64,
+        audio_t0: i64,
+        audio_packet_count: usize,
+    ) -> ClipSnapshot {
+        let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+        let mut f0 = Vec::new();
+        for nal in [&sps, &pps, &idr] {
+            f0.extend_from_slice(&[0, 0, 0, 1]);
+            f0.extend_from_slice(nal);
+        }
+        let aac = vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+        let aac_step_100ns =
+            ((i128::from(AAC_FRAME_SAMPLES) * i128::from(SECOND)) / i128::from(AUDIO_SAMPLE_RATE))
+                as i64;
+        let audio_packets: Vec<EncodedPacket> = (0..audio_packet_count)
+            .map(|i| EncodedPacket {
+                pts: audio_t0 + (i as i64) * aac_step_100ns,
+                is_keyframe: true,
+                data: aac.clone(),
+            })
+            .collect();
+
+        ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video: vec![
+                EncodedPacket {
+                    pts: video_t0,
+                    is_keyframe: true,
+                    data: f0.clone(),
+                },
+                EncodedPacket {
+                    pts: video_t0 + SECOND,
+                    is_keyframe: true,
+                    data: f0,
+                },
+            ],
+            audio: vec![audio_packets],
+            audio_names: vec!["Mix".to_string()],
+        })
+    }
+
+    #[test]
+    fn audio_elst_delayed_start_positive_offset() {
+        // Audio starts 120 ms AFTER video -> 2 elst entries: empty edit + priming media edit.
+        let video_t0 = 10 * SECOND;
+        let audio_t0 = video_t0 + 120 * (SECOND / 1000);
+        let clip = build_audio_sync_test_clip(video_t0, audio_t0, 50);
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&clip, &mut mp4).expect("mux should succeed");
+
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        assert_eq!(traks.len(), 2);
+
+        let audio_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        // Verify ISO/IEC 14496-12 box order: tkhd -> edts -> mdia.
+        assert_eq!(&audio_c[0].tag, b"tkhd");
+        assert_eq!(&audio_c[1].tag, b"edts");
+        assert_eq!(&audio_c[2].tag, b"mdia");
+
+        let edts_c = parse_boxes(
+            audio_c[1].payload,
+            audio_c[1].file_offset + audio_c[1].header_len,
+        );
+        let elst = find_box(&edts_c, b"elst");
+        let entries = parse_elst_v1(elst.payload);
+
+        let expected_empty_ticks = 10_800u64; // 0.120s * 90_000 Hz
+        let playable_samples = 50u64 * u64::from(AAC_FRAME_SAMPLES) - AAC_PRIMING_SAMPLES;
+        let expected_audio_dur = audio_samples_to_movie_ticks(playable_samples);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (expected_empty_ticks, -1, 1, 0));
+        assert_eq!(
+            entries[1],
+            (expected_audio_dur, AAC_PRIMING_SAMPLES as i64, 1, 0)
+        );
+
+        let tkhd_dur = parse_tkhd_duration(audio_c[0].payload);
+        assert_eq!(tkhd_dur, expected_empty_ticks + expected_audio_dur);
+    }
+
+    #[test]
+    fn audio_elst_leading_start_negative_offset() {
+        // Audio starts 50 ms BEFORE video -> 1 elst entry skipping lead_samples + AAC_PRIMING_SAMPLES.
+        let video_t0 = 10 * SECOND;
+        let audio_t0 = video_t0 - 50 * (SECOND / 1000);
+        let clip = build_audio_sync_test_clip(video_t0, audio_t0, 50);
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&clip, &mut mp4).expect("mux should succeed");
+
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        let audio_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        assert_eq!(&audio_c[0].tag, b"tkhd");
+        assert_eq!(&audio_c[1].tag, b"edts");
+        assert_eq!(&audio_c[2].tag, b"mdia");
+
+        let edts_c = parse_boxes(
+            audio_c[1].payload,
+            audio_c[1].file_offset + audio_c[1].header_len,
+        );
+        let elst = find_box(&edts_c, b"elst");
+        let entries = parse_elst_v1(elst.payload);
+
+        let lead_samples = 2_400u64; // 0.050s * 48_000 Hz
+        let expected_media_time = lead_samples + AAC_PRIMING_SAMPLES;
+        let remaining_samples = 50u64 * u64::from(AAC_FRAME_SAMPLES) - expected_media_time;
+        let expected_dur = audio_samples_to_movie_ticks(remaining_samples);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], (expected_dur, expected_media_time as i64, 1, 0));
+        assert_eq!(parse_tkhd_duration(audio_c[0].payload), expected_dur);
+    }
+
+    #[test]
+    fn audio_elst_zero_offset_and_clamping() {
+        // 1. Zero offset: audio_t0 == video_t0 -> 1 elst entry with media_time == AAC_PRIMING_SAMPLES.
+        let video_t0 = 5 * SECOND;
+        let clip = build_audio_sync_test_clip(video_t0, video_t0, 50);
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&clip, &mut mp4).expect("mux should succeed");
+
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        let audio_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        let edts_c = parse_boxes(
+            audio_c[1].payload,
+            audio_c[1].file_offset + audio_c[1].header_len,
+        );
+        let elst = find_box(&edts_c, b"elst");
+        let entries = parse_elst_v1(elst.payload);
+
+        let remaining_samples = 50u64 * u64::from(AAC_FRAME_SAMPLES) - AAC_PRIMING_SAMPLES;
+        let expected_dur = audio_samples_to_movie_ticks(remaining_samples);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], (expected_dur, AAC_PRIMING_SAMPLES as i64, 1, 0));
+        assert_eq!(parse_tkhd_duration(audio_c[0].payload), expected_dur);
+
+        // 2. Extreme lead exceeding total audio duration clamps media_time safely < total_samples.
+        let short_clip = build_audio_sync_test_clip(10 * SECOND, 0, 2);
+        let mut short_mp4 = Vec::new();
+        mux_clip_to_writer(&short_clip, &mut short_mp4).expect("clamped mux should succeed");
+        let top = parse_boxes(&short_mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        let audio_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        let edts_c = parse_boxes(
+            audio_c[1].payload,
+            audio_c[1].file_offset + audio_c[1].header_len,
+        );
+        let entries = parse_elst_v1(find_box(&edts_c, b"elst").payload);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].0 >= 1);
+        assert_eq!(entries[0].1, (2 * u64::from(AAC_FRAME_SAMPLES) - 1) as i64);
     }
 }

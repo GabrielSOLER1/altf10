@@ -1346,8 +1346,219 @@ fn with_sample_bytes(sample: &IMFSample, mut f: impl FnMut(&[u8])) {
 }
 
 // ---------------------------------------------------------------------------
-// DSP Helpers (Soft Clipping & PCM Conversion)
+// DSP Helpers (Soft Clipping, 80 Hz High-Pass, Noise Gate & PCM Conversion)
 // ---------------------------------------------------------------------------
+
+/// 80 Hz 2nd-order Butterworth high-pass cutoff for microphone rumble/plosive removal.
+const MIC_HIGHPASS_CUTOFF_HZ: f32 = 80.0;
+
+/// Sub-audible denormal flush threshold to prevent x86/x64 subnormal CPU spikes during silence.
+const DENORMAL_FLUSH_THRESHOLD: f32 = 1e-20;
+
+/// Noise gate open threshold at or below this dBFS value disables the gate (pure bypass).
+const NOISE_GATE_DISABLED_DB: i32 = -60;
+
+/// Hysteresis margin below the open threshold (in dB) to prevent chatter near threshold.
+const NOISE_GATE_HYSTERESIS_DB: f32 = 4.0;
+
+/// Peak envelope detector release time constant (seconds) so zero-crossings do not chatter.
+const NOISE_GATE_ENV_RELEASE_SECS: f32 = 0.020;
+
+/// Hold duration (seconds) the gate stays open after the envelope drops below `close_thresh`.
+const NOISE_GATE_HOLD_SECS: f32 = 0.120;
+
+/// Smooth linear gain attack duration (seconds) from closed (`0.0`) to fully open (`1.0`).
+const NOISE_GATE_ATTACK_SECS: f32 = 0.005;
+
+/// Exponential gain release time constant (seconds) for natural fade-out of voice tails
+/// (~95% attenuation / -26 dB at 150 ms, ~99.8% / -52 dB at 300 ms).
+const NOISE_GATE_RELEASE_TAU_SECS: f32 = 0.050;
+
+#[inline]
+fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < DENORMAL_FLUSH_THRESHOLD {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// 80 Hz 2nd-order Butterworth biquad high-pass filter (RBJ Audio EQ Cookbook, Direct Form II Transposed).
+/// Pure stack `f32` state with independent Left/Right channels and denormal flushing.
+struct HighPass80Hz {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    state: [[f32; 2]; 2],
+}
+
+impl HighPass80Hz {
+    fn new(sample_rate: f32) -> Self {
+        let f0 = MIC_HIGHPASS_CUTOFF_HZ as f64;
+        let fs = sample_rate as f64;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let a0 = 1.0 + alpha;
+        let b0 = (((1.0 + cos_w0) * 0.5) / a0) as f32;
+        let b1 = -2.0 * b0;
+        let b2 = b0;
+        let a1 = ((-2.0 * cos_w0) / a0) as f32;
+        let a2 = ((1.0 - alpha) / a0) as f32;
+
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            state: [[0.0; 2]; 2],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.state = [[0.0; 2]; 2];
+    }
+
+    #[inline]
+    fn process_channel(&mut self, ch: usize, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let [z1, z2] = self.state[ch];
+        let y = self.b0 * x + z1;
+        let new_z1 = self.b1 * x - self.a1 * y + z2;
+        let new_z2 = self.b2 * x - self.a2 * y;
+        // Flush both state variables jointly once both fall below 1e-20 so we avoid
+        // x86/x64 subnormal spikes without exciting a zero-crossing limit cycle.
+        self.state[ch] = if new_z1.abs() < DENORMAL_FLUSH_THRESHOLD
+            && new_z2.abs() < DENORMAL_FLUSH_THRESHOLD
+        {
+            [0.0, 0.0]
+        } else {
+            [new_z1, new_z2]
+        };
+        flush_denormal(y)
+    }
+
+    /// Process interleaved stereo `f32` samples in-place.
+    fn process_stereo(&mut self, stereo: &mut [f32]) {
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            frame[0] = self.process_channel(0, frame[0]);
+            frame[1] = self.process_channel(1, frame[1]);
+        }
+    }
+}
+
+/// Smooth stereo noise gate with 4 dB hysteresis, 120 ms hold, ~5 ms attack, and ~150 ms release.
+/// Disabled (pure bypass) when `open_threshold_db <= -60`. Zero heap allocations.
+struct NoiseGate {
+    enabled: bool,
+    open_thresh: f32,
+    close_thresh: f32,
+    env_release_coeff: f32,
+    attack_step: f32,
+    release_decay: f32,
+    hold_samples: u32,
+    env: f32,
+    is_open: bool,
+    hold_remaining: u32,
+    gain: f32,
+}
+
+impl NoiseGate {
+    fn new(open_threshold_db: i32, sample_rate: f32) -> Self {
+        let enabled = open_threshold_db > NOISE_GATE_DISABLED_DB;
+        let open_db = open_threshold_db as f32;
+        let close_db = open_db - NOISE_GATE_HYSTERESIS_DB;
+        let open_thresh = 10.0f32.powf(open_db / 20.0);
+        let close_thresh = 10.0f32.powf(close_db / 20.0);
+
+        let env_release_coeff = (-1.0 / (NOISE_GATE_ENV_RELEASE_SECS * sample_rate)).exp();
+        let attack_step = 1.0 / (NOISE_GATE_ATTACK_SECS * sample_rate).max(1.0);
+        let release_decay = (-1.0 / (NOISE_GATE_RELEASE_TAU_SECS * sample_rate)).exp();
+        let hold_samples = (NOISE_GATE_HOLD_SECS * sample_rate).round() as u32;
+
+        Self {
+            enabled,
+            open_thresh,
+            close_thresh,
+            env_release_coeff,
+            attack_step,
+            release_decay,
+            hold_samples,
+            env: 0.0,
+            is_open: false,
+            hold_remaining: 0,
+            gain: if enabled { 0.0 } else { 1.0 },
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.env = 0.0;
+        self.is_open = false;
+        self.hold_remaining = 0;
+        self.gain = if self.enabled { 0.0 } else { 1.0 };
+    }
+
+    /// Process interleaved stereo `f32` samples in-place.
+    fn process_stereo(&mut self, stereo: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+            let level = l.abs().max(r.abs());
+
+            // Fast peak envelope follower (instant attack, ~20 ms release).
+            if level > self.env {
+                self.env = level;
+            } else {
+                self.env = flush_denormal(level + (self.env - level) * self.env_release_coeff);
+            }
+
+            // Hysteresis state machine with 120 ms hold timer.
+            if !self.is_open {
+                if self.env >= self.open_thresh {
+                    self.is_open = true;
+                    self.hold_remaining = self.hold_samples;
+                }
+            } else if self.env >= self.close_thresh {
+                self.hold_remaining = self.hold_samples;
+            } else if self.hold_remaining > 0 {
+                self.hold_remaining -= 1;
+            } else {
+                self.is_open = false;
+            }
+
+            // Smooth gain envelope (~5 ms linear attack, ~150 ms smooth exponential release).
+            if self.is_open {
+                self.gain = (self.gain + self.attack_step).min(1.0);
+            } else {
+                self.gain *= self.release_decay;
+                if self.gain < 1e-5 {
+                    self.gain = 0.0;
+                }
+            }
+
+            frame[0] = l * self.gain;
+            frame[1] = r * self.gain;
+        }
+    }
+}
 
 /// Smooth `tanh` soft clipper with a transparent linear region up to `|x| <= 0.9`.
 #[inline]
@@ -1531,6 +1742,23 @@ pub fn run(
     }
 
     let mic_gain = cfg.mic_volume as f32 / 100.0;
+    let mut mic_highpass = HighPass80Hz::new(AUDIO_SAMPLE_RATE as f32);
+    let mut mic_noise_gate = NoiseGate::new(cfg.mic_noise_gate_db, AUDIO_SAMPLE_RATE as f32);
+
+    if cfg.record_mic {
+        log_info!(
+            "audio(mic): DSP config volume={}%, highpass={}, noise_gate_db={} ({})",
+            cfg.mic_volume,
+            if cfg.mic_highpass { "80Hz" } else { "off" },
+            cfg.mic_noise_gate_db,
+            if mic_noise_gate.is_enabled() {
+                "active"
+            } else {
+                "off"
+            }
+        );
+    }
+
     let mut mic_meter_smoothed = 0.0f32;
     let mut sys_frame = [0.0f32; AAC_FRAME_FLOATS];
     let mut mic_frame = [0.0f32; AAC_FRAME_FLOATS];
@@ -1548,6 +1776,8 @@ pub fn run(
         if target_pts - next_frame_end > MAX_GAP_FILL_TICKS {
             origin_pts = target_pts;
             mix_sample_cursor = 0;
+            mic_highpass.reset();
+            mic_noise_gate.reset();
             if let Some(ref buf) = sys_buf
                 && let Ok(mut guard) = buf.lock()
             {
@@ -1586,22 +1816,37 @@ pub fn run(
                 && let Ok(mut guard) = buf.lock()
             {
                 guard.pop_frame(mix_sample_cursor, &mut mic_frame, is_mic_muted);
-                if !is_mic_muted && (mic_gain - 1.0).abs() > f32::EPSILON {
-                    for s in mic_frame.iter_mut() {
-                        *s = soft_clip(*s * mic_gain);
-                    }
-                }
             } else {
                 mic_frame.fill(0.0);
             }
 
-            // Zero-cost live microphone VU meter updated once per 21.3 ms AAC frame.
             if !cfg.record_mic || is_mic_muted {
+                mic_highpass.reset();
+                mic_noise_gate.reset();
                 mic_meter_smoothed = 0.0;
                 mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
             } else {
+                // 1. Apply microphone linear gain with smooth soft clipping.
+                if (mic_gain - 1.0).abs() > f32::EPSILON {
+                    for s in mic_frame.iter_mut() {
+                        *s = soft_clip(*s * mic_gain);
+                    }
+                }
+
+                // 2. Optional 80 Hz 2nd-order Butterworth high-pass filter.
+                if cfg.mic_highpass {
+                    mic_highpass.process_stereo(&mut mic_frame);
+                }
+
+                // 3. Live microphone VU meter (pre-gate, post-gain + post-highpass) so the
+                //    Settings meter always reflects the live mic level vs. gate threshold.
                 mic_meter_smoothed = compute_mic_vu_level(&mic_frame, mic_meter_smoothed);
                 mic_level.store(mic_meter_smoothed.to_bits(), Ordering::Relaxed);
+
+                // 4. Optional smooth noise gate with hysteresis before Mix and Mic encoding.
+                if mic_noise_gate.is_enabled() {
+                    mic_noise_gate.process_stereo(&mut mic_frame);
+                }
             }
 
             // Build Track 0 (full mix with smooth tanh soft clipping above 0.9).
@@ -1664,4 +1909,218 @@ pub fn run(
     // Explicitly stop and join capture threads before dropping watcher, encoders, MF, and COM.
     drop(thread_guard);
     drop(_device_watcher);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_SR: f32 = AUDIO_SAMPLE_RATE as f32;
+
+    fn gen_stereo_sine(freq_hz: f32, amp: f32, num_frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(num_frames * 2);
+        for i in 0..num_frames {
+            let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / TEST_SR;
+            let s = amp * phase.sin();
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum_sq / (samples.len().max(1) as f64)).sqrt() as f32
+    }
+
+    fn db_from_ratio(ratio: f32) -> f32 {
+        20.0 * ratio.max(1e-12).log10()
+    }
+
+    #[test]
+    fn highpass_80hz_attenuates_dc_and_20hz_and_passes_1000hz() {
+        // 1. DC rejection with independent L/R polarity.
+        let mut hp = HighPass80Hz::new(TEST_SR);
+        let frames = AUDIO_SAMPLE_RATE as usize; // 1.0 s
+        let mut dc = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            dc.push(0.5);
+            dc.push(-0.5);
+        }
+        hp.process_stereo(&mut dc);
+        let tail = &dc[(frames * 3 / 4) * 2..];
+        let max_dc_residual = tail.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_dc_residual < 1e-4,
+            "DC residual too high: {max_dc_residual}"
+        );
+
+        // 2. 20 Hz sine wave attenuated > 20 dB (theoretical 2nd-order Butterworth: ~24.1 dB).
+        hp.reset();
+        let mut sine_20 = gen_stereo_sine(20.0, 0.8, frames);
+        let in_rms_20 = rms(&sine_20[frames..]);
+        hp.process_stereo(&mut sine_20);
+        let out_rms_20 = rms(&sine_20[frames..]);
+        let atten_20_db = -db_from_ratio(out_rms_20 / in_rms_20);
+        assert!(
+            atten_20_db > 20.0,
+            "20 Hz attenuation expected > 20 dB, got {atten_20_db:.2} dB"
+        );
+
+        // 3. 1000 Hz sine wave passes with near-unity gain (within ±0.5 dB).
+        hp.reset();
+        let half_sec = (AUDIO_SAMPLE_RATE / 2) as usize;
+        let mut sine_1k = gen_stereo_sine(1000.0, 0.8, half_sec);
+        let in_rms_1k = rms(&sine_1k[half_sec..]);
+        hp.process_stereo(&mut sine_1k);
+        let out_rms_1k = rms(&sine_1k[half_sec..]);
+        let gain_1k_db = db_from_ratio(out_rms_1k / in_rms_1k);
+        assert!(
+            gain_1k_db.abs() < 0.5,
+            "1000 Hz gain expected within ±0.5 dB, got {gain_1k_db:.3} dB"
+        );
+
+        // 4. Independent L/R state and denormal flushing during silence.
+        hp.reset();
+        let mut stereo_mix = Vec::with_capacity(half_sec * 2);
+        for i in 0..half_sec {
+            let phase = 2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / TEST_SR;
+            stereo_mix.push(0.5 * phase.sin());
+            stereo_mix.push(0.5);
+        }
+        hp.process_stereo(&mut stereo_mix);
+        let mut left_tail = Vec::new();
+        let mut right_tail = Vec::new();
+        for pair in stereo_mix[(half_sec / 2) * 2..].as_chunks::<2>().0 {
+            left_tail.push(pair[0]);
+            right_tail.push(pair[1]);
+        }
+        assert!(rms(&left_tail) > 0.3, "Left 1 kHz channel should pass");
+        assert!(rms(&right_tail) < 1e-3, "Right DC channel should be blocked");
+
+        let mut silence = vec![0.0f32; AUDIO_SAMPLE_RATE as usize * 4];
+        hp.process_stereo(&mut silence);
+        assert_eq!(hp.state, [[0.0; 2]; 2], "Filter state should flush cleanly to 0");
+    }
+
+    #[test]
+    fn noise_gate_disabled_bypasses_unmodified() {
+        for db in [-60, -70] {
+            let mut gate = NoiseGate::new(db, TEST_SR);
+            assert!(!gate.is_enabled());
+
+            let orig = gen_stereo_sine(440.0, 0.001, 2048);
+            let mut buf = orig.clone();
+            gate.process_stereo(&mut buf);
+            assert_eq!(buf, orig, "Disabled noise gate ({db} dB) must bypass unmodified");
+        }
+    }
+
+    #[test]
+    fn noise_gate_attenuates_quiet_signal_below_open_threshold() {
+        let mut gate = NoiseGate::new(-30, TEST_SR);
+        assert!(gate.is_enabled());
+
+        // -40 dBFS (0.01) is well below -30 dBFS open threshold (~0.0316).
+        let mut quiet = gen_stereo_sine(440.0, 0.01, (AUDIO_SAMPLE_RATE / 2) as usize);
+        gate.process_stereo(&mut quiet);
+        assert!(
+            rms(&quiet) < 1e-5,
+            "Quiet signal below open_thresh must remain silenced"
+        );
+    }
+
+    #[test]
+    fn noise_gate_opens_quickly_on_loud_signal() {
+        let mut gate = NoiseGate::new(-30, TEST_SR);
+
+        // Loud -12 dBFS (0.25) 1 kHz sine should ramp smoothly over ~5 ms to ~1.0 gain.
+        let frames_2_5ms = (0.0025 * TEST_SR) as usize;
+        let mut ramp_in = gen_stereo_sine(1000.0, 0.25, frames_2_5ms);
+        gate.process_stereo(&mut ramp_in);
+        assert!(
+            gate.gain > 0.1 && gate.gain < 0.9,
+            "Expected smooth mid-attack gain at 2.5 ms, got {}",
+            gate.gain
+        );
+
+        let frames_10ms = (0.010 * TEST_SR) as usize;
+        let orig = gen_stereo_sine(1000.0, 0.25, frames_10ms);
+        let mut loud = orig.clone();
+        gate.process_stereo(&mut loud);
+        assert!(
+            gate.gain >= 0.999,
+            "Gate should reach ~1.0 gain after attack, got {}",
+            gate.gain
+        );
+        let tail_start = (frames_10ms / 2) * 2;
+        let ratio = rms(&loud[tail_start..]) / rms(&orig[tail_start..]);
+        assert!(
+            (ratio - 1.0).abs() < 0.01,
+            "Open gate should pass loud signal at ~1.0 gain, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn noise_gate_hysteresis_hold_and_smooth_release() {
+        // open_db = -30 dBFS (~0.03162), close_db = -34 dBFS (~0.01995).
+        let mut gate = NoiseGate::new(-30, TEST_SR);
+        let mid_amp = 10.0f32.powf(-32.0 / 20.0); // -32 dBFS: strictly between close and open
+
+        // 1. Starting closed, a -32 dBFS signal (between close and open) must NOT open the gate.
+        let mut mid_closed = gen_stereo_sine(1000.0, mid_amp, (0.100 * TEST_SR) as usize);
+        gate.process_stereo(&mut mid_closed);
+        assert!(!gate.is_open);
+        assert_eq!(gate.gain, 0.0);
+
+        // 2. Loud -12 dBFS signal opens the gate cleanly.
+        let mut loud = gen_stereo_sine(1000.0, 0.25, (0.020 * TEST_SR) as usize);
+        gate.process_stereo(&mut loud);
+        assert!(gate.is_open);
+        assert!(gate.gain >= 0.999);
+
+        // 3. Dropping to -32 dBFS (between close and open) MUST stay open indefinitely (hysteresis).
+        let mut mid_open = gen_stereo_sine(1000.0, mid_amp, (0.300 * TEST_SR) as usize);
+        gate.process_stereo(&mut mid_open);
+        assert!(
+            gate.is_open && gate.gain >= 0.999,
+            "Hysteresis should keep gate open between close_thresh and open_thresh (gain={})",
+            gate.gain
+        );
+
+        // 4. Dropping below close_thresh (-50 dBFS): must stay open during the 120 ms hold period.
+        let quiet_amp = 10.0f32.powf(-50.0 / 20.0);
+        let mut during_hold = gen_stereo_sine(1000.0, quiet_amp, (0.100 * TEST_SR) as usize);
+        gate.process_stereo(&mut during_hold);
+        assert!(
+            gate.is_open && gate.gain >= 0.999,
+            "Gate should stay open during the 120 ms hold window (gain={})",
+            gate.gain
+        );
+
+        // 5. After hold expires, gate releases smoothly over ~150 ms (not an instant cut).
+        let mut mid_release = gen_stereo_sine(1000.0, quiet_amp, (0.080 * TEST_SR) as usize);
+        gate.process_stereo(&mut mid_release);
+        assert!(
+            !gate.is_open && gate.gain > 0.05 && gate.gain < 0.85,
+            "Expected smooth mid-release gain after hold expires, got is_open={}, gain={}",
+            gate.is_open,
+            gate.gain
+        );
+
+        // 6. After full release settles, signal is attenuated to ~0.
+        let mut after_release = gen_stereo_sine(1000.0, quiet_amp, (0.350 * TEST_SR) as usize);
+        gate.process_stereo(&mut after_release);
+        assert!(
+            gate.gain < 0.005,
+            "Gate gain should decay to ~0 after release, got {}",
+            gate.gain
+        );
+        let tail = &after_release[(after_release.len() * 3 / 4)..];
+        let max_tail = tail.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            max_tail < 1e-4,
+            "Quiet signal after release should be attenuated to ~0, got peak {max_tail}"
+        );
+    }
 }

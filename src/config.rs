@@ -178,6 +178,8 @@ pub struct Config {
     pub replay_seconds: u32,
     pub hotkey_mods: u32,
     pub hotkey_vk: u32,
+    /// When true, always capture the current Windows primary monitor automatically.
+    pub follow_primary: bool,
     pub monitor: u32,
     /// Target height (0 = native, or 720, 1080, 1440, 2160).
     pub resolution: u32,
@@ -206,6 +208,10 @@ pub struct Config {
     pub mic_device: String,
     pub mic_volume: u32,
     pub mic_muted: bool,
+    /// Microphone noise gate open threshold in dBFS (`<= -60` = Off, `-50..=-20` = active).
+    pub mic_noise_gate_db: i32,
+    /// Enable 80 Hz biquad high-pass filter on the microphone input.
+    pub mic_highpass: bool,
     pub separate_audio_tracks: bool,
     pub output_dir: String,
     pub sort_by_game_folder: bool,
@@ -224,6 +230,7 @@ impl Default for Config {
             replay_seconds: 150, // 2m30
             hotkey_mods: MOD_ALT,
             hotkey_vk: VK_F10,
+            follow_primary: true,
             monitor: 0,
             resolution: 1080,
             fps: 60,
@@ -245,6 +252,8 @@ impl Default for Config {
             mic_device: String::new(),
             mic_volume: 100,
             mic_muted: false,
+            mic_noise_gate_db: -60,
+            mic_highpass: true,
             separate_audio_tracks: true,
             output_dir: String::new(),
             sort_by_game_folder: true,
@@ -302,6 +311,7 @@ impl Config {
 
     pub fn video_config(&self) -> VideoCaptureConfig {
         VideoCaptureConfig {
+            follow_primary: self.follow_primary,
             monitor: self.monitor as usize,
             height: self.resolution,
             fps: self.fps.clamp(15, 360),
@@ -326,6 +336,8 @@ impl Config {
             record_mic: self.record_mic,
             mic_device_id: self.mic_device.clone(),
             mic_volume: self.mic_volume.clamp(0, 200),
+            mic_noise_gate_db: self.mic_noise_gate_db.clamp(-60, -20),
+            mic_highpass: self.mic_highpass,
             separate_tracks: self.separate_audio_tracks,
         }
     }
@@ -353,6 +365,7 @@ impl Config {
         out.push_str(&format!("replay_seconds = {}\n", self.replay_seconds));
         out.push_str(&format!("hotkey_mods = {}\n", self.hotkey_mods));
         out.push_str(&format!("hotkey_vk = {}\n", self.hotkey_vk));
+        out.push_str(&format!("follow_primary = {}\n", self.follow_primary));
         out.push_str(&format!("monitor = {}\n", self.monitor));
         out.push_str(&format!("resolution = {}\n", self.resolution));
         out.push_str(&format!("fps = {}\n", self.fps));
@@ -374,6 +387,8 @@ impl Config {
         out.push_str(&format!("mic_device = \"{}\"\n", escape_toml(&self.mic_device)));
         out.push_str(&format!("mic_volume = {}\n", self.mic_volume));
         out.push_str(&format!("mic_muted = {}\n", self.mic_muted));
+        out.push_str(&format!("mic_noise_gate_db = {}\n", self.mic_noise_gate_db));
+        out.push_str(&format!("mic_highpass = {}\n", self.mic_highpass));
         out.push_str(&format!("separate_audio_tracks = {}\n", self.separate_audio_tracks));
         out.push_str(&format!("output_dir = \"{}\"\n", escape_toml(&self.output_dir)));
         out.push_str(&format!("sort_by_game_folder = {}\n", self.sort_by_game_folder));
@@ -411,6 +426,11 @@ impl Config {
                 "hotkey_vk" => {
                     if let Ok(n) = val.parse::<u32>() {
                         cfg.hotkey_vk = n;
+                    }
+                }
+                "follow_primary" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.follow_primary = b;
                     }
                 }
                 "monitor" => {
@@ -492,6 +512,16 @@ impl Config {
                 "mic_muted" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.mic_muted = b;
+                    }
+                }
+                "mic_noise_gate_db" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.mic_noise_gate_db = n.clamp(-60, -20);
+                    }
+                }
+                "mic_highpass" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.mic_highpass = b;
                     }
                 }
                 "separate_audio_tracks" => {
@@ -610,6 +640,7 @@ mod tests {
             replay_seconds: 150,
             hotkey_mods: MOD_CONTROL | MOD_ALT,
             hotkey_vk: 0x78,
+            follow_primary: false,
             monitor: 1,
             resolution: 1080,
             fps: 120,
@@ -631,6 +662,8 @@ mod tests {
             mic_device: "Shure \"MV7\"".to_string(),
             mic_volume: 135,
             mic_muted: true,
+            mic_noise_gate_db: -42,
+            mic_highpass: false,
             separate_audio_tracks: true,
             output_dir: r"D:\Clips\altf10".to_string(),
             sort_by_game_folder: false,

@@ -7,7 +7,7 @@ use std::mem::{ManuallyDrop, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -802,13 +802,38 @@ impl VideoProcessorConverter {
     }
 }
 
+/// Captured GPU BGRA frame ready for `VideoProcessorConverter::convert`.
+struct CapturedFrame {
+    tex: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    /// Optional DXGI `ReleaseFrame` guard for zero-copy direct desktop capture.
+    /// MUST be declared AFTER `tex` so Rust's declaration-order field drop guarantees
+    /// `tex` is released strictly BEFORE `IDXGIOutputDuplication::ReleaseFrame`.
+    dupl_guard: Option<DuplFrameGuard>,
+}
+
+impl CapturedFrame {
+    /// Convert `self.tex` into `converter`'s NV12/P010 pool via `VideoProcessorBlt`,
+    /// then strictly drop `self.tex` (and any ephemeral input view) BEFORE `dupl_guard`
+    /// invokes `IDXGIOutputDuplication::ReleaseFrame()`.
+    fn convert_and_release(
+        self,
+        converter: &mut VideoProcessorConverter,
+    ) -> Result<ID3D11Texture2D> {
+        let Self {
+            tex, dupl_guard, ..
+        } = self;
+        let nv12_res = converter.convert(&tex).cloned();
+        drop(tex);
+        drop(dupl_guard);
+        nv12_res
+    }
+}
+
 /// Unified event produced by either capture backend.
 enum CaptureEvent {
-    Frame {
-        tex: ID3D11Texture2D,
-        width: u32,
-        height: u32,
-    },
+    Frame(CapturedFrame),
     Timeout,
     NeedReset(String),
 }
@@ -940,24 +965,6 @@ impl WgcBackend {
         self.drain_latest_frame().unwrap_or(CaptureEvent::Timeout)
     }
 
-    /// Non-blocking check for a newer queued frame without releasing `active_frame` unless
-    /// a replacement frame is actually available.
-    fn try_acquire_newer(&mut self) -> Option<CaptureEvent> {
-        if self.item_closed.load(Ordering::Acquire) {
-            return Some(CaptureEvent::NeedReset(
-                "WGC capture item closed".to_string(),
-            ));
-        }
-        let first = self.frame_pool.TryGetNextFrame().ok()?;
-        let mut latest = first;
-        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
-            let _ = latest.Close();
-            latest = frame;
-        }
-        self.release_active_frame();
-        self.finish_frame(latest)
-    }
-
     fn drain_latest_frame(&mut self) -> Option<CaptureEvent> {
         let mut latest: Option<Direct3D11CaptureFrame> = None;
         while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
@@ -1036,7 +1043,12 @@ impl WgcBackend {
         let height = (content_size.Height as u32).min(desc.Height);
 
         self.active_frame = Some(frame);
-        Some(CaptureEvent::Frame { tex, width, height })
+        Some(CaptureEvent::Frame(CapturedFrame {
+            tex,
+            width,
+            height,
+            dupl_guard: None,
+        }))
     }
 
     fn release_active_frame(&mut self) {
@@ -1074,6 +1086,7 @@ struct DxgiBackend {
     height: u32,
     capture_cursor: bool,
     desktop_bgra: Option<ID3D11Texture2D>,
+    desktop_cache_valid: bool,
     composited_bgra: Option<ID3D11Texture2D>,
     composited_valid: bool,
     prev_cursor_rect: Option<D3D11_BOX>,
@@ -1119,6 +1132,7 @@ impl DxgiBackend {
             height: desc.ModeDesc.Height,
             capture_cursor,
             desktop_bgra: None,
+            desktop_cache_valid: false,
             composited_bgra: None,
             composited_valid: false,
             prev_cursor_rect: None,
@@ -1163,7 +1177,12 @@ impl DxgiBackend {
             }
         }
 
+        // Bind `release_guard` BEFORE `acquired_tex` and immediately move out of `resource_opt`
+        // so that even on early returns, `acquired_tex` is always dropped BEFORE `ReleaseFrame`.
         let release_guard = DuplFrameGuard(self.duplication.clone());
+        let acquired_tex: Option<ID3D11Texture2D> = resource_opt
+            .take()
+            .and_then(|res| res.cast::<ID3D11Texture2D>().ok());
 
         let desktop_updated = frame_info.LastPresentTime != 0;
         let mouse_updated = frame_info.LastMouseUpdateTime != 0;
@@ -1200,67 +1219,116 @@ impl DxgiBackend {
             }
         }
 
-        if desktop_updated
-            && let Some(res) = resource_opt
-            && let Ok(tex) = res.cast::<ID3D11Texture2D>()
-        {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { tex.GetDesc(&mut desc) };
-            if desc.Width != self.width || desc.Height != self.height {
-                self.width = desc.Width;
-                self.height = desc.Height;
-                self.desktop_bgra = None;
-                self.composited_bgra = None;
+        let need_cursor_composite =
+            self.capture_cursor && self.cursor_visible && self.has_cursor_shape;
+
+        if need_cursor_composite {
+            if !desktop_updated && !mouse_updated {
+                drop(acquired_tex);
+                drop(release_guard);
+                return CaptureEvent::Timeout;
+            }
+
+            // Populate or refresh `desktop_bgra` whenever the desktop updated OR the cache
+            // was left stale/unpopulated while the cursor was hidden (zero-copy direct path).
+            let mut refreshed_desktop = false;
+            if (desktop_updated || !self.desktop_cache_valid || self.desktop_bgra.is_none())
+                && let Some(tex) = acquired_tex.as_ref()
+            {
+                self.sync_dimensions_from_tex(tex);
+                if let Err(e) = self.copy_to_desktop_cache(tex) {
+                    drop(acquired_tex);
+                    drop(release_guard);
+                    return CaptureEvent::NeedReset(format!("DXGI desktop copy failed: {e}"));
+                }
+                self.desktop_cache_valid = true;
                 self.composited_valid = false;
                 self.prev_cursor_rect = None;
-                if let Some(gpu) = self.gpu_cursor.as_mut() {
-                    gpu.invalidate_surface_views();
-                }
+                refreshed_desktop = true;
             }
-            if let Err(e) = self.copy_to_desktop_cache(&tex) {
-                return CaptureEvent::NeedReset(format!("DXGI desktop copy failed: {e}"));
+
+            // Release the acquired DXGI texture strictly BEFORE calling ReleaseFrame().
+            drop(acquired_tex);
+            drop(release_guard);
+
+            if !self.desktop_cache_valid || self.desktop_bgra.is_none() {
+                return CaptureEvent::Timeout;
             }
-            self.composited_valid = false;
-            self.prev_cursor_rect = None;
-        }
 
-        // Release the DXGI acquired frame immediately after copying out of it.
-        drop(release_guard);
-
-        if !desktop_updated && !(self.capture_cursor && mouse_updated) {
-            return CaptureEvent::Timeout;
-        }
-
-        let Some(desktop_tex) = self.desktop_bgra.clone() else {
-            return CaptureEvent::Timeout;
-        };
-
-        if self.capture_cursor && self.cursor_visible && self.has_cursor_shape {
-            match self.composite_cursor(desktop_updated) {
-                Ok(tex) => CaptureEvent::Frame {
+            match self.composite_cursor(desktop_updated || refreshed_desktop) {
+                Ok(tex) => CaptureEvent::Frame(CapturedFrame {
                     tex,
                     width: self.width,
                     height: self.height,
-                },
+                    dupl_guard: None,
+                }),
                 Err(_) => {
                     self.composited_valid = false;
                     self.prev_cursor_rect = None;
-                    CaptureEvent::Frame {
+                    let Some(desktop_tex) = self.desktop_bgra.clone() else {
+                        return CaptureEvent::Timeout;
+                    };
+                    CaptureEvent::Frame(CapturedFrame {
                         tex: desktop_tex,
                         width: self.width,
                         height: self.height,
-                    }
+                        dupl_guard: None,
+                    })
                 }
             }
         } else {
-            // Cursor is hidden or unavailable: return clean `desktop_bgra` directly and invalidate
-            // the composited cache so any later cursor reappear starts from a clean copy.
+            // Cursor is hidden, disabled, or shape unavailable: zero-copy direct DXGI path!
+            // Pass the acquired DXGI texture straight to `VideoProcessorConverter::convert`
+            // without any full-screen `CopyResource` to `desktop_bgra`.
+            let cursor_just_hid = self.capture_cursor && mouse_updated && self.composited_valid;
+            if !desktop_updated && !cursor_just_hid {
+                drop(acquired_tex);
+                drop(release_guard);
+                return CaptureEvent::Timeout;
+            }
+
             self.composited_valid = false;
             self.prev_cursor_rect = None;
-            CaptureEvent::Frame {
-                tex: desktop_tex,
-                width: self.width,
-                height: self.height,
+
+            if let Some(tex) = acquired_tex {
+                self.sync_dimensions_from_tex(&tex);
+                self.desktop_cache_valid = false;
+                return CaptureEvent::Frame(CapturedFrame {
+                    tex,
+                    width: self.width,
+                    height: self.height,
+                    dupl_guard: Some(release_guard),
+                });
+            }
+
+            drop(release_guard);
+            if self.desktop_cache_valid
+                && let Some(desktop_tex) = self.desktop_bgra.clone()
+            {
+                return CaptureEvent::Frame(CapturedFrame {
+                    tex: desktop_tex,
+                    width: self.width,
+                    height: self.height,
+                    dupl_guard: None,
+                });
+            }
+            CaptureEvent::Timeout
+        }
+    }
+
+    fn sync_dimensions_from_tex(&mut self, tex: &ID3D11Texture2D) {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        if desc.Width != self.width || desc.Height != self.height {
+            self.width = desc.Width;
+            self.height = desc.Height;
+            self.desktop_bgra = None;
+            self.desktop_cache_valid = false;
+            self.composited_bgra = None;
+            self.composited_valid = false;
+            self.prev_cursor_rect = None;
+            if let Some(gpu) = self.gpu_cursor.as_mut() {
+                gpu.invalidate_surface_views();
             }
         }
     }
@@ -1695,13 +1763,9 @@ impl CaptureBackend {
         }
     }
 
-    fn try_acquire_newer(&mut self) -> Option<CaptureEvent> {
-        match self {
-            Self::Wgc(w) => w.try_acquire_newer(),
-            Self::Dxgi(d) => match d.acquire(0) {
-                CaptureEvent::Timeout => None,
-                other => Some(other),
-            },
+    fn release_active_frame(&mut self) {
+        if let Self::Wgc(w) = self {
+            w.release_active_frame();
         }
     }
 }
@@ -1886,6 +1950,9 @@ fn update_status(
         guard.encoder_name = encoder_name.to_string();
         guard.codec = codec;
         guard.ten_bit = ten_bit;
+        if !active {
+            guard.actual_fps = 0;
+        }
         guard.message = message;
     }
 }
@@ -1906,7 +1973,8 @@ pub fn run(
     let timer = HighResTimer::new();
 
     log_info!(
-        "Video pipeline starting: monitor={}, height={}, fps={}, codec={:?}, ten_bit={}, keep_stretched={}, idle_skip={}, backend={:?}",
+        "Video pipeline starting: follow_primary={}, monitor={}, height={}, fps={}, codec={:?}, ten_bit={}, keep_stretched={}, idle_skip={}, backend={:?}",
+        cfg.follow_primary,
         cfg.monitor,
         cfg.height,
         cfg.fps,
@@ -1944,7 +2012,7 @@ pub fn run(
             continue;
         }
 
-        let target = select_target(&targets, cfg.monitor);
+        let target = select_target(&targets, cfg.follow_primary, cfg.monitor);
         let (device, context) = match create_d3d11_device(&target.adapter) {
             Ok(pair) => pair,
             Err(e) => {
@@ -2049,6 +2117,10 @@ pub fn run(
             timer.as_ref(),
         );
 
+        if let Ok(mut guard) = status.lock() {
+            guard.actual_fps = 0;
+        }
+
         session.drain_into(&ring);
 
         if stop.load(Ordering::Relaxed) {
@@ -2086,9 +2158,25 @@ fn run_capture_loop(
     let mut last_encode_pts: i64 = 0;
     let mut has_encoded = false;
     let mut next_cfr_tick = clock::now();
+    let mut fps_window_start = Instant::now();
+    let mut fps_encoded_count: u32 = 0;
+    let mut last_reported_fps: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         if cfg.idle_frame_skip {
+            // Pace to at most `cfg.fps` BEFORE acquiring the next frame so we never hold a
+            // DXGI acquired frame (or WGC pool buffer) across a sleep and avoid double-acquiring.
+            if has_encoded {
+                let next_allowed = last_encode_pts + frame_interval;
+                let now = clock::now();
+                if now + 1_000 < next_allowed {
+                    sleep_100ns_with_timer(next_allowed - now, timer, stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+
             let timeout_ms = if !has_encoded {
                 50u32
             } else {
@@ -2101,39 +2189,8 @@ fn run_capture_loop(
             };
 
             match backend.acquire(timeout_ms) {
-                CaptureEvent::Frame {
-                    mut tex,
-                    mut width,
-                    mut height,
-                } => {
-                    // Pace to at most `cfg.fps`: if this frame arrived early (e.g. 144Hz monitor
-                    // recording at 60fps), wait cleanly until the next tick and pick up any newer
-                    // frame before running VideoProcessorBlt + encode.
-                    if has_encoded {
-                        let next_allowed = last_encode_pts + frame_interval;
-                        let now = clock::now();
-                        if now + 1_000 < next_allowed {
-                            sleep_100ns_with_timer(next_allowed - now, timer, stop);
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            match backend.try_acquire_newer() {
-                                Some(CaptureEvent::Frame {
-                                    tex: newer_tex,
-                                    width: nw,
-                                    height: nh,
-                                }) => {
-                                    tex = newer_tex;
-                                    width = nw;
-                                    height = nh;
-                                }
-                                Some(CaptureEvent::NeedReset(reason)) => return Some(reason),
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    if (width != session.src_w || height != session.src_h)
+                CaptureEvent::Frame(frame) => {
+                    if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
                             device,
                             context,
@@ -2141,27 +2198,38 @@ fn run_capture_loop(
                             gdi_name,
                             cfg,
                             backend.name(),
-                            width,
-                            height,
+                            frame.width,
+                            frame.height,
                             session,
                             ring,
                             status,
                         )
                     {
+                        drop(frame);
+                        backend.release_active_frame();
                         return Some(reason);
                     }
 
                     let pts = clock::now();
-                    if let Err(e) = encode_bgra_frame(session, &tex, pts, frame_interval, ring, fps)
-                    {
+                    if let Err(e) = convert_and_encode_frame(
+                        backend,
+                        session,
+                        frame,
+                        pts,
+                        frame_interval,
+                        ring,
+                        fps,
+                    ) {
                         return Some(format!("Encode failed: {e}"));
                     }
                     last_encode_pts = pts;
                     has_encoded = true;
+                    fps_encoded_count = fps_encoded_count.saturating_add(1);
                 }
                 CaptureEvent::Timeout => {
                     // Keepalive re-encode once per second when desktop is completely static so
                     // GOP keyframes and 2m30 replay duration tracking stay exact.
+                    // Intentionally excluded from `fps_encoded_count` so static desktop shows `0 fps`.
                     if has_encoded && (clock::now() - last_encode_pts) >= keepalive_interval {
                         let pts = clock::now();
                         if let Err(e) =
@@ -2186,8 +2254,8 @@ fn run_capture_loop(
 
             let poll_ms = if has_encoded { 0 } else { 16 };
             match backend.acquire(poll_ms) {
-                CaptureEvent::Frame { tex, width, height } => {
-                    if (width != session.src_w || height != session.src_h)
+                CaptureEvent::Frame(frame) => {
+                    if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
                             device,
                             context,
@@ -2195,23 +2263,33 @@ fn run_capture_loop(
                             gdi_name,
                             cfg,
                             backend.name(),
-                            width,
-                            height,
+                            frame.width,
+                            frame.height,
                             session,
                             ring,
                             status,
                         )
                     {
+                        drop(frame);
+                        backend.release_active_frame();
                         return Some(reason);
                     }
 
                     let pts = clock::now();
-                    if let Err(e) = encode_bgra_frame(session, &tex, pts, frame_interval, ring, fps)
-                    {
+                    if let Err(e) = convert_and_encode_frame(
+                        backend,
+                        session,
+                        frame,
+                        pts,
+                        frame_interval,
+                        ring,
+                        fps,
+                    ) {
                         return Some(format!("Encode failed: {e}"));
                     }
                     last_encode_pts = pts;
                     has_encoded = true;
+                    fps_encoded_count = fps_encoded_count.saturating_add(1);
                 }
                 CaptureEvent::Timeout => {
                     if has_encoded {
@@ -2222,6 +2300,7 @@ fn run_capture_loop(
                             return Some(format!("CFR repeat encode failed: {e}"));
                         }
                         last_encode_pts = pts;
+                        fps_encoded_count = fps_encoded_count.saturating_add(1);
                     }
                 }
                 CaptureEvent::NeedReset(reason) => return Some(reason),
@@ -2232,6 +2311,19 @@ fn run_capture_loop(
             if after - next_cfr_tick > frame_interval * 2 {
                 next_cfr_tick = after;
             }
+        }
+
+        let elapsed = fps_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let actual_fps = (fps_encoded_count as f64 / elapsed.as_secs_f64()).round() as u32;
+            if actual_fps != last_reported_fps {
+                if let Ok(mut guard) = status.lock() {
+                    guard.actual_fps = actual_fps;
+                }
+                last_reported_fps = actual_fps;
+            }
+            fps_encoded_count = 0;
+            fps_window_start = Instant::now();
         }
     }
 
@@ -2316,15 +2408,20 @@ fn recreate_session(
     Ok(())
 }
 
-fn encode_bgra_frame(
+fn convert_and_encode_frame(
+    backend: &mut CaptureBackend,
     session: &mut EncodeSession,
-    bgra_tex: &ID3D11Texture2D,
+    frame: CapturedFrame,
     pts_100ns: i64,
     duration_100ns: i64,
     ring: &Arc<Mutex<RingBuffer>>,
     fps: u32,
 ) -> Result<()> {
-    let nv12 = session.converter.convert(bgra_tex)?.clone();
+    // Convert on GPU via `VideoProcessorBlt`, then immediately release the acquired
+    // DXGI texture + `ReleaseFrame()` (or WGC pool frame) BEFORE invoking the encoder.
+    let conv_res = frame.convert_and_release(&mut session.converter);
+    backend.release_active_frame();
+    let nv12 = conv_res?;
     session.encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps)
 }
 
@@ -2423,8 +2520,14 @@ fn read_uleb128(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn select_target(targets: &[OutputTarget], requested: usize) -> &OutputTarget {
-    if let Some(t) = targets.get(requested) {
+fn select_target(
+    targets: &[OutputTarget],
+    follow_primary: bool,
+    requested: usize,
+) -> &OutputTarget {
+    if !follow_primary
+        && let Some(t) = targets.get(requested)
+    {
         return t;
     }
     targets

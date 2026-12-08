@@ -480,6 +480,32 @@ impl RingBuffer {
         self.slab.allocated_bytes()
     }
 
+    /// Configured hard memory ceiling in bytes (`0` = unbounded).
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Real average buffered bitrate in megabits per second (Mbps) across video + audio payloads.
+    ///
+    /// Returns `0.0` when fewer than 0.5 seconds of video are buffered or no bytes are used.
+    pub fn average_bitrate_mbps(&self) -> f64 {
+        if self.bytes_used == 0 {
+            return 0.0;
+        }
+        let (Some(first), Some(last)) = (self.video.front(), self.video.back()) else {
+            return 0.0;
+        };
+        let span = last.pts.saturating_sub(first.pts);
+        if span <= 0 {
+            return 0.0;
+        }
+        let span_secs = span as f64 / SECOND as f64;
+        if span_secs < 0.5 {
+            return 0.0;
+        }
+        (self.bytes_used as f64 * 8.0) / (span_secs * 1_000_000.0)
+    }
+
     /// Active video format, if configured.
     pub fn format(&self) -> Option<&VideoFormat> {
         self.format.as_ref()
@@ -863,5 +889,38 @@ mod tests {
         assert_eq!(ring.bytes_used(), 0);
         assert!(ring.format().is_none());
         assert!(ring.snapshot(4).is_none());
+    }
+
+    #[test]
+    fn average_bitrate_mbps_and_max_bytes() {
+        let mut ring = RingBuffer::new(30, 128 * 1024 * 1024);
+        assert_eq!(ring.max_bytes(), 128 * 1024 * 1024);
+        assert_eq!(ring.average_bitrate_mbps(), 0.0);
+
+        ring.reconfigure(30, 64 * 1024 * 1024, vec!["Mix".to_string()]);
+        assert_eq!(ring.max_bytes(), 64 * 1024 * 1024);
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67, 0x64]));
+
+        // Single packet or < 0.5s span -> 0.0 Mbps.
+        ring.push_video(make_pkt(0, true, 100_000, 1));
+        assert_eq!(ring.average_bitrate_mbps(), 0.0);
+        ring.push_video(make_pkt(400, false, 100_000, 2));
+        assert_eq!(ring.average_bitrate_mbps(), 0.0);
+
+        // Extend to 4.0s span with exact total bytes = 1,000,000 bytes (8,000,000 bits)
+        // => 8,000,000 / 4.0 / 1,000,000 = 2.0 Mbps.
+        ring.push_video(make_pkt(2000, true, 300_000, 3));
+        ring.push_video(make_pkt(4000, false, 450_000, 4));
+        ring.push_audio(0, make_pkt(2000, true, 50_000, 5));
+        assert_eq!(ring.bytes_used(), 1_000_000);
+
+        let mbps = ring.average_bitrate_mbps();
+        assert!(
+            (mbps - 2.0).abs() < 1e-9,
+            "expected 2.0 Mbps, got {mbps}"
+        );
+
+        ring.clear();
+        assert_eq!(ring.average_bitrate_mbps(), 0.0);
     }
 }

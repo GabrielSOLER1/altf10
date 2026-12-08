@@ -1,8 +1,8 @@
 //! Build script for `altf10`:
 //! 1. Exports `ALTF10_GIT_SHA` (7-char short commit hash) for GitHub update checks (`F3`).
 //! 2. On Windows MSVC, generates a zero-dependency Win32 `.res` resource file containing
-//!    a multi-size RGBA application icon (`16`, `32`, `48`, `256` px) and standard
-//!    `VS_VERSION_INFO`, passing both `.res` and `altf10.manifest` to `link.exe`.
+//!    a multi-size RGBA application icon (`16`, `32`, `48` px DIB + `256` px PNG) and
+//!    standard `VS_VERSION_INFO`, passing both `.res` and `altf10.manifest` to `link.exe`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -68,15 +68,21 @@ fn build_win32_res_file() -> Vec<u8> {
     // 1. Standard 32-byte empty Win32 `.res` sentinel header.
     write_res_record(&mut res, 0, 0, 0, &[]);
 
-    // 2. Render crisp multi-resolution RGBA icons (16, 32, 48, 256 px).
+    // 2. Render crisp multi-resolution RGBA icons:
+    //    16/32/48 px as 32bpp Win32 DIBs (~15 KB total) and 256 px as compressed PNG (~8 KB
+    //    instead of 270 KB uncompressed DIB — natively supported in RT_ICON since Vista/Win10/11).
     let sizes: [u32; 4] = [16, 32, 48, 256];
     let mut group_entries = Vec::new();
     for (idx, &sz) in sizes.iter().enumerate() {
         let icon_id = (idx + 1) as u16;
-        let dib = render_icon_dib(sz);
+        let payload = if sz >= 256 {
+            render_icon_png(sz)
+        } else {
+            render_icon_dib(sz)
+        };
         // RT_ICON = 3
-        write_res_record(&mut res, 3, icon_id, 0x0409, &dib);
-        group_entries.push((sz, dib.len() as u32, icon_id));
+        write_res_record(&mut res, 3, icon_id, 0x0409, &payload);
+        group_entries.push((sz, payload.len() as u32, icon_id));
     }
 
     // 3. RT_GROUP_ICON = 14, ID = 1.
@@ -124,6 +130,65 @@ fn write_res_record(out: &mut Vec<u8>, res_type: u16, res_id: u16, lang_id: u16,
     }
 }
 
+/// Sample the `altf10` indigo rounded badge + replay ring icon at pixel `(col, row)` (top-down)
+/// returning `[r, g, b, a]`.
+fn sample_icon_rgba(size: u32, col: usize, row_top: usize) -> [u8; 4] {
+    let half = size as f32 * 0.5;
+    let scale = size as f32 / 32.0;
+    let x = col as f32 + 0.5;
+    let y = row_top as f32 + 0.5;
+    let dx = (x - half) / scale;
+    let dy = (y - half) / scale;
+
+    // Rounded square badge SDF (half-extent 13.5, corner radius 6.5 in 32x32 space).
+    let qx = dx.abs() - 7.0;
+    let qy = dy.abs() - 7.0;
+    let badge_sdf = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - 6.5;
+    let badge_cov = (0.5 - badge_sdf * scale).clamp(0.0, 1.0);
+
+    if badge_cov <= 0.001 {
+        return [0, 0, 0, 0];
+    }
+
+    // Indigo gradient background.
+    let t = ((dx + dy + 27.0) / 54.0).clamp(0.0, 1.0);
+    let mut r = 109.0 + (79.0 - 109.0) * t;
+    let mut g = 91.0 + (70.0 - 91.0) * t;
+    let mut b = 250.0 + (229.0 - 250.0) * t;
+
+    // Crisp white replay arc + center dot.
+    let dist = dx.hypot(dy);
+    let angle = dy.atan2(dx);
+    let in_gap = angle > -2.35 && angle < -1.15;
+    let ring_cov = if !in_gap {
+        let d_ring = (dist - 7.8).abs() - 1.55;
+        (0.5 - d_ring * scale).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Arrowhead at top-left of arc (~-2.35 rad).
+    let ax = dx + 5.2;
+    let ay = dy + 5.6;
+    let arrow_cov = (0.5 - (ax.hypot(ay) - 2.3) * scale).clamp(0.0, 1.0);
+
+    // Center dot.
+    let dot_cov = (0.5 - (dist - 2.6) * scale).clamp(0.0, 1.0);
+
+    let fg = ring_cov.max(arrow_cov).max(dot_cov);
+    r = r * (1.0 - fg) + 255.0 * fg;
+    g = g * (1.0 - fg) + 255.0 * fg;
+    b = b * (1.0 - fg) + 255.0 * fg;
+
+    let a = (badge_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+    [
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        a,
+    ]
+}
+
 /// Render the `altf10` indigo rounded badge + replay ring icon as a 32bpp Win32 icon DIB.
 fn render_icon_dib(size: u32) -> Vec<u8> {
     let s = size as usize;
@@ -145,69 +210,307 @@ fn render_icon_dib(size: u32) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
-    let half = size as f32 * 0.5;
-    let scale = size as f32 / 32.0;
-
     // Bottom-up BGRA pixels.
     for row_bottom in 0..s {
-        let y = (s - 1 - row_bottom) as f32 + 0.5;
+        let row_top = s - 1 - row_bottom;
         for col in 0..s {
-            let x = col as f32 + 0.5;
-            let dx = (x - half) / scale;
-            let dy = (y - half) / scale;
-
-            // Rounded square badge SDF (half-extent 13.5, corner radius 6.5 in 32x32 space).
-            let qx = dx.abs() - 7.0;
-            let qy = dy.abs() - 7.0;
-            let badge_sdf =
-                (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - 6.5;
-            let badge_cov = (0.5 - badge_sdf * scale).clamp(0.0, 1.0);
-
-            if badge_cov <= 0.001 {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-
-            // Indigo gradient background.
-            let t = ((dx + dy + 27.0) / 54.0).clamp(0.0, 1.0);
-            let mut r = 109.0 + (79.0 - 109.0) * t;
-            let mut g = 91.0 + (70.0 - 91.0) * t;
-            let mut b = 250.0 + (229.0 - 250.0) * t;
-
-            // Crisp white replay arc + center dot.
-            let dist = dx.hypot(dy);
-            let angle = dy.atan2(dx);
-            let in_gap = angle > -2.35 && angle < -1.15;
-            let ring_cov = if !in_gap {
-                let d_ring = (dist - 7.8).abs() - 1.55;
-                (0.5 - d_ring * scale).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            // Arrowhead at top-left of arc (~-2.35 rad).
-            let ax = dx + 5.2;
-            let ay = dy + 5.6;
-            let arrow_cov = (0.5 - (ax.hypot(ay) - 2.3) * scale).clamp(0.0, 1.0);
-
-            // Center dot.
-            let dot_cov = (0.5 - (dist - 2.6) * scale).clamp(0.0, 1.0);
-
-            let fg = ring_cov.max(arrow_cov).max(dot_cov);
-            r = r * (1.0 - fg) + 255.0 * fg;
-            g = g * (1.0 - fg) + 255.0 * fg;
-            b = b * (1.0 - fg) + 255.0 * fg;
-
-            let a = (badge_cov * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.push(b.round().clamp(0.0, 255.0) as u8);
-            out.push(g.round().clamp(0.0, 255.0) as u8);
-            out.push(r.round().clamp(0.0, 255.0) as u8);
-            out.push(a);
+            let [r, g, b, a] = sample_icon_rgba(size, col, row_top);
+            out.extend_from_slice(&[b, g, r, a]);
         }
     }
 
     // AND mask (all 0s — alpha channel controls transparency for 32bpp icons).
     out.resize(out.len() + and_bytes, 0);
+    out
+}
+
+/// Render the `altf10` icon as a compressed 32bpp RGBA PNG (zero external dependencies).
+/// Uses Paeth scanline filtering + RFC 1951 fixed-Huffman LZ77 DEFLATE compression.
+fn render_icon_png(size: u32) -> Vec<u8> {
+    let s = size as usize;
+    let row_bytes = s * 4;
+    let mut raw_rows = vec![0u8; s * row_bytes];
+    for row in 0..s {
+        for col in 0..s {
+            let rgba = sample_icon_rgba(size, col, row);
+            let dst = row * row_bytes + col * 4;
+            raw_rows[dst..dst + 4].copy_from_slice(&rgba);
+        }
+    }
+
+    // Apply PNG filter type 4 (Paeth) to each scanline.
+    let mut filtered = Vec::with_capacity(s * (1 + row_bytes));
+    for row in 0..s {
+        filtered.push(4); // Filter = Paeth
+        let cur = &raw_rows[row * row_bytes..(row + 1) * row_bytes];
+        let prev = if row > 0 {
+            Some(&raw_rows[(row - 1) * row_bytes..row * row_bytes])
+        } else {
+            None
+        };
+        for i in 0..row_bytes {
+            let a = if i >= 4 { cur[i - 4] } else { 0 };
+            let b = prev.map_or(0, |p| p[i]);
+            let c = if i >= 4 {
+                prev.map_or(0, |p| p[i - 4])
+            } else {
+                0
+            };
+            filtered.push(cur[i].wrapping_sub(paeth_predictor(a, b, c)));
+        }
+    }
+
+    let idat_data = zlib_compress_fixed(&filtered);
+
+    let mut png = Vec::with_capacity(64 + idat_data.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+    // IHDR: width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filter=0, interlace=0
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&size.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&size.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    write_png_chunk(&mut png, *b"IHDR", &ihdr);
+    write_png_chunk(&mut png, *b"IDAT", &idat_data);
+    write_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = crc32_png(&kind, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32_png(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    #[inline]
+    fn write_lsb(&mut self, value: u32, bits: u8) {
+        self.bit_buf |= value << self.bit_count;
+        self.bit_count += bits;
+        while self.bit_count >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_count -= 8;
+        }
+    }
+
+    #[inline]
+    fn write_msb(&mut self, value: u32, bits: u8) {
+        let mut rev = 0u32;
+        for i in 0..bits {
+            rev = (rev << 1) | ((value >> i) & 1);
+        }
+        self.write_lsb(rev, bits);
+    }
+
+    fn write_fixed_lit_len(&mut self, sym: u16) {
+        match sym {
+            0..=143 => self.write_msb(0x30 + u32::from(sym), 8),
+            144..=255 => self.write_msb(0x190 + u32::from(sym - 144), 9),
+            256..=279 => self.write_msb(u32::from(sym - 256), 7),
+            280..=287 => self.write_msb(0xC0 + u32::from(sym - 280), 8),
+            _ => unreachable!(),
+        }
+    }
+
+    fn write_match(&mut self, length: usize, distance: usize) {
+        // RFC 1951 length encoding (3..=258).
+        const LEN_BASE: [u16; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+            115, 131, 163, 195, 227, 258,
+        ];
+        const LEN_EXTRA: [u8; 29] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+        ];
+        let l = length as u16;
+        let mut l_idx = 28usize;
+        for i in 0..28 {
+            if l < LEN_BASE[i + 1] {
+                l_idx = i;
+                break;
+            }
+        }
+        self.write_fixed_lit_len(257 + l_idx as u16);
+        if LEN_EXTRA[l_idx] > 0 {
+            self.write_lsb(u32::from(l - LEN_BASE[l_idx]), LEN_EXTRA[l_idx]);
+        }
+
+        // RFC 1951 distance encoding (1..=32768).
+        const DIST_BASE: [u16; 30] = [
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+            1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+        ];
+        const DIST_EXTRA: [u8; 30] = [
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+            12, 13, 13,
+        ];
+        let d = distance as u16;
+        let mut d_idx = 29usize;
+        for i in 0..29 {
+            if d < DIST_BASE[i + 1] {
+                d_idx = i;
+                break;
+            }
+        }
+        self.write_msb(d_idx as u32, 5);
+        if DIST_EXTRA[d_idx] > 0 {
+            self.write_lsb(u32::from(d - DIST_BASE[d_idx]), DIST_EXTRA[d_idx]);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_count > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+/// Minimal RFC 1950 zlib + RFC 1951 fixed-Huffman LZ77 compressor (zero dependencies).
+fn zlib_compress_fixed(data: &[u8]) -> Vec<u8> {
+    const HASH_BITS: usize = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const MAX_DIST: usize = 32_768;
+    const MAX_LEN: usize = 258;
+
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut prev = vec![u32::MAX; data.len()];
+
+    let hash3 = |pos: usize| -> usize {
+        let v = (usize::from(data[pos]) << 10)
+            ^ (usize::from(data[pos + 1]) << 5)
+            ^ usize::from(data[pos + 2]);
+        v & (HASH_SIZE - 1)
+    };
+
+    let mut bw = BitWriter::new(data.len() / 4 + 64);
+    bw.write_lsb(1, 1); // BFINAL = 1
+    bw.write_lsb(1, 2); // BTYPE = 01 (Fixed Huffman)
+
+    let n = data.len();
+    let mut pos = 0usize;
+    while pos < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+
+        if pos + 3 <= n {
+            let h = hash3(pos);
+            let mut cand = head[h];
+            prev[pos] = cand;
+            head[h] = pos as u32;
+
+            let max_len = MAX_LEN.min(n - pos);
+            let mut steps = 0usize;
+            while cand != u32::MAX && steps < 32 {
+                let c = cand as usize;
+                let dist = pos - c;
+                if dist > MAX_DIST {
+                    break;
+                }
+                if data[c] == data[pos]
+                    && data[c + 1] == data[pos + 1]
+                    && data[c + 2] == data[pos + 2]
+                {
+                    let mut m = 3usize;
+                    while m < max_len && data[c + m] == data[pos + m] {
+                        m += 1;
+                    }
+                    if m > best_len {
+                        best_len = m;
+                        best_dist = dist;
+                        if m == max_len {
+                            break;
+                        }
+                    }
+                }
+                cand = prev[c];
+                steps += 1;
+            }
+        }
+
+        if best_len >= 3 {
+            bw.write_match(best_len, best_dist);
+            let end = (pos + best_len).min(n);
+            for (offset, slot) in prev[(pos + 1)..end].iter_mut().enumerate() {
+                let p = pos + 1 + offset;
+                if p + 3 <= n {
+                    let h = hash3(p);
+                    *slot = head[h];
+                    head[h] = p as u32;
+                }
+            }
+            pos += best_len;
+        } else {
+            bw.write_fixed_lit_len(u16::from(data[pos]));
+            pos += 1;
+        }
+    }
+
+    bw.write_fixed_lit_len(256); // End of block
+    let deflate = bw.finish();
+
+    let mut out = Vec::with_capacity(2 + deflate.len() + 4);
+    out.push(0x78); // CMF: DEFLATE, 32 KiB window
+    out.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
+    out.extend_from_slice(&deflate);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
     out
 }
 

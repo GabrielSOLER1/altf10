@@ -29,13 +29,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HICON, HMENU, IsWindow, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    HICON, HMENU, IDYES, IsWindow, KillTimer, MB_ICONINFORMATION, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -48,23 +49,27 @@ use crate::util::{self, TrayIconState, UpdateCheckResult};
 
 pub const WINDOW_CLASS: PCWSTR = w!("altf10.TrayWindow");
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
+pub const WM_SELF_UPDATE_QUIT: u32 = WM_APP + 11;
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_SAVE_DONE: u32 = WM_APP + 2;
 const WM_APPLY_CONFIG: u32 = WM_APP + 3;
 const WM_UPDATE_RESULT: u32 = WM_APP + 4;
+const WM_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 5;
 
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
 
 const TIMER_STATUS: usize = 1;
 const TIMER_FLASH_RESET: usize = 2;
+const TIMER_DISPLAY_CHANGE: usize = 3;
 
 const IDM_SAVE: usize = 2001;
 const IDM_PAUSE_RESUME: usize = 2002;
 const IDM_MUTE_MIC: usize = 2003;
 const IDM_OPEN_LAST_CLIP: usize = 2004;
 const IDM_COPY_LAST_CLIP: usize = 2009;
+const IDM_TRIM_LAST_CLIP: usize = 2010;
 const IDM_OPEN_FOLDER: usize = 2005;
 const IDM_SETTINGS: usize = 2006;
 const IDM_CHECK_UPDATES: usize = 2008;
@@ -117,6 +122,8 @@ struct AppState {
     hotkey_registered: bool,
     saving_in_progress: bool,
     checking_updates: bool,
+    downloading_update: bool,
+    status_tick: u64,
     flash_saving: bool,
     last_icon_state: TrayIconState,
     last_tooltip: String,
@@ -247,6 +254,8 @@ pub fn run(first_run: bool) {
             hotkey_registered: false,
             saving_in_progress: false,
             checking_updates: false,
+            downloading_update: false,
+            status_tick: 0,
             flash_saving: false,
             last_icon_state: TrayIconState::Active,
             last_tooltip: String::new(),
@@ -255,7 +264,7 @@ pub fn run(first_run: bool) {
 
         add_tray_icon(&mut state);
         register_hotkey(&mut state, true);
-        SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
+        SetTimer(Some(hwnd), TIMER_STATUS, 1000, None);
 
         if first_run {
             let hk = util::format_hotkey(state.cfg.hotkey_mods, state.cfg.hotkey_vk);
@@ -381,10 +390,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_DISPLAYCHANGE => {
+                // Coalesce rapid display topology switches (e.g. virtual monitor attach/detach or game resolution changes).
+                SetTimer(Some(hwnd), TIMER_DISPLAY_CHANGE, 500, None);
+                return LRESULT(0);
+            }
             WM_SHOW_SETTINGS => {
                 if let Some(st) = ptr.as_mut() {
                     open_settings(st);
                 }
+                return LRESULT(0);
+            }
+            WM_SELF_UPDATE_QUIT => {
+                crate::log_info!("Self-update staged; exiting cleanly for binary swap");
+                let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
             WM_COMMAND => {
@@ -400,6 +419,19 @@ unsafe extern "system" fn tray_wnd_proc(
                             }
                         }
                         IDM_COPY_LAST_CLIP => copy_last_clip(st),
+                        IDM_TRIM_LAST_CLIP => {
+                            if let Some(path) = st.last_saved_path.clone()
+                                && path.exists()
+                            {
+                                settings::open_trim_dialog(
+                                    st.hwnd,
+                                    path,
+                                    st.cfg.theme,
+                                    st.cfg.language,
+                                    st.cfg.copy_to_clipboard,
+                                );
+                            }
+                        }
                         IDM_OPEN_FOLDER => {
                             let dir = util::resolve_output_dir(&st.cfg.output_dir);
                             util::open_folder(&dir);
@@ -418,13 +450,32 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Some(st) = ptr.as_mut() {
                     match wparam.0 {
                         TIMER_STATUS => {
-                            tick_games_only(st);
-                            refresh_tray_status(st, false);
+                            st.status_tick = st.status_tick.wrapping_add(1);
+                            if settings::is_open() {
+                                settings::update_live_status(&live_status_text(st));
+                            }
+                            if st.status_tick.is_multiple_of(2) {
+                                tick_games_only(st);
+                                refresh_tray_status(st, false);
+                            }
                         }
                         TIMER_FLASH_RESET => {
                             let _ = KillTimer(Some(hwnd), TIMER_FLASH_RESET);
                             st.flash_saving = false;
                             refresh_tray_status(st, true);
+                        }
+                        TIMER_DISPLAY_CHANGE => {
+                            let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGE);
+                            if !st.is_effectively_paused() && st.pipeline.is_some() {
+                                crate::log_info!(
+                                    "Display topology changed (WM_DISPLAYCHANGE); restarting capture pipeline"
+                                );
+                                restart_pipeline(st);
+                                refresh_tray_status(st, true);
+                                if settings::is_open() {
+                                    settings::update_live_status(&live_status_text(st));
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -461,9 +512,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_UPDATE_DOWNLOAD_DONE => {
+                let res_ptr = lparam.0 as *mut Result<PathBuf, String>;
+                if !res_ptr.is_null() {
+                    let outcome = Box::from_raw(res_ptr);
+                    if let Some(st) = ptr.as_mut() {
+                        handle_update_download_done(st, *outcome);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER_STATUS);
                 let _ = KillTimer(Some(hwnd), TIMER_FLASH_RESET);
+                let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGE);
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 if let Some(st) = ptr.as_mut() {
                     if st.hotkey_registered {
@@ -492,6 +554,21 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+/// Stop the active pipeline (if any), start a fresh one, and sync the Settings VU handle if open.
+fn restart_pipeline(st: &mut AppState) {
+    if let Some(old_pipeline) = st.pipeline.take() {
+        old_pipeline.stop();
+    }
+    st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+    if settings::is_open()
+        && let Some(ref pipeline) = st.pipeline
+    {
+        unsafe {
+            settings::update_mic_level_handle(pipeline.mic_level_handle());
+        }
+    }
+}
+
 /// Reconcile the live `Pipeline` against all pause flags without ever clobbering `manual_paused`.
 fn sync_pipeline_state(st: &mut AppState) {
     if st.is_effectively_paused() {
@@ -505,7 +582,7 @@ fn sync_pipeline_state(st: &mut AppState) {
             }
         }
     } else if st.pipeline.is_none() {
-        st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+        restart_pipeline(st);
     }
 }
 
@@ -791,23 +868,33 @@ unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
             }
             UpdateCheckResult::UpdateAvailable { latest_sha, url } => {
                 crate::log_info!("Update check: newer build {latest_sha} available at {url}");
-                util::open_url(&url);
-                if st.is_fr() {
-                    show_balloon(
-                        st.hwnd,
-                        "Mise à jour disponible",
-                        &format!(
-                            "Nouvelle version ({latest_sha}) disponible — page GitHub ouverte."
-                        ),
-                        NIIF_INFO,
-                    );
+                let fr = st.is_fr();
+                let title = if fr {
+                    util::wide("Mise à jour disponible")
                 } else {
-                    show_balloon(
-                        st.hwnd,
-                        "Update available",
-                        &format!("Newer build ({latest_sha}) available — opened GitHub release page."),
-                        NIIF_INFO,
-                    );
+                    util::wide("Update available")
+                };
+                let prompt = if fr {
+                    util::wide(&format!(
+                        "Une nouvelle version d'altf10 ({latest_sha}) est disponible.\n\n\
+                         Voulez-vous la télécharger et l'installer automatiquement maintenant ?\n\
+                         (altf10 redémarrera automatiquement après l'installation.)"
+                    ))
+                } else {
+                    util::wide(&format!(
+                        "A newer build of altf10 ({latest_sha}) is available.\n\n\
+                         Download and install it automatically now?\n\
+                         (altf10 will restart automatically after installation.)"
+                    ))
+                };
+                let choice = MessageBoxW(
+                    Some(st.hwnd),
+                    PCWSTR(prompt.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_YESNO | MB_ICONINFORMATION,
+                );
+                if choice == IDYES {
+                    start_tray_update_download(st);
                 }
             }
             UpdateCheckResult::Error(err) => {
@@ -827,6 +914,89 @@ unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
                         NIIF_ERROR,
                     );
                 }
+            }
+        }
+    }
+}
+
+unsafe fn start_tray_update_download(st: &mut AppState) {
+    if st.downloading_update {
+        return;
+    }
+    st.downloading_update = true;
+    unsafe {
+        if st.is_fr() {
+            show_balloon(
+                st.hwnd,
+                "Téléchargement en cours",
+                "Téléchargement de la nouvelle version d'altf10...",
+                NIIF_INFO | NIIF_NOSOUND,
+            );
+        } else {
+            show_balloon(
+                st.hwnd,
+                "Downloading update",
+                "Downloading the latest altf10 build...",
+                NIIF_INFO | NIIF_NOSOUND,
+            );
+        }
+    }
+    let hwnd_raw = st.hwnd.0 as usize;
+    let res = thread::Builder::new()
+        .name("altf10-update-dl".to_string())
+        .spawn(move || {
+            let outcome = util::download_update_binary();
+            let target = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(Some(target)).as_bool() {
+                    let raw = Box::into_raw(Box::new(outcome));
+                    if PostMessageW(
+                        Some(target),
+                        WM_UPDATE_DOWNLOAD_DONE,
+                        WPARAM(0),
+                        LPARAM(raw as isize),
+                    )
+                    .is_err()
+                    {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+        });
+    if let Err(e) = res {
+        st.downloading_update = false;
+        crate::log_info!("Failed to spawn update download thread: {e}");
+    }
+}
+
+unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf, String>) {
+    st.downloading_update = false;
+    let fr = st.is_fr();
+    unsafe {
+        match outcome {
+            Ok(new_exe) => match util::launch_self_update_script(&new_exe) {
+                Ok(()) => {
+                    crate::log_info!("Self-update script launched; closing altf10 for swap");
+                    let _ = DestroyWindow(st.hwnd);
+                }
+                Err(err) => {
+                    crate::log_info!("Failed to launch self-update script: {err}");
+                    let title = if fr {
+                        "Échec de la mise à jour"
+                    } else {
+                        "Update failed"
+                    };
+                    show_balloon(st.hwnd, title, &err, NIIF_ERROR);
+                }
+            },
+            Err(err) => {
+                crate::log_info!("Update download failed: {err}");
+                let title = if fr {
+                    "Échec du téléchargement"
+                } else {
+                    "Download failed"
+                };
+                show_balloon(st.hwnd, title, &err, NIIF_ERROR);
             }
         }
     }
@@ -919,6 +1089,18 @@ unsafe fn show_context_menu(st: &AppState) {
                 w!("Copy last clip")
             };
             let _ = AppendMenuW(hmenu, MF_STRING, IDM_COPY_LAST_CLIP, copy_label);
+
+            let trim_label = if fr {
+                w!("Découper le dernier clip...")
+            } else {
+                w!("Trim last clip...")
+            };
+            let trim_flags = if last_path.exists() {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = AppendMenuW(hmenu, trim_flags, IDM_TRIM_LAST_CLIP, trim_label);
         }
 
         let folder_label = if fr {
@@ -940,7 +1122,7 @@ unsafe fn show_context_menu(st: &AppState) {
         } else {
             w!("Check for updates...")
         };
-        let update_flags = if st.checking_updates {
+        let update_flags = if st.checking_updates || st.downloading_update {
             MF_STRING | MF_GRAYED
         } else {
             MF_STRING
@@ -1004,17 +1186,19 @@ fn live_status_text(st: &AppState) -> String {
         .map(Pipeline::status)
         .unwrap_or_default();
 
-    let (buffered_secs, ring_alloc_mb, fmt_opt) = st
+    let (buffered_secs, ring_alloc_mb, ring_max_mb, avg_mbps, fmt_opt) = st
         .ring
         .lock()
         .map(|r| {
             (
                 r.buffered_seconds(),
                 r.allocated_bytes() / (1024 * 1024),
+                r.max_bytes() / (1024 * 1024),
+                r.average_bitrate_mbps(),
                 r.format().cloned(),
             )
         })
-        .unwrap_or((0, 0, None));
+        .unwrap_or((0, 0, 0, 0.0, None));
 
     let mem_mb = ram_mb.unwrap_or(ring_alloc_mb);
 
@@ -1034,12 +1218,26 @@ fn live_status_text(st: &AppState) -> String {
         } else {
             format!("{codec}{bit_tag}, {}", status.backend)
         };
-        let geom = if let Some(fmt) = fmt_opt {
-            format!("{}x{} @ {} fps", fmt.width, fmt.height, fmt.fps)
+        let res_tag = if let Some(ref fmt) = fmt_opt {
+            format!("{}p", fmt.height)
         } else if st.cfg.resolution > 0 {
-            format!("{}p @ {} fps", st.cfg.resolution, st.cfg.fps)
+            format!("{}p", st.cfg.resolution)
         } else {
-            format!("Native @ {} fps", st.cfg.fps)
+            "Native".to_string()
+        };
+        let fps_str = if status.actual_fps == 0 {
+            if fr {
+                "0 fps (veille)".to_string()
+            } else {
+                "0 fps (idle)".to_string()
+            }
+        } else {
+            format!("{} fps", status.actual_fps)
+        };
+        let bitrate_tag = if avg_mbps > 0.05 {
+            format!(" • {avg_mbps:.1} Mbps")
+        } else {
+            String::new()
         };
         let target_dur = util::format_duration_short(st.cfg.replay_seconds);
         let dur_str = if buffered_secs + 2 >= st.cfg.replay_seconds {
@@ -1047,6 +1245,13 @@ fn live_status_text(st: &AppState) -> String {
         } else {
             format!("{}/{}", util::format_duration_short(buffered_secs), target_dur)
         };
+        let est_cap = st.cfg.estimate_ram_mb() as usize;
+        let cap_mb = if est_cap > 0 {
+            est_cap
+        } else {
+            ring_max_mb.max(1)
+        };
+        let buf_unit = if fr { "Mo" } else { "MB" };
         let mic_tag = if st.cfg.record_mic && st.cfg.mic_muted {
             if fr { " • Micro coupé" } else { " • Mic muted" }
         } else {
@@ -1054,7 +1259,7 @@ fn live_status_text(st: &AppState) -> String {
         };
         let active_word = if fr { "Actif" } else { "Active" };
         format!(
-            "● {active_word} — {geom} ({encoder_tag}) • {dur_str} • {mem_mb} {ram_unit}{mic_tag}"
+            "● {active_word} — {res_tag} • {fps_str}{bitrate_tag} ({encoder_tag}) • {dur_str} • {ring_alloc_mb}/{cap_mb} {buf_unit}{mic_tag}"
         )
     } else if !status.message.is_empty() {
         format!("● {} • {mem_mb} {ram_unit}", status.message)
@@ -1504,10 +1709,7 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
     if !st.is_effectively_paused() {
         if pipeline_changed || st.pipeline.is_none() {
             crate::log_info!("Configuration changed; restarting capture pipeline");
-            if let Some(old_pipeline) = st.pipeline.take() {
-                old_pipeline.stop();
-            }
-            st.pipeline = Some(Pipeline::start(&st.cfg, Arc::clone(&st.ring)));
+            restart_pipeline(st);
         } else if mic_mute_changed
             && let Some(ref pipeline) = st.pipeline
         {
@@ -1524,6 +1726,7 @@ unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
 
 fn pipeline_needs_restart(old: &Config, new: &Config) -> bool {
     old.replay_seconds != new.replay_seconds
+        || old.follow_primary != new.follow_primary
         || old.monitor != new.monitor
         || old.resolution != new.resolution
         || old.fps != new.fps
@@ -1543,5 +1746,7 @@ fn pipeline_needs_restart(old: &Config, new: &Config) -> bool {
         || old.record_mic != new.record_mic
         || old.mic_device != new.mic_device
         || old.mic_volume != new.mic_volume
+        || old.mic_noise_gate_db != new.mic_noise_gate_db
+        || old.mic_highpass != new.mic_highpass
         || old.separate_audio_tracks != new.separate_audio_tracks
 }
