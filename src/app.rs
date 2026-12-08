@@ -15,9 +15,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -29,14 +27,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    HICON, HMENU, IDYES, IsWindow, KillTimer, MB_ICONINFORMATION, MB_YESNO, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    HICON, HMENU, IDYES, IsDialogMessageW, IsWindow, KillTimer, MB_ICONINFORMATION, MB_YESNO,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -214,6 +212,9 @@ pub fn run(first_run: bool) {
         {
             crate::log_info!("Failed to write initial config.toml: {e}");
         }
+        if cfg.autostart {
+            util::set_autostart(true);
+        }
 
         let ring = Arc::new(Mutex::new(RingBuffer::new(
             cfg.replay_seconds,
@@ -274,7 +275,7 @@ pub fn run(first_run: bool) {
                     hwnd,
                     "altf10 est actif",
                     &format!(
-                        "Appuyez sur {hk} pour enregistrer les {dur} dernières secondes. Clic droit sur l'icône pour les Paramètres."
+                        "Appuyez sur {hk} pour enregistrer les dernières {dur}. Clic droit sur l'icône pour les Paramètres."
                     ),
                     NIIF_INFO,
                 );
@@ -295,6 +296,13 @@ pub fn run(first_run: bool) {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if settings::active_dialog_hwnds()
+                .into_iter()
+                .flatten()
+                .any(|dlg| IsDialogMessageW(dlg, &msg).as_bool())
+            {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -580,6 +588,7 @@ fn sync_pipeline_state(st: &mut AppState) {
             if let Ok(mut ring) = st.ring.lock() {
                 ring.clear_and_shrink();
             }
+            util::trim_working_set();
         }
     } else if st.pipeline.is_none() {
         restart_pipeline(st);
@@ -1482,10 +1491,8 @@ unsafe fn trigger_save(st: &mut AppState) {
     let spawn_res = thread::Builder::new()
         .name("altf10-save".to_string())
         .spawn(move || {
-            // Lower worker priority (`C4`) so MP4 muxing & disk flush never cause frame-time spikes in games.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            // Lower worker priority + enable EcoQoS & background I/O so MP4 muxing & disk flush never cause frame-time spikes in games.
+            util::enable_background_save_thread_qos();
 
             let clip_opt = ring.lock().ok().and_then(|r| r.snapshot(replay_seconds));
             let result = match clip_opt {
