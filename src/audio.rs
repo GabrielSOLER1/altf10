@@ -1892,16 +1892,16 @@ pub fn run(
             produced_frames += 1;
         }
 
-        // Sleep until the next AAC frame is due (capped to 15 ms for responsive shutdown).
+        // Sleep until 2 AAC frames (~42.6 ms) are ready (capped to 42 ms for responsive shutdown).
         let next_due =
-            origin_pts + samples_to_ticks(mix_sample_cursor + AAC_FRAME_SAMPLES as i64);
+            origin_pts + samples_to_ticks(mix_sample_cursor + (AAC_FRAME_SAMPLES as i64) * 2);
         let remaining_ticks = next_due - (clock::now() - MIX_DELAY_TICKS);
         let sleep_ms = if remaining_ticks <= 0 {
             1
         } else {
             (remaining_ticks as u64)
                 .div_ceil(clock::MILLISECOND as u64)
-                .clamp(1, 15)
+                .clamp(1, 42)
         };
         thread::sleep(Duration::from_millis(sleep_ms));
     }
