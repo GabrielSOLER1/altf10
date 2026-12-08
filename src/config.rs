@@ -297,16 +297,41 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let dir = Self::dir();
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(Self::path(), self.to_toml())
+        self.save_to(&Self::path())
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        use std::io::Write;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_toml())
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(self.to_toml().as_bytes())?;
+            file.sync_data()?;
+            drop(file);
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     pub fn video_config(&self) -> VideoCaptureConfig {
@@ -687,5 +712,48 @@ mod tests {
         // 12 Mbps * 152s / 8 = ~217 MiB + ~3.5 MiB audio ≈ 220 MiB
         let est = cfg.estimate_ram_mb();
         assert!((210..=235).contains(&est), "unexpected estimate: {est} MiB");
+    }
+
+    #[test]
+    fn save_to_is_atomic_leaves_no_tmp_and_overwrites() {
+        let unique = format!(
+            "altf10_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let cfg_path = dir.join("config.toml");
+        let tmp_path = dir.join("config.toml.tmp");
+
+        let first = Config {
+            replay_seconds: 90,
+            fps: 120,
+            codec: VideoCodecPref::Hevc,
+            ..Config::default()
+        };
+        first.save_to(&cfg_path).unwrap();
+        assert!(cfg_path.exists());
+        assert!(!tmp_path.exists());
+        let read_first = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(Config::from_toml(&read_first), first);
+
+        let second = Config {
+            replay_seconds: 240,
+            fps: 60,
+            codec: VideoCodecPref::Av1,
+            ten_bit: true,
+            output_dir: r"C:\Clips".to_string(),
+            ..Config::default()
+        };
+        second.save_to(&cfg_path).unwrap();
+        assert!(cfg_path.exists());
+        assert!(!tmp_path.exists());
+        let read_second = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(Config::from_toml(&read_second), second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
