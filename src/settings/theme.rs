@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HFONT, HGDIOBJ, LOGFONTW, OUT_DEFAULT_PRECIS, ReleaseDC, ScreenToClient, SelectObject,
     SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS};
+use windows::Win32::UI::Controls::{
+    BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
@@ -52,6 +54,9 @@ pub(crate) struct Palette {
     pub banner_bg: COLORREF,
     pub tab_active_bg: COLORREF,
     pub tab_inactive_bg: COLORREF,
+    pub tab_hover_bg: COLORREF,
+    pub tab_pressed_bg: COLORREF,
+    pub capture_bg: COLORREF,
     pub divider: COLORREF,
     pub vu_track: COLORREF,
     pub vu_border: COLORREF,
@@ -77,6 +82,9 @@ impl Palette {
                 banner_bg: rgb(33, 35, 48),
                 tab_active_bg: rgb(42, 44, 58),
                 tab_inactive_bg: rgb(29, 30, 38),
+                tab_hover_bg: rgb(38, 40, 52),
+                tab_pressed_bg: rgb(48, 51, 68),
+                capture_bg: rgb(38, 40, 66),
                 divider: rgb(52, 54, 68),
                 vu_track: rgb(30, 32, 42),
                 vu_border: rgb(64, 68, 86),
@@ -99,6 +107,9 @@ impl Palette {
                 banner_bg: rgb(233, 237, 248),
                 tab_active_bg: rgb(255, 255, 255),
                 tab_inactive_bg: rgb(235, 238, 246),
+                tab_hover_bg: rgb(242, 245, 252),
+                tab_pressed_bg: rgb(224, 229, 244),
+                capture_bg: rgb(234, 237, 255),
                 divider: rgb(214, 218, 230),
                 vu_track: rgb(228, 232, 242),
                 vu_border: rgb(196, 202, 218),
@@ -127,7 +138,11 @@ pub(crate) struct ThemeResources {
     pub banner_brush: HBRUSH,
     pub tab_active_brush: HBRUSH,
     pub tab_inactive_brush: HBRUSH,
+    pub tab_hover_brush: HBRUSH,
+    pub tab_pressed_brush: HBRUSH,
+    pub capture_brush: HBRUSH,
     pub accent_brush: HBRUSH,
+    pub warning_brush: HBRUSH,
     pub divider_brush: HBRUSH,
     pub focus_brush: HBRUSH,
     pub vu_track_brush: HBRUSH,
@@ -154,7 +169,11 @@ impl ThemeResources {
                 banner_brush: CreateSolidBrush(p.banner_bg),
                 tab_active_brush: CreateSolidBrush(p.tab_active_bg),
                 tab_inactive_brush: CreateSolidBrush(p.tab_inactive_bg),
+                tab_hover_brush: CreateSolidBrush(p.tab_hover_bg),
+                tab_pressed_brush: CreateSolidBrush(p.tab_pressed_bg),
+                capture_brush: CreateSolidBrush(p.capture_bg),
                 accent_brush: CreateSolidBrush(p.accent),
+                warning_brush: CreateSolidBrush(p.warning),
                 divider_brush: CreateSolidBrush(p.divider),
                 focus_brush: CreateSolidBrush(p.focus_ring),
                 vu_track_brush: CreateSolidBrush(p.vu_track),
@@ -185,7 +204,11 @@ impl Drop for ThemeResources {
                 self.banner_brush,
                 self.tab_active_brush,
                 self.tab_inactive_brush,
+                self.tab_hover_brush,
+                self.tab_pressed_brush,
+                self.capture_brush,
                 self.accent_brush,
+                self.warning_brush,
                 self.divider_brush,
                 self.focus_brush,
                 self.vu_track_brush,
@@ -313,8 +336,9 @@ pub(crate) unsafe fn apply_dark_theme_to_controls(
     }
 }
 
-/// Paint one of the custom-themed Dark/Light tab buttons (`BS_OWNERDRAW`) with an indigo accent
-/// underline when active and a crisp high-contrast keyboard focus ring when focused (`ODS_FOCUS`).
+/// Paint one of the custom-themed Dark/Light tab buttons (`BS_OWNERDRAW`) with active accent
+/// underline, hover/pressed visual states, and a crisp keyboard focus ring (`ODS_FOCUS`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_tab_button(
     theme: &ThemeResources,
     dpi: i32,
@@ -322,20 +346,23 @@ pub(crate) unsafe fn draw_tab_button(
     font_bold: HFONT,
     dis: &DRAWITEMSTRUCT,
     active: bool,
+    hovered: bool,
 ) {
     unsafe {
         let hdc = dis.hDC;
         let rc = dis.rcItem;
+        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
 
-        FillRect(
-            hdc,
-            &rc,
-            if active {
-                theme.tab_active_brush
-            } else {
-                theme.tab_inactive_brush
-            },
-        );
+        let bg_brush = if pressed {
+            theme.tab_pressed_brush
+        } else if active {
+            theme.tab_active_brush
+        } else if hovered {
+            theme.tab_hover_brush
+        } else {
+            theme.tab_inactive_brush
+        };
+        FillRect(hdc, &rc, bg_brush);
 
         let accent_h = scale_px(2, dpi).max(2);
         if active {
@@ -346,11 +373,15 @@ pub(crate) unsafe fn draw_tab_button(
                 bottom: rc.bottom,
             };
             FillRect(hdc, &bar, theme.accent_brush);
+        } else if pressed {
+            FrameRect(hdc, &rc, theme.accent_brush);
+        } else if hovered {
+            FrameRect(hdc, &rc, theme.vu_border_brush);
         } else {
             FrameRect(hdc, &rc, theme.divider_brush);
         }
 
-        // Keyboard focus indicator for `Tab` navigation (clearly visible in both Dark and Light mode).
+        // Keyboard focus indicator for `Tab` / arrow-key navigation.
         if (dis.itemState.0 & ODS_FOCUS.0) != 0 {
             let inset = scale_px(2, dpi).max(2);
             let bottom_inset = if active { accent_h + 1 } else { inset };
@@ -373,13 +404,140 @@ pub(crate) unsafe fn draw_tab_button(
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(
                 hdc,
-                if active {
+                if active || pressed || hovered {
                     theme.palette.text
                 } else {
                     theme.palette.muted
                 },
             );
             let mut text_rc = rc;
+            if pressed {
+                text_rc.top += 1;
+                text_rc.bottom += 1;
+            }
+            let _ = DrawTextW(
+                hdc,
+                &mut text_buf[..len as usize],
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = SelectObject(hdc, prev_font);
+        }
+    }
+}
+
+/// Paint an owner-drawn hotkey capture button (`BS_OWNERDRAW`) with accent highlight/border while
+/// capturing, amber border when colliding with another hotkey, and hover/pressed/focus states.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_hotkey_button(
+    theme: &ThemeResources,
+    dpi: i32,
+    font_ui: HFONT,
+    font_bold: HFONT,
+    dis: &DRAWITEMSTRUCT,
+    capturing: bool,
+    colliding: bool,
+    disabled_binding: bool,
+    hovered: bool,
+) {
+    unsafe {
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+
+        let bg_brush = if capturing {
+            theme.capture_brush
+        } else if pressed {
+            theme.tab_pressed_brush
+        } else if hovered {
+            theme.tab_hover_brush
+        } else {
+            theme.input_brush
+        };
+        FillRect(hdc, &rc, bg_brush);
+
+        // Crisp border: 2px accent when capturing, 2px amber when colliding, 1px subtle otherwise.
+        if capturing || colliding {
+            let border_brush = if capturing {
+                theme.accent_brush
+            } else {
+                theme.warning_brush
+            };
+            let border_w = scale_px(2, dpi).max(2);
+            let top_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: (rc.top + border_w).min(rc.bottom),
+            };
+            let bot_rc = RECT {
+                left: rc.left,
+                top: (rc.bottom - border_w).max(rc.top),
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            let left_rc = RECT {
+                left: rc.left,
+                top: rc.top,
+                right: (rc.left + border_w).min(rc.right),
+                bottom: rc.bottom,
+            };
+            let right_rc = RECT {
+                left: (rc.right - border_w).max(rc.left),
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            FillRect(hdc, &top_rc, border_brush);
+            FillRect(hdc, &bot_rc, border_brush);
+            FillRect(hdc, &left_rc, border_brush);
+            FillRect(hdc, &right_rc, border_brush);
+        } else {
+            FrameRect(
+                hdc,
+                &rc,
+                if hovered || pressed {
+                    theme.vu_border_brush
+                } else {
+                    theme.divider_brush
+                },
+            );
+        }
+
+        if (dis.itemState.0 & ODS_FOCUS.0) != 0 && !capturing {
+            let inset = scale_px(2, dpi).max(2);
+            let focus_rc = RECT {
+                left: rc.left + inset,
+                top: rc.top + inset,
+                right: (rc.right - inset).max(rc.left + inset + 1),
+                bottom: (rc.bottom - inset).max(rc.top + inset + 1),
+            };
+            FrameRect(hdc, &focus_rc, theme.focus_brush);
+        }
+
+        let mut text_buf = [0u16; 96];
+        let len = GetWindowTextW(dis.hwndItem, &mut text_buf);
+        if len > 0 {
+            let prev_font = SelectObject(
+                hdc,
+                HGDIOBJ(if capturing { font_bold.0 } else { font_ui.0 }),
+            );
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(
+                hdc,
+                if capturing {
+                    theme.palette.accent
+                } else if disabled_binding {
+                    theme.palette.muted
+                } else {
+                    theme.palette.text
+                },
+            );
+            let mut text_rc = rc;
+            if pressed && !capturing {
+                text_rc.top += 1;
+                text_rc.bottom += 1;
+            }
             let _ = DrawTextW(
                 hdc,
                 &mut text_buf[..len as usize],
@@ -471,7 +629,52 @@ pub(crate) unsafe fn draw_vu_meter(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Exact 96-DPI base coordinates for a child control so `WM_DPICHANGED` scales directly from
+/// 96 DPI without cumulative integer rounding drift across repeated monitor transitions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CtrlRect96 {
+    pub id: i32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Rescale every child control recorded in `base_rects` directly from 96-DPI coordinates to `dpi`
+/// and assign the appropriate UI or bold font.
+pub(crate) unsafe fn apply_base_rects_for_dpi(
+    parent: HWND,
+    base_rects: &[CtrlRect96],
+    bold_ids: &[i32],
+    dpi: i32,
+    font_ui: HFONT,
+    font_bold: HFONT,
+) {
+    unsafe {
+        for r in base_rects {
+            let Ok(ctrl) = GetDlgItem(Some(parent), r.id) else {
+                continue;
+            };
+            let _ = SetWindowPos(
+                ctrl,
+                None,
+                scale_px(r.x, dpi),
+                scale_px(r.y, dpi),
+                scale_px(r.w, dpi).max(1),
+                scale_px(r.h, dpi).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let font = if bold_ids.contains(&r.id) {
+                font_bold
+            } else {
+                font_ui
+            };
+            set_ctrl_font(ctrl, font);
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) unsafe fn rescale_children_for_dpi(
     parent: HWND,
     old_dpi: i32,
