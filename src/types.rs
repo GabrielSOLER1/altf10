@@ -176,6 +176,8 @@ pub struct AudioCaptureConfig {
     pub mic_noise_gate_db: i32,
     /// Enable 80 Hz biquad high-pass filter on the microphone input.
     pub mic_highpass: bool,
+    /// Automatically duck system audio while speaking into the microphone.
+    pub auto_ducking: bool,
     /// When true and both system and mic are enabled, track 0 = full mix, track 1 = system, track 2 = mic.
     pub separate_tracks: bool,
 }
@@ -259,6 +261,7 @@ mod tests {
             mic_volume: 100,
             mic_noise_gate_db: -60,
             mic_highpass: false,
+            auto_ducking: false,
             separate_tracks,
         }
     }

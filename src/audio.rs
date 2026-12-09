@@ -2545,8 +2545,7 @@ pub fn run(
     let mic_gain = cfg.mic_volume as f32 / 100.0;
     let mut mic_highpass = HighPass80Hz::new(AUDIO_SAMPLE_RATE as f32);
     let mut mic_noise_gate = NoiseGate::new(cfg.mic_noise_gate_db, AUDIO_SAMPLE_RATE as f32);
-    // Wave B (`sys-features`): replace `false` with `cfg.auto_duck` to enable sidechain ducking.
-    let mut auto_ducker = AutoDucker::with_defaults(false, AUDIO_SAMPLE_RATE as f32);
+    let mut auto_ducker = AutoDucker::with_defaults(cfg.auto_ducking, AUDIO_SAMPLE_RATE as f32);
 
     if cfg.record_mic {
         log_info!(
@@ -3276,6 +3275,7 @@ mod tests {
                         mic_volume: 100,
                         mic_noise_gate_db: -60,
                         mic_highpass: false,
+                        auto_ducking: false,
                         separate_tracks,
                     };
                     let names = cfg.track_names();

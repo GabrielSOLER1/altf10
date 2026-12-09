@@ -10,14 +10,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT,
+};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    DeleteObject, GetMonitorInfoW, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
@@ -61,12 +67,13 @@ use windows::Win32::UI::Shell::{
     DROPFILES, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, SW_SHOWNORMAL,
+    CreateIconIndirect, EnumChildWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic,
+    IsWindowVisible, MONITORINFOF_PRIMARY, SM_CMONITORS, SW_SHOWNORMAL,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
-use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, ThemePref};
+use crate::config::{Config, LanguagePref, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, ThemePref};
 
 /// Short 7-character git commit SHA embedded at compile time by `build.rs`.
 pub const BUILD_GIT_SHA: &str = env!("ALTF10_GIT_SHA");
@@ -305,12 +312,126 @@ pub fn copy_file_to_clipboard(path: &Path, owner: Option<HWND>) -> bool {
     }
 }
 
+/// Normalize a user-supplied executable entry (path or filename, optional `.exe`) into a
+/// lowercase stem for case-insensitive matching against process image stems.
+fn normalize_exe_stem(entry: &str) -> String {
+    let trimmed = entry.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn exe_list_matches(list: &[String], lower_stem: &str) -> bool {
+    list.iter().any(|entry| {
+        let norm = normalize_exe_stem(entry);
+        !norm.is_empty() && norm == lower_stem
+    })
+}
+
+/// Check whether `hwnd` is DWM-cloaked (e.g. UWP suspended/background shell frame or other virtual desktop).
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    res.is_ok() && cloaked != 0
+}
+
+/// Resolve the target capture `HMONITOR` matching `capture.rs::select_target` when multi-monitor is active.
+unsafe fn target_capture_hmonitor(
+    follow_primary: bool,
+    requested_monitor: usize,
+) -> Option<HMONITOR> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut outputs: Vec<(HMONITOR, bool)> = Vec::new();
+        let mut adapter_idx = 0u32;
+
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+            let Ok(adapter_desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (adapter_desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                output_idx += 1;
+                let Ok(desc) = output.GetDesc() else {
+                    continue;
+                };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let width =
+                    (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).unsigned_abs();
+                let height =
+                    (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).unsigned_abs();
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let primary = if GetMonitorInfoW(desc.Monitor, &mut mi).as_bool() {
+                    (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
+                } else {
+                    desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0
+                };
+                outputs.push((desc.Monitor, primary));
+            }
+        }
+
+        if outputs.is_empty() {
+            return None;
+        }
+        if !follow_primary
+            && let Some(&(hmon, _)) = outputs.get(requested_monitor)
+        {
+            return Some(hmon);
+        }
+        outputs
+            .iter()
+            .find(|&&(_, primary)| primary)
+            .or_else(|| outputs.first())
+            .map(|&(hmon, _)| hmon)
+    }
+}
+
+unsafe fn is_on_target_capture_monitor(hmon: HMONITOR, mi: &MONITORINFO, cfg: &Config) -> bool {
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) <= 1 {
+            return true;
+        }
+        if cfg.follow_primary {
+            return (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        }
+        match target_capture_hmonitor(false, cfg.monitor as usize) {
+            Some(target) => target == hmon,
+            None => (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        }
+    }
+}
+
 /// Return `true` when the active foreground window looks like an exclusive or borderless
-/// fullscreen game (covering >= 95% of its monitor and not a known desktop/browser/chat app).
-pub fn is_fullscreen_game_active() -> bool {
+/// fullscreen game on the target capture monitor, resolving UWP / Microsoft Store / Xbox Game Pass
+/// `ApplicationFrameHost.exe` children, skipping cloaked windows, and honoring
+/// `cfg.games_include` and `cfg.games_exclude`.
+pub fn is_fullscreen_game_active(cfg: &Config) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
+        if hwnd.0.is_null()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
             return false;
         }
 
@@ -327,12 +448,16 @@ pub fn is_fullscreen_game_active() -> bool {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if lower_stem.is_empty() || is_known_non_game_exe(&lower_stem) {
+        if lower_stem.is_empty() {
             return false;
         }
 
-        let mut win_rc = RECT::default();
-        if GetWindowRect(hwnd, &mut win_rc).is_err() {
+        if exe_list_matches(&cfg.games_exclude, &lower_stem) {
+            return false;
+        }
+
+        let force_include = exe_list_matches(&cfg.games_include, &lower_stem);
+        if !force_include && is_known_non_game_exe(&lower_stem) {
             return false;
         }
 
@@ -345,6 +470,19 @@ pub fn is_fullscreen_game_active() -> bool {
             ..Default::default()
         };
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+
+        if !is_on_target_capture_monitor(hmon, &mi, cfg) {
+            return false;
+        }
+
+        if force_include {
+            return true;
+        }
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_err() {
             return false;
         }
 
@@ -362,8 +500,11 @@ fn is_known_non_game_exe(lower_stem: &str) -> bool {
         lower_stem,
         "explorer"
             | "searchhost"
+            | "searchapp"
             | "startmenuexperiencehost"
             | "shellexperiencehost"
+            | "textinputhost"
+            | "applicationframehost"
             | "lockapp"
             | "altf10"
             | "chrome"
@@ -372,6 +513,8 @@ fn is_known_non_game_exe(lower_stem: &str) -> bool {
             | "brave"
             | "opera"
             | "vivaldi"
+            | "librewolf"
+            | "zen"
             | "discord"
             | "discordptb"
             | "discordcanary"
@@ -388,6 +531,13 @@ fn is_known_non_game_exe(lower_stem: &str) -> bool {
             | "notepad"
             | "vlc"
             | "mpv"
+            | "mpc-hc64"
+            | "mpc-hc"
+            | "mpc-be64"
+            | "mpc-be"
+            | "potplayermini64"
+            | "potplayermini"
+            | "kodi"
             | "obs64"
             | "taskmgr"
     )
@@ -408,10 +558,34 @@ unsafe fn is_shell_window_class(hwnd: HWND) -> bool {
     }
 }
 
-unsafe fn window_process_image_path(hwnd: HWND) -> Option<String> {
+struct UwpChildSearch {
+    host_pid: u32,
+    core_window_pid: Option<u32>,
+}
+
+unsafe extern "system" fn uwp_child_enum_proc(child: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let ctx = &mut *(lparam.0 as *mut UwpChildSearch);
+        let mut child_pid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut child_pid));
+        if child_pid == 0 || child_pid == ctx.host_pid {
+            return BOOL(1);
+        }
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(child, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if class_name == "Windows.UI.Core.CoreWindow" {
+                ctx.core_window_pid = Some(child_pid);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+}
+
+unsafe fn process_image_path_from_pid(pid: u32) -> Option<String> {
+    unsafe {
         if pid == 0 {
             return None;
         }
@@ -426,6 +600,38 @@ unsafe fn window_process_image_path(hwnd: HWND) -> Option<String> {
             return None;
         }
         Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Resolve the owning process image path for `hwnd`.
+/// When `hwnd` belongs to `ApplicationFrameHost.exe` (UWP / Microsoft Store / Xbox Game Pass),
+/// enumerates child windows to resolve the real `Windows.UI.Core.CoreWindow` process.
+unsafe fn window_process_image_path(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let host_path = process_image_path_from_pid(pid)?;
+        let host_stem = Path::new(&host_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if host_stem.eq_ignore_ascii_case("applicationframehost") {
+            let mut search = UwpChildSearch {
+                host_pid: pid,
+                core_window_pid: None,
+            };
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(uwp_child_enum_proc),
+                LPARAM(&mut search as *mut UwpChildSearch as isize),
+            );
+            if let Some(real_pid) = search.core_window_pid
+                && let Some(real_path) = process_image_path_from_pid(real_pid)
+            {
+                return Some(real_path);
+            }
+        }
+        Some(host_path)
     }
 }
 
@@ -484,19 +690,71 @@ fn is_generic_runtime(lower_stem: &str) -> bool {
     )
 }
 
-unsafe fn window_title_game_name(hwnd: HWND) -> Option<String> {
-    unsafe {
-        let mut title_buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, &mut title_buf);
-        if len <= 0 {
-            return None;
-        }
-        let raw = String::from_utf16_lossy(&title_buf[..len as usize]);
-        clean_window_title(&raw)
+/// Lightweight snapshot of the active foreground window and trigger local time captured
+/// synchronously on the Win32 UI thread (zero disk or PE version resource I/O).
+#[derive(Clone, Debug)]
+pub struct ForegroundWindowSnapshot {
+    pub is_desktop: bool,
+    pub exe_path: Option<String>,
+    pub window_title: Option<String>,
+    pub timestamp: [u16; 6],
+}
+
+fn default_desktop_folder(language: LanguagePref) -> (&'static str, &'static str) {
+    match language {
+        LanguagePref::Fr => ("Bureau", "bureau"),
+        LanguagePref::En => ("Desktop", "desktop"),
     }
 }
 
-fn clean_window_title(raw: &str) -> Option<String> {
+/// Capture the foreground window metadata and local timestamp synchronously on the trigger instant
+/// without performing any disk I/O or PE version reads.
+pub fn capture_foreground_window_snapshot() -> ForegroundWindowSnapshot {
+    unsafe {
+        let st = GetLocalTime();
+        let timestamp = [
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+        ];
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || is_shell_window_class(hwnd) {
+            return ForegroundWindowSnapshot {
+                is_desktop: true,
+                exe_path: None,
+                window_title: None,
+                timestamp,
+            };
+        }
+
+        let exe_path = window_process_image_path(hwnd);
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let window_title = if title_len > 0 {
+            let raw = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        ForegroundWindowSnapshot {
+            is_desktop: false,
+            exe_path,
+            window_title,
+            timestamp,
+        }
+    }
+}
+
+fn clean_window_title(raw: &str, fallback_folder: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -528,65 +786,92 @@ fn clean_window_title(raw: &str) -> Option<String> {
         first
     };
 
-    let cleaned = sanitize_folder_name(chosen);
-    if cleaned == "Bureau" {
+    let cleaned = sanitize_folder_name_with_fallback(chosen, fallback_folder);
+    if cleaned.eq_ignore_ascii_case(fallback_folder) {
         None
     } else {
         Some(cleaned)
     }
 }
 
+/// Resolve the game/application folder name and filename-safe slug from a previously captured
+/// `ForegroundWindowSnapshot`. May read PE version metadata from disk; safe to call on a worker thread.
+/// Returns `("Bureau", "bureau")` (FR) or `("Desktop", "desktop")` (EN) on desktop or shell UI.
+pub fn resolve_app_folder_and_slug(
+    snap: &ForegroundWindowSnapshot,
+    language: LanguagePref,
+) -> (String, String) {
+    let (desktop_folder, desktop_slug) = default_desktop_folder(language);
+    if snap.is_desktop {
+        return (desktop_folder.to_string(), desktop_slug.to_string());
+    }
+
+    let Some(ref full_path) = snap.exe_path else {
+        return (desktop_folder.to_string(), desktop_slug.to_string());
+    };
+
+    let stem = Path::new(full_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let lower_stem = stem.to_ascii_lowercase();
+
+    if matches!(
+        lower_stem.as_str(),
+        "" | "explorer"
+            | "searchhost"
+            | "searchapp"
+            | "startmenuexperiencehost"
+            | "shellexperiencehost"
+            | "textinputhost"
+            | "lockapp"
+            | "altf10"
+    ) {
+        return (desktop_folder.to_string(), desktop_slug.to_string());
+    }
+
+    let cleaned_title = snap
+        .window_title
+        .as_deref()
+        .and_then(|t| clean_window_title(t, desktop_folder));
+
+    if lower_stem == "applicationframehost" {
+        return match cleaned_title {
+            Some(title) => {
+                let folder = sanitize_folder_name_with_fallback(&title, desktop_folder);
+                let slug = sanitize_slug(&folder);
+                (folder, slug)
+            }
+            None => (desktop_folder.to_string(), desktop_slug.to_string()),
+        };
+    }
+
+    // 1. Curated popular game lookup table.
+    let display = if let Some(known) = known_game_name(&lower_stem) {
+        known.to_string()
+    } else if is_generic_runtime(&lower_stem) {
+        // 2. Generic runtimes & emulators -> prefer cleaned foreground window title.
+        cleaned_title.unwrap_or_else(|| clean_exe_stem(stem))
+    } else if let Some(pe) =
+        unsafe { pe_display_name(full_path) }.filter(|name| !is_generic_pe_name(name))
+    {
+        // 3. Human-readable non-generic PE metadata (`ProductName` / `FileDescription`).
+        pe
+    } else {
+        // 4. Fallback to foreground window title, then cleaned exe stem.
+        cleaned_title.unwrap_or_else(|| clean_exe_stem(stem))
+    };
+
+    let folder = sanitize_folder_name_with_fallback(&display, desktop_folder);
+    let slug = sanitize_slug(&folder);
+    (folder, slug)
+}
+
 /// Detect the active game/application folder name and filename-safe slug at trigger time.
 /// Returns `("Bureau", "bureau")` when the user is on the Windows desktop or shell UI.
 pub fn foreground_app_folder_and_slug() -> (String, String) {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() || is_shell_window_class(hwnd) {
-            return ("Bureau".to_string(), "bureau".to_string());
-        }
-
-        let Some(full_path) = window_process_image_path(hwnd) else {
-            return ("Bureau".to_string(), "bureau".to_string());
-        };
-
-        let stem = Path::new(&full_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let lower_stem = stem.to_ascii_lowercase();
-
-        if matches!(
-            lower_stem.as_str(),
-            "" | "explorer"
-                | "searchhost"
-                | "startmenuexperiencehost"
-                | "shellexperiencehost"
-                | "lockapp"
-                | "altf10"
-        ) {
-            return ("Bureau".to_string(), "bureau".to_string());
-        }
-
-        // 1. Curated popular game lookup table.
-        let display = if let Some(known) = known_game_name(&lower_stem) {
-            known.to_string()
-        } else if is_generic_runtime(&lower_stem) {
-            // 2. Generic runtimes & emulators -> prefer cleaned foreground window title.
-            window_title_game_name(hwnd).unwrap_or_else(|| clean_exe_stem(stem))
-        } else if let Some(pe) =
-            pe_display_name(&full_path).filter(|name| !is_generic_pe_name(name))
-        {
-            // 3. Human-readable non-generic PE metadata (`ProductName` / `FileDescription`).
-            pe
-        } else {
-            // 4. Fallback to foreground window title, then cleaned exe stem.
-            window_title_game_name(hwnd).unwrap_or_else(|| clean_exe_stem(stem))
-        };
-
-        let folder = sanitize_folder_name(&display);
-        let slug = sanitize_slug(&folder);
-        (folder, slug)
-    }
+    let snap = capture_foreground_window_snapshot();
+    resolve_app_folder_and_slug(&snap, LanguagePref::Fr)
 }
 
 /// Inspect the foreground window's executable name and return a lowercase filename-safe slug.
@@ -704,7 +989,7 @@ fn clean_exe_stem(stem: &str) -> String {
     }
 }
 
-fn sanitize_folder_name(raw: &str) -> String {
+fn sanitize_folder_name_with_fallback(raw: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(60));
     let mut prev_space = false;
     for ch in raw.chars() {
@@ -731,7 +1016,7 @@ fn sanitize_folder_name(raw: &str) -> String {
             "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "LPT1"
         )
     {
-        "Bureau".to_string()
+        fallback.to_string()
     } else {
         trimmed.to_string()
     }
@@ -777,10 +1062,17 @@ fn resolve_game_subfolder(base_dir: &Path, target_name: &str) -> PathBuf {
     base_dir.join(target_name)
 }
 
-/// Build a collision-free MP4 clip path, optionally organized into `<output_dir>\<Game or Bureau>\`.
-pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
+/// Build a collision-free MP4 clip path from a pre-captured `ForegroundWindowSnapshot`,
+/// optionally organized into `<output_dir>\<Game or Bureau/Desktop>\`.
+/// Performs all disk/PE version I/O so it should run on the background save worker thread.
+pub fn build_clip_path_from_snapshot(
+    output_dir: &str,
+    sort_by_game_folder: bool,
+    language: LanguagePref,
+    snap: &ForegroundWindowSnapshot,
+) -> PathBuf {
     let base_dir = resolve_output_dir(output_dir);
-    let (folder, slug) = foreground_app_folder_and_slug();
+    let (folder, slug) = resolve_app_folder_and_slug(snap, language);
     let dir = if sort_by_game_folder {
         resolve_game_subfolder(&base_dir, &folder)
     } else {
@@ -788,11 +1080,8 @@ pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
     };
     let _ = std::fs::create_dir_all(&dir);
 
-    let st = unsafe { GetLocalTime() };
-    let base = format!(
-        "{slug} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    );
+    let [year, month, day, hour, minute, second] = snap.timestamp;
+    let base = format!("{slug} {year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}");
 
     let first = dir.join(format!("{base}.mp4"));
     if !first.exists() {
@@ -805,6 +1094,12 @@ pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
         }
     }
     first
+}
+
+/// Build a collision-free MP4 clip path, optionally organized into `<output_dir>\<Game or Bureau>\`.
+pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
+    let snap = capture_foreground_window_snapshot();
+    build_clip_path_from_snapshot(output_dir, sort_by_game_folder, LanguagePref::Fr, &snap)
 }
 
 const RELEASE_API_URL: &str = "https://api.github.com/repos/gabbackx/altf10/releases/tags/latest";
@@ -2379,8 +2674,9 @@ pub fn reveal_file_in_explorer(path: &Path) {
     }
 }
 
-/// Open `%APPDATA%\altf10\altf10.log` in the user's default viewer (creating it if needed,
-/// and falling back to Notepad if `.log` has no file association).
+/// Open `altf10.log` (in `Config::dir()`, i.e. exe dir in portable mode or `%APPDATA%\altf10`)
+/// in the user's default viewer (creating it if needed, and falling back to Notepad if `.log`
+/// has no file association).
 pub fn open_log_file() {
     let dir = crate::config::Config::dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -2554,5 +2850,57 @@ mod tests {
         assert!(clean_batch_path(Path::new(r"C:\bad^path\altf10.exe")).is_err());
         assert!(clean_batch_path(Path::new(r"C:\bad!path\altf10.exe")).is_err());
         assert!(clean_batch_path(Path::new(r"C:\bad&path\altf10.exe")).is_err());
+    }
+
+    #[test]
+    fn games_only_exclusions_and_exe_list_matching() {
+        for blocked in [
+            "mpc-hc64",
+            "mpc-hc",
+            "mpc-be64",
+            "potplayermini64",
+            "potplayermini",
+            "kodi",
+            "librewolf",
+            "zen",
+            "searchapp",
+            "textinputhost",
+            "applicationframehost",
+        ] {
+            assert!(
+                is_known_non_game_exe(blocked),
+                "expected {blocked} to be excluded as non-game"
+            );
+        }
+        assert!(!is_known_non_game_exe("cs2"));
+        assert!(!is_known_non_game_exe("eldenring"));
+
+        let list = vec![
+            "MyGame.EXE".to_string(),
+            r"C:\Games\CustomApp.exe".to_string(),
+            "  spaced  ".to_string(),
+        ];
+        assert!(exe_list_matches(&list, "mygame"));
+        assert!(exe_list_matches(&list, "customapp"));
+        assert!(exe_list_matches(&list, "spaced"));
+        assert!(!exe_list_matches(&list, "other"));
+    }
+
+    #[test]
+    fn desktop_folder_respects_language_pref() {
+        let desktop_snap = ForegroundWindowSnapshot {
+            is_desktop: true,
+            exe_path: None,
+            window_title: None,
+            timestamp: [2026, 12, 9, 10, 0, 0],
+        };
+        assert_eq!(
+            resolve_app_folder_and_slug(&desktop_snap, LanguagePref::Fr),
+            ("Bureau".to_string(), "bureau".to_string())
+        );
+        assert_eq!(
+            resolve_app_folder_and_slug(&desktop_snap, LanguagePref::En),
+            ("Desktop".to_string(), "desktop".to_string())
+        );
     }
 }

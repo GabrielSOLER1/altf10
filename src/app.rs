@@ -48,6 +48,15 @@ use crate::util::{self, TrayIconState, UpdateCheckResult};
 pub const WINDOW_CLASS: PCWSTR = w!("altf10.TrayWindow");
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 10;
 pub const WM_SELF_UPDATE_QUIT: u32 = WM_APP + 11;
+pub const WM_IPC_SAVE: u32 = WM_APP + 12;
+
+/// Startup behavior options parsed from CLI flags in `main.rs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartOptions {
+    pub first_run: bool,
+    pub open_settings: bool,
+    pub start_paused: bool,
+}
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_SAVE_DONE: u32 = WM_APP + 2;
@@ -56,13 +65,17 @@ const WM_UPDATE_RESULT: u32 = WM_APP + 4;
 const WM_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 5;
 
 const TRAY_ICON_ID: u32 = 1;
-const HOTKEY_ID: i32 = 1;
+const HOTKEY_SAVE: i32 = 1;
+const HOTKEY_MIC_MUTE: i32 = 2;
+const HOTKEY_PAUSE: i32 = 3;
+const HOTKEY_SHORT_CLIP: i32 = 4;
 
 const TIMER_STATUS: usize = 1;
 const TIMER_FLASH_RESET: usize = 2;
 const TIMER_DISPLAY_CHANGE: usize = 3;
 
 const IDM_SAVE: usize = 2001;
+const IDM_SAVE_SHORT: usize = 2011;
 const IDM_PAUSE_RESUME: usize = 2002;
 const IDM_MUTE_MIC: usize = 2003;
 const IDM_OPEN_LAST_CLIP: usize = 2004;
@@ -126,6 +139,9 @@ struct AppState {
     icon_error: HICON,
     taskbar_created_msg: u32,
     hotkey_registered: bool,
+    hotkey_mic_mute_registered: bool,
+    hotkey_pause_registered: bool,
+    hotkey_short_clip_registered: bool,
     saving_in_progress: bool,
     checking_updates: bool,
     downloading_update: bool,
@@ -183,7 +199,7 @@ impl Drop for AppState {
 }
 
 /// Run the Win32 tray message loop until the user chooses Quit.
-pub fn run(first_run: bool) {
+pub fn run(opts: StartOptions) {
     unsafe {
         let hinstance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
         let wc = WNDCLASSEXW {
@@ -233,10 +249,15 @@ pub fn run(first_run: bool) {
             cfg.ring_max_bytes(),
         )));
 
-        // If Games Only mode is enabled at launch and no fullscreen game is active,
-        // start paused cleanly with 0% GPU until a fullscreen game takes focus.
-        let start_games_paused = cfg.games_only && !util::is_fullscreen_game_active();
-        let pipeline = if start_games_paused {
+        // Honor `--paused` first; otherwise, if Games Only mode is enabled at launch and no
+        // fullscreen game is active, start paused cleanly with 0% GPU until a game takes focus.
+        let start_manual_paused = opts.start_paused;
+        let start_games_paused =
+            !start_manual_paused && cfg.games_only && !util::is_fullscreen_game_active(&cfg);
+        let pipeline = if start_manual_paused {
+            crate::log_info!("Started paused (--paused) — GPU and buffer memory released");
+            None
+        } else if start_games_paused {
             crate::log_info!("Games Only mode enabled — waiting for fullscreen game (0% GPU)");
             None
         } else {
@@ -254,7 +275,7 @@ pub fn run(first_run: bool) {
             cfg,
             ring,
             pipeline,
-            manual_paused: false,
+            manual_paused: start_manual_paused,
             session_locked: false,
             system_suspended: false,
             games_only_paused: start_games_paused,
@@ -265,6 +286,9 @@ pub fn run(first_run: bool) {
             icon_error,
             taskbar_created_msg,
             hotkey_registered: false,
+            hotkey_mic_mute_registered: false,
+            hotkey_pause_registered: false,
+            hotkey_short_clip_registered: false,
             saving_in_progress: false,
             checking_updates: false,
             downloading_update: false,
@@ -278,10 +302,11 @@ pub fn run(first_run: bool) {
         });
 
         add_tray_icon(&mut state);
-        register_hotkey(&mut state, true);
+        register_hotkeys(&mut state, true);
+        refresh_tray_status(&mut state, true);
         SetTimer(Some(hwnd), TIMER_STATUS, 1000, None);
 
-        if first_run {
+        if opts.first_run {
             let hk = util::format_hotkey(state.cfg.hotkey_mods, state.cfg.hotkey_vk);
             let dur = util::format_duration_short(state.cfg.replay_seconds);
             if state.is_fr() {
@@ -309,6 +334,10 @@ pub fn run(first_run: bool) {
 
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+
+        if opts.open_settings {
+            let _ = PostMessageW(Some(hwnd), WM_SHOW_SETTINGS, WPARAM(0), LPARAM(0));
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -345,10 +374,21 @@ unsafe extern "system" fn tray_wnd_proc(
 
         match msg {
             WM_HOTKEY => {
-                if wparam.0 as i32 == HOTKEY_ID
-                    && let Some(st) = ptr.as_mut()
-                {
-                    trigger_save(st);
+                if let Some(st) = ptr.as_mut() {
+                    match wparam.0 as i32 {
+                        HOTKEY_SAVE => trigger_save(st, st.cfg.replay_seconds),
+                        HOTKEY_MIC_MUTE => toggle_mic_mute(st),
+                        HOTKEY_PAUSE => toggle_pause(st),
+                        HOTKEY_SHORT_CLIP => {
+                            let secs = st
+                                .cfg
+                                .short_clip_seconds
+                                .clamp(5, 120)
+                                .min(st.cfg.replay_seconds);
+                            trigger_save(st, secs);
+                        }
+                        _ => {}
+                    }
                 }
                 return LRESULT(0);
             }
@@ -432,6 +472,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_IPC_SAVE => {
+                if let Some(st) = ptr.as_mut() {
+                    trigger_save(st, st.cfg.replay_seconds);
+                }
+                return LRESULT(0);
+            }
             WM_SELF_UPDATE_QUIT => {
                 crate::log_info!("Self-update staged; exiting cleanly for binary swap");
                 let _ = DestroyWindow(hwnd);
@@ -445,7 +491,15 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 if let Some(st) = ptr.as_mut() {
                     match id {
-                        IDM_SAVE => trigger_save(st),
+                        IDM_SAVE => trigger_save(st, st.cfg.replay_seconds),
+                        IDM_SAVE_SHORT => {
+                            let secs = st
+                                .cfg
+                                .short_clip_seconds
+                                .clamp(5, 120)
+                                .min(st.cfg.replay_seconds);
+                            trigger_save(st, secs);
+                        }
                         IDM_PAUSE_RESUME => toggle_pause(st),
                         IDM_MUTE_MIC => toggle_mic_mute(st),
                         IDM_OPEN_LAST_CLIP => {
@@ -582,10 +636,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_CHANGE);
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 if let Some(st) = ptr.as_mut() {
-                    if st.hotkey_registered {
-                        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-                        st.hotkey_registered = false;
-                    }
+                    unregister_all_hotkeys(st);
                     remove_tray_icon(hwnd);
                     if let Some(pipeline) = st.pipeline.take() {
                         pipeline.stop();
@@ -648,7 +699,7 @@ fn tick_games_only(st: &mut AppState) {
         return;
     }
 
-    if util::is_fullscreen_game_active() {
+    if util::is_fullscreen_game_active(&st.cfg) {
         st.non_game_since = None;
         if st.games_only_paused {
             st.games_only_paused = false;
@@ -742,24 +793,68 @@ unsafe fn show_balloon(
     }
 }
 
-unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
+unsafe fn unregister_all_hotkeys(st: &mut AppState) {
     unsafe {
         if st.hotkey_registered {
-            let _ = UnregisterHotKey(Some(st.hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(st.hwnd), HOTKEY_SAVE);
             st.hotkey_registered = false;
         }
+        if st.hotkey_mic_mute_registered {
+            let _ = UnregisterHotKey(Some(st.hwnd), HOTKEY_MIC_MUTE);
+            st.hotkey_mic_mute_registered = false;
+        }
+        if st.hotkey_pause_registered {
+            let _ = UnregisterHotKey(Some(st.hwnd), HOTKEY_PAUSE);
+            st.hotkey_pause_registered = false;
+        }
+        if st.hotkey_short_clip_registered {
+            let _ = UnregisterHotKey(Some(st.hwnd), HOTKEY_SHORT_CLIP);
+            st.hotkey_short_clip_registered = false;
+        }
+    }
+}
+
+unsafe fn register_optional_hotkey(
+    hwnd: HWND,
+    id: i32,
+    mods: u32,
+    vk: u32,
+    label: &str,
+) -> (bool, Option<String>) {
+    if vk == 0 {
+        return (false, None);
+    }
+    let hk = util::format_hotkey(mods, vk);
+    let win_mods = MOD_NOREPEAT | HOT_KEY_MODIFIERS(mods);
+    match unsafe { RegisterHotKey(Some(hwnd), id, win_mods, vk) } {
+        Ok(()) => {
+            crate::log_info!("Registered global {label} hotkey: {hk}");
+            (true, None)
+        }
+        Err(e) => {
+            crate::log_info!("Failed to register {label} hotkey {hk}: {e}");
+            (false, Some(hk))
+        }
+    }
+}
+
+unsafe fn register_hotkeys(st: &mut AppState, notify_on_failure: bool) {
+    unsafe {
+        unregister_all_hotkeys(st);
+
+        let mut failed_optional: Vec<String> = Vec::new();
         let mods = MOD_NOREPEAT | HOT_KEY_MODIFIERS(st.cfg.hotkey_mods);
-        match RegisterHotKey(Some(st.hwnd), HOTKEY_ID, mods, st.cfg.hotkey_vk) {
+        match RegisterHotKey(Some(st.hwnd), HOTKEY_SAVE, mods, st.cfg.hotkey_vk) {
             Ok(()) => {
                 st.hotkey_registered = true;
                 crate::log_info!(
-                    "Registered global hotkey: {}",
+                    "Registered global save hotkey: {}",
                     util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk)
                 );
             }
             Err(e) => {
                 let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
-                crate::log_info!("Failed to register hotkey {hk}: {e}");
+                crate::log_info!("Failed to register save hotkey {hk}: {e}");
                 if notify_on_failure && st.cfg.show_notification {
                     if st.is_fr() {
                         show_balloon(
@@ -783,6 +878,71 @@ unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
                         );
                     }
                 }
+            }
+        }
+
+        let (mic_ok, mic_fail) = register_optional_hotkey(
+            st.hwnd,
+            HOTKEY_MIC_MUTE,
+            st.cfg.hotkey_mic_mute_mods,
+            st.cfg.hotkey_mic_mute_vk,
+            "mic mute",
+        );
+        st.hotkey_mic_mute_registered = mic_ok;
+        if let Some(hk) = mic_fail {
+            failed_optional.push(hk);
+        }
+
+        let (pause_ok, pause_fail) = register_optional_hotkey(
+            st.hwnd,
+            HOTKEY_PAUSE,
+            st.cfg.hotkey_pause_mods,
+            st.cfg.hotkey_pause_vk,
+            "pause",
+        );
+        st.hotkey_pause_registered = pause_ok;
+        if let Some(hk) = pause_fail {
+            failed_optional.push(hk);
+        }
+
+        let (short_ok, short_fail) = register_optional_hotkey(
+            st.hwnd,
+            HOTKEY_SHORT_CLIP,
+            st.cfg.hotkey_short_clip_mods,
+            st.cfg.hotkey_short_clip_vk,
+            "short clip",
+        );
+        st.hotkey_short_clip_registered = short_ok;
+        if let Some(hk) = short_fail {
+            failed_optional.push(hk);
+        }
+
+        if notify_on_failure
+            && st.hotkey_registered
+            && !failed_optional.is_empty()
+            && st.cfg.show_notification
+        {
+            let list = failed_optional.join(", ");
+            if st.is_fr() {
+                show_balloon(
+                    st,
+                    "Raccourci secondaire indisponible",
+                    &format!(
+                        "Impossible d'enregistrer {list} (utilisé par une autre application). Modifiez-le dans les Paramètres."
+                    ),
+                    NIIF_WARNING,
+                    BalloonAction::OpenSettings,
+                );
+            } else {
+                show_balloon(
+                    st,
+                    "Secondary hotkey unavailable",
+                    &format!(
+                        "Could not register {list} (another app may use it). Change it in Settings."
+                    ),
+                    NIIF_WARNING,
+                    BalloonAction::OpenSettings,
+                );
             }
         }
     }
@@ -1093,10 +1253,11 @@ unsafe fn show_context_menu(st: &AppState) {
 
         let dur = util::format_duration_short(st.cfg.replay_seconds);
         let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
-        let save_label = if fr {
-            format!("Enregistrer le replay ({dur}) — {hk}")
-        } else {
-            format!("Save replay ({dur}) — {hk}")
+        let save_label = match (fr, st.hotkey_registered) {
+            (true, true) => format!("Enregistrer le replay ({dur}) — {hk}"),
+            (false, true) => format!("Save replay ({dur}) — {hk}"),
+            (true, false) => format!("Enregistrer le replay ({dur}) — ⚠ {hk} indisponible"),
+            (false, false) => format!("Save replay ({dur}) — ⚠ {hk} unavailable"),
         };
         let save_w = util::wide(&save_label);
         let save_flags = if st.is_effectively_paused() || st.saving_in_progress {
@@ -1106,18 +1267,53 @@ unsafe fn show_context_menu(st: &AppState) {
         };
         let _ = AppendMenuW(hmenu, save_flags, IDM_SAVE, PCWSTR(save_w.as_ptr()));
 
-        let pause_label = if st.manual_paused {
+        if st.cfg.hotkey_short_clip_vk != 0 {
+            let short_secs = st
+                .cfg
+                .short_clip_seconds
+                .clamp(5, 120)
+                .min(st.cfg.replay_seconds);
+            let short_dur = util::format_duration_short(short_secs);
+            let short_hk =
+                util::format_hotkey(st.cfg.hotkey_short_clip_mods, st.cfg.hotkey_short_clip_vk);
+            let short_label = match (fr, st.hotkey_short_clip_registered) {
+                (true, true) => format!("Enregistrer un clip court ({short_dur}) — {short_hk}"),
+                (false, true) => format!("Save short clip ({short_dur}) — {short_hk}"),
+                (true, false) => format!("Enregistrer un clip court ({short_dur}) — ⚠ {short_hk}"),
+                (false, false) => format!("Save short clip ({short_dur}) — ⚠ {short_hk}"),
+            };
+            let short_w = util::wide(&short_label);
+            let _ = AppendMenuW(hmenu, save_flags, IDM_SAVE_SHORT, PCWSTR(short_w.as_ptr()));
+        }
+
+        let pause_base = if st.manual_paused {
             if fr {
-                w!("Reprendre le replay buffer")
+                "Reprendre le replay buffer"
             } else {
-                w!("Resume replay buffer")
+                "Resume replay buffer"
             }
         } else if fr {
-            w!("Mettre en pause le replay buffer")
+            "Mettre en pause le replay buffer"
         } else {
-            w!("Pause replay buffer")
+            "Pause replay buffer"
         };
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_PAUSE_RESUME, pause_label);
+        let pause_label = if st.cfg.hotkey_pause_vk != 0 {
+            let phk = util::format_hotkey(st.cfg.hotkey_pause_mods, st.cfg.hotkey_pause_vk);
+            if st.hotkey_pause_registered {
+                format!("{pause_base} — {phk}")
+            } else {
+                format!("{pause_base} — ⚠ {phk}")
+            }
+        } else {
+            pause_base.to_string()
+        };
+        let pause_w = util::wide(&pause_label);
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_PAUSE_RESUME,
+            PCWSTR(pause_w.as_ptr()),
+        );
 
         if st.cfg.record_mic {
             let mic_flags = MF_STRING
@@ -1126,12 +1322,24 @@ unsafe fn show_context_menu(st: &AppState) {
                 } else {
                     MF_UNCHECKED
                 };
-            let mic_label = if fr {
-                w!("Couper le micro dans les clips")
+            let mic_base = if fr {
+                "Couper le micro dans les clips"
             } else {
-                w!("Mute mic in clips")
+                "Mute mic in clips"
             };
-            let _ = AppendMenuW(hmenu, mic_flags, IDM_MUTE_MIC, mic_label);
+            let mic_label = if st.cfg.hotkey_mic_mute_vk != 0 {
+                let mhk =
+                    util::format_hotkey(st.cfg.hotkey_mic_mute_mods, st.cfg.hotkey_mic_mute_vk);
+                if st.hotkey_mic_mute_registered {
+                    format!("{mic_base} — {mhk}")
+                } else {
+                    format!("{mic_base} — ⚠ {mhk}")
+                }
+            } else {
+                mic_base.to_string()
+            };
+            let mic_w = util::wide(&mic_label);
+            let _ = AppendMenuW(hmenu, mic_flags, IDM_MUTE_MIC, PCWSTR(mic_w.as_ptr()));
         }
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1226,30 +1434,43 @@ fn live_status_text(st: &AppState) -> String {
     let fr = st.is_fr();
     let ram_mb = process_ram_mb();
     let ram_unit = if fr { "Mo RAM" } else { "MB RAM" };
+    let hotkey_warn = if !st.hotkey_registered {
+        let hk = util::format_hotkey(st.cfg.hotkey_mods, st.cfg.hotkey_vk);
+        if fr {
+            format!(" • ⚠ Raccourci {hk} indisponible")
+        } else {
+            format!(" • ⚠ Hotkey {hk} unavailable")
+        }
+    } else {
+        String::new()
+    };
 
     if st.manual_paused {
-        return match ram_mb {
+        let base = match ram_mb {
             Some(mb) if fr => format!("⏸ En pause — GPU & buffer libérés • {mb} {ram_unit}"),
             Some(mb) => format!("⏸ Paused — GPU & buffer released • {mb} {ram_unit}"),
             None if fr => "⏸ En pause — GPU & buffer libérés".to_string(),
             None => "⏸ Paused — GPU & buffer released".to_string(),
         };
+        return format!("{base}{hotkey_warn}");
     }
     if st.session_locked || st.system_suspended {
-        return match ram_mb {
+        let base = match ram_mb {
             Some(mb) if fr => format!("⏸ Pause auto (session verrouillée) • {mb} {ram_unit}"),
             Some(mb) => format!("⏸ Auto-paused (session locked) • {mb} {ram_unit}"),
             None if fr => "⏸ Pause auto (session verrouillée)".to_string(),
             None => "⏸ Auto-paused (session locked)".to_string(),
         };
+        return format!("{base}{hotkey_warn}");
     }
     if st.games_only_paused {
-        return match ram_mb {
+        let base = match ram_mb {
             Some(mb) if fr => format!("⏸ Pause auto (bureau — mode Jeux) • {mb} {ram_unit}"),
             Some(mb) => format!("⏸ Auto-paused (desktop — Games Only) • {mb} {ram_unit}"),
             None if fr => "⏸ Pause auto (bureau — mode Jeux)".to_string(),
             None => "⏸ Auto-paused (desktop — Games Only)".to_string(),
         };
+        return format!("{base}{hotkey_warn}");
     }
 
     let status = st
@@ -1274,7 +1495,7 @@ fn live_status_text(st: &AppState) -> String {
 
     let mem_mb = ram_mb.unwrap_or(ring_alloc_mb);
 
-    if status.active {
+    let base = if status.active {
         let codec = status
             .codec
             .or_else(|| fmt_opt.as_ref().map(|f| f.codec))
@@ -1339,7 +1560,8 @@ fn live_status_text(st: &AppState) -> String {
         format!("● Initialisation de la capture... • {mem_mb} {ram_unit}")
     } else {
         format!("● Initializing capture pipeline... • {mem_mb} {ram_unit}")
-    }
+    };
+    format!("{base}{hotkey_warn}")
 }
 
 unsafe fn open_settings(st: &mut AppState) {
@@ -1469,6 +1691,16 @@ unsafe fn refresh_tray_status(st: &mut AppState, force: bool) {
         (tip, state)
     };
 
+    let tooltip = if !st.saving_in_progress && !st.hotkey_registered {
+        if fr {
+            format!("{tooltip} • ⚠ Raccourci indisponible")
+        } else {
+            format!("{tooltip} • ⚠ Hotkey unavailable")
+        }
+    } else {
+        tooltip
+    };
+
     if !force && icon_state == st.last_icon_state && tooltip == st.last_tooltip {
         return;
     }
@@ -1501,7 +1733,7 @@ fn process_ram_mb() -> Option<usize> {
     }
 }
 
-unsafe fn trigger_save(st: &mut AppState) {
+unsafe fn trigger_save(st: &mut AppState, clip_seconds: u32) {
     let fr = st.is_fr();
     if st.is_effectively_paused() {
         unsafe {
@@ -1552,9 +1784,12 @@ unsafe fn trigger_save(st: &mut AppState) {
         refresh_tray_status(st, true);
     }
 
-    // Resolve output path on the trigger instant so game/Bureau detection matches the active app.
-    let path = util::build_clip_path(&st.cfg.output_dir, st.cfg.sort_by_game_folder);
-    let replay_seconds = st.cfg.replay_seconds;
+    // Capture foreground window metadata & timestamp synchronously (zero disk/PE I/O) so game
+    // detection matches the exact window active on the hotkey instant while keeping the UI thread responsive.
+    let fg_snapshot = util::capture_foreground_window_snapshot();
+    let output_dir = st.cfg.output_dir.clone();
+    let sort_by_game_folder = st.cfg.sort_by_game_folder;
+    let language = st.cfg.language;
     let ring = Arc::clone(&st.ring);
     let hwnd_raw = st.hwnd.0 as usize;
 
@@ -1564,10 +1799,16 @@ unsafe fn trigger_save(st: &mut AppState) {
             // Lower worker priority + enable EcoQoS & background I/O so MP4 muxing & disk flush never cause frame-time spikes in games.
             util::enable_background_save_thread_qos();
 
-            let clip_opt = ring.lock().ok().and_then(|r| r.snapshot(replay_seconds));
+            let clip_opt = ring.lock().ok().and_then(|r| r.snapshot(clip_seconds));
             let result = match clip_opt {
                 None => SaveResult::Empty,
                 Some(clip) => {
+                    let path = util::build_clip_path_from_snapshot(
+                        &output_dir,
+                        sort_by_game_folder,
+                        language,
+                        &fg_snapshot,
+                    );
                     let duration_secs = match (clip.video.first(), clip.video.last()) {
                         (Some(first), Some(last)) if last.pts > first.pts => {
                             ((last.pts - first.pts) / SECOND).max(1) as u32
@@ -1773,17 +2014,25 @@ unsafe fn apply_new_config(st: &mut AppState, mut new_cfg: Config) {
         util::set_autostart(new_cfg.autostart);
     }
 
-    let hotkey_changed =
-        new_cfg.hotkey_mods != old_cfg.hotkey_mods || new_cfg.hotkey_vk != old_cfg.hotkey_vk;
+    let hotkey_changed = new_cfg.hotkey_mods != old_cfg.hotkey_mods
+        || new_cfg.hotkey_vk != old_cfg.hotkey_vk
+        || new_cfg.hotkey_mic_mute_mods != old_cfg.hotkey_mic_mute_mods
+        || new_cfg.hotkey_mic_mute_vk != old_cfg.hotkey_mic_mute_vk
+        || new_cfg.hotkey_pause_mods != old_cfg.hotkey_pause_mods
+        || new_cfg.hotkey_pause_vk != old_cfg.hotkey_pause_vk
+        || new_cfg.hotkey_short_clip_mods != old_cfg.hotkey_short_clip_mods
+        || new_cfg.hotkey_short_clip_vk != old_cfg.hotkey_short_clip_vk;
     let pipeline_changed = pipeline_needs_restart(&old_cfg, &new_cfg);
     let mic_mute_changed = new_cfg.mic_muted != old_cfg.mic_muted;
-    let games_only_changed = new_cfg.games_only != old_cfg.games_only;
+    let games_only_changed = new_cfg.games_only != old_cfg.games_only
+        || new_cfg.games_include != old_cfg.games_include
+        || new_cfg.games_exclude != old_cfg.games_exclude;
 
     st.cfg = new_cfg;
 
     if hotkey_changed {
         unsafe {
-            register_hotkey(st, true);
+            register_hotkeys(st, true);
         }
     }
 
@@ -1809,6 +2058,9 @@ unsafe fn apply_new_config(st: &mut AppState, mut new_cfg: Config) {
 
     unsafe {
         refresh_tray_status(st, true);
+        if settings::is_open() {
+            settings::update_live_status(&live_status_text(st));
+        }
     }
 }
 
@@ -1836,5 +2088,6 @@ fn pipeline_needs_restart(old: &Config, new: &Config) -> bool {
         || old.mic_volume != new.mic_volume
         || old.mic_noise_gate_db != new.mic_noise_gate_db
         || old.mic_highpass != new.mic_highpass
+        || old.mic_auto_ducking != new.mic_auto_ducking
         || old.separate_audio_tracks != new.separate_audio_tracks
 }

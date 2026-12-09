@@ -2,8 +2,36 @@
 //! Default configuration targets a 2m30 (150s) replay buffer with low RAM/CPU/GPU footprint.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::types::{AudioCaptureConfig, VideoCaptureConfig};
+
+static PORTABLE_MODE: OnceLock<bool> = OnceLock::new();
+
+fn detect_portable_in_dir(dir: &Path) -> bool {
+    dir.join("config.toml").is_file()
+        || dir.join("portable").exists()
+        || dir.join("portable.txt").exists()
+}
+
+fn detect_portable_from_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(detect_portable_in_dir))
+        .unwrap_or(false)
+}
+
+/// Initialize portable mode once at startup.
+/// Portable mode is active when `force_portable` is true (`--portable`) OR when a sibling
+/// `config.toml`, `portable`, or `portable.txt` exists next to the executable.
+pub fn init_portable_mode(force_portable: bool) -> bool {
+    *PORTABLE_MODE.get_or_init(|| force_portable || detect_portable_from_exe())
+}
+
+/// Return whether portable mode is active (storing `config.toml` and `altf10.log` next to the exe).
+pub fn is_portable_mode() -> bool {
+    *PORTABLE_MODE.get_or_init(detect_portable_from_exe)
+}
 
 /// Win32 modifier bit for Alt (`MOD_ALT`).
 pub const MOD_ALT: u32 = 0x0001;
@@ -178,6 +206,17 @@ pub struct Config {
     pub replay_seconds: u32,
     pub hotkey_mods: u32,
     pub hotkey_vk: u32,
+    /// Optional global hotkey to toggle microphone mute (`vk == 0` = disabled).
+    pub hotkey_mic_mute_mods: u32,
+    pub hotkey_mic_mute_vk: u32,
+    /// Optional global hotkey to pause/resume the replay buffer (`vk == 0` = disabled).
+    pub hotkey_pause_mods: u32,
+    pub hotkey_pause_vk: u32,
+    /// Optional global hotkey to save a short clip (`vk == 0` = disabled).
+    pub hotkey_short_clip_mods: u32,
+    pub hotkey_short_clip_vk: u32,
+    /// Duration in seconds for the short-clip hotkey (5..=120, default 30).
+    pub short_clip_seconds: u32,
     /// When true, always capture the current Windows primary monitor automatically.
     pub follow_primary: bool,
     pub monitor: u32,
@@ -202,6 +241,10 @@ pub struct Config {
     pub capture_backend: CaptureBackendPref,
     /// Auto-pause replay buffer on desktop (after 15s grace period) and resume in fullscreen games.
     pub games_only: bool,
+    /// Exe stems forced to count as games in Games Only mode (case-insensitive, optional `.exe`).
+    pub games_include: Vec<String>,
+    /// Exe stems forced to be ignored in Games Only mode (case-insensitive, optional `.exe`).
+    pub games_exclude: Vec<String>,
     pub record_system_audio: bool,
     pub system_audio_device: String,
     pub record_mic: bool,
@@ -212,6 +255,8 @@ pub struct Config {
     pub mic_noise_gate_db: i32,
     /// Enable 80 Hz biquad high-pass filter on the microphone input.
     pub mic_highpass: bool,
+    /// Automatically duck system audio in the mix when speaking into the microphone.
+    pub mic_auto_ducking: bool,
     pub separate_audio_tracks: bool,
     pub output_dir: String,
     pub sort_by_game_folder: bool,
@@ -230,6 +275,13 @@ impl Default for Config {
             replay_seconds: 150, // 2m30
             hotkey_mods: MOD_ALT,
             hotkey_vk: VK_F10,
+            hotkey_mic_mute_mods: 0,
+            hotkey_mic_mute_vk: 0,
+            hotkey_pause_mods: 0,
+            hotkey_pause_vk: 0,
+            hotkey_short_clip_mods: 0,
+            hotkey_short_clip_vk: 0,
+            short_clip_seconds: 30,
             follow_primary: true,
             monitor: 0,
             resolution: 1080,
@@ -246,6 +298,8 @@ impl Default for Config {
             idle_frame_skip: true,
             capture_backend: CaptureBackendPref::Auto,
             games_only: false,
+            games_include: Vec::new(),
+            games_exclude: Vec::new(),
             record_system_audio: true,
             system_audio_device: String::new(),
             record_mic: true,
@@ -254,6 +308,7 @@ impl Default for Config {
             mic_muted: false,
             mic_noise_gate_db: -60,
             mic_highpass: true,
+            mic_auto_ducking: false,
             separate_audio_tracks: true,
             output_dir: String::new(),
             sort_by_game_folder: true,
@@ -268,8 +323,16 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Directory where `config.toml` and `altf10.log` live (`%APPDATA%\altf10` on Windows).
+    /// Directory where `config.toml` and `altf10.log` live (`exe_dir` in portable mode,
+    /// otherwise `%APPDATA%\altf10` on Windows).
     pub fn dir() -> PathBuf {
+        if is_portable_mode()
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+            && !exe_dir.as_os_str().is_empty()
+        {
+            return exe_dir.to_path_buf();
+        }
         if let Ok(appdata) = std::env::var("APPDATA")
             && !appdata.is_empty()
         {
@@ -389,6 +452,7 @@ impl Config {
             mic_volume: self.mic_volume.clamp(0, 200),
             mic_noise_gate_db: self.mic_noise_gate_db.clamp(-60, -20),
             mic_highpass: self.mic_highpass,
+            auto_ducking: self.mic_auto_ducking,
             separate_tracks: self.separate_audio_tracks,
         }
     }
@@ -417,6 +481,28 @@ impl Config {
         out.push_str(&format!("replay_seconds = {}\n", self.replay_seconds));
         out.push_str(&format!("hotkey_mods = {}\n", self.hotkey_mods));
         out.push_str(&format!("hotkey_vk = {}\n", self.hotkey_vk));
+        out.push_str(&format!(
+            "hotkey_mic_mute_mods = {}\n",
+            self.hotkey_mic_mute_mods
+        ));
+        out.push_str(&format!(
+            "hotkey_mic_mute_vk = {}\n",
+            self.hotkey_mic_mute_vk
+        ));
+        out.push_str(&format!("hotkey_pause_mods = {}\n", self.hotkey_pause_mods));
+        out.push_str(&format!("hotkey_pause_vk = {}\n", self.hotkey_pause_vk));
+        out.push_str(&format!(
+            "hotkey_short_clip_mods = {}\n",
+            self.hotkey_short_clip_mods
+        ));
+        out.push_str(&format!(
+            "hotkey_short_clip_vk = {}\n",
+            self.hotkey_short_clip_vk
+        ));
+        out.push_str(&format!(
+            "short_clip_seconds = {}\n",
+            self.short_clip_seconds
+        ));
         out.push_str(&format!("follow_primary = {}\n", self.follow_primary));
         out.push_str(&format!("monitor = {}\n", self.monitor));
         out.push_str(&format!("resolution = {}\n", self.resolution));
@@ -433,6 +519,14 @@ impl Config {
         out.push_str(&format!("idle_frame_skip = {}\n", self.idle_frame_skip));
         out.push_str(&format!("capture_backend = \"{}\"\n", self.capture_backend.as_str()));
         out.push_str(&format!("games_only = {}\n", self.games_only));
+        out.push_str(&format!(
+            "games_include = {}\n",
+            format_toml_string_array(&self.games_include)
+        ));
+        out.push_str(&format!(
+            "games_exclude = {}\n",
+            format_toml_string_array(&self.games_exclude)
+        ));
         out.push_str(&format!("record_system_audio = {}\n", self.record_system_audio));
         out.push_str(&format!("system_audio_device = \"{}\"\n", escape_toml(&self.system_audio_device)));
         out.push_str(&format!("record_mic = {}\n", self.record_mic));
@@ -441,6 +535,7 @@ impl Config {
         out.push_str(&format!("mic_muted = {}\n", self.mic_muted));
         out.push_str(&format!("mic_noise_gate_db = {}\n", self.mic_noise_gate_db));
         out.push_str(&format!("mic_highpass = {}\n", self.mic_highpass));
+        out.push_str(&format!("mic_auto_ducking = {}\n", self.mic_auto_ducking));
         out.push_str(&format!("separate_audio_tracks = {}\n", self.separate_audio_tracks));
         out.push_str(&format!("output_dir = \"{}\"\n", escape_toml(&self.output_dir)));
         out.push_str(&format!("sort_by_game_folder = {}\n", self.sort_by_game_folder));
@@ -480,6 +575,48 @@ impl Config {
                         && (1..=0xFE).contains(&n)
                     {
                         cfg.hotkey_vk = n;
+                    }
+                }
+                "hotkey_mic_mute_mods" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hotkey_mic_mute_mods = n & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+                    }
+                }
+                "hotkey_mic_mute_vk" => {
+                    if let Ok(n) = val.parse::<u32>()
+                        && n <= 0xFE
+                    {
+                        cfg.hotkey_mic_mute_vk = n;
+                    }
+                }
+                "hotkey_pause_mods" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hotkey_pause_mods = n & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+                    }
+                }
+                "hotkey_pause_vk" => {
+                    if let Ok(n) = val.parse::<u32>()
+                        && n <= 0xFE
+                    {
+                        cfg.hotkey_pause_vk = n;
+                    }
+                }
+                "hotkey_short_clip_mods" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.hotkey_short_clip_mods =
+                            n & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+                    }
+                }
+                "hotkey_short_clip_vk" => {
+                    if let Ok(n) = val.parse::<u32>()
+                        && n <= 0xFE
+                    {
+                        cfg.hotkey_short_clip_vk = n;
+                    }
+                }
+                "short_clip_seconds" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.short_clip_seconds = n.clamp(5, 120);
                     }
                 }
                 "follow_primary" => {
@@ -546,6 +683,8 @@ impl Config {
                         cfg.games_only = b;
                     }
                 }
+                "games_include" => cfg.games_include = parse_toml_string_list(val),
+                "games_exclude" => cfg.games_exclude = parse_toml_string_list(val),
                 "record_system_audio" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.record_system_audio = b;
@@ -576,6 +715,11 @@ impl Config {
                 "mic_highpass" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.mic_highpass = b;
+                    }
+                }
+                "mic_auto_ducking" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.mic_auto_ducking = b;
                     }
                 }
                 "separate_audio_tracks" => {
@@ -666,6 +810,81 @@ fn unquote_toml(s: &str) -> String {
     }
 }
 
+fn format_toml_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(&escape_toml(trimmed));
+        out.push('"');
+        first = false;
+    }
+    out.push(']');
+    out
+}
+
+/// Parse a string list from either a TOML array (`["foo", "bar"]`) or a comma-separated
+/// string (`"foo, bar"` / `foo, bar`). Empty items are omitted.
+fn parse_toml_string_list(val: &str) -> Vec<String> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+
+        for (idx, ch) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_double {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+            } else if ch == '\'' && !in_double {
+                in_single = !in_single;
+            } else if ch == ',' && !in_double && !in_single {
+                let item = unquote_toml(inner[start..idx].trim());
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                start = idx + 1;
+            }
+        }
+
+        let tail = unquote_toml(inner[start..].trim());
+        let trimmed_tail = tail.trim();
+        if !trimmed_tail.is_empty() {
+            out.push(trimmed_tail.to_string());
+        }
+        return out;
+    }
+
+    unquote_toml(s)
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn strip_inline_comment(s: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
@@ -700,6 +919,13 @@ mod tests {
             replay_seconds: 150,
             hotkey_mods: MOD_CONTROL | MOD_ALT,
             hotkey_vk: 0x78,
+            hotkey_mic_mute_mods: MOD_ALT | MOD_SHIFT,
+            hotkey_mic_mute_vk: 0x4D, // 'M'
+            hotkey_pause_mods: MOD_CONTROL | MOD_SHIFT,
+            hotkey_pause_vk: 0x50, // 'P'
+            hotkey_short_clip_mods: MOD_ALT,
+            hotkey_short_clip_vk: 0x78, // F9
+            short_clip_seconds: 45,
             follow_primary: false,
             monitor: 1,
             resolution: 1080,
@@ -716,6 +942,12 @@ mod tests {
             idle_frame_skip: true,
             capture_backend: CaptureBackendPref::Wgc,
             games_only: true,
+            games_include: vec![
+                "mygame.exe".to_string(),
+                "custom, app".to_string(),
+                r#"quoted "game""#.to_string(),
+            ],
+            games_exclude: vec!["obs64".to_string(), r"path\app.exe".to_string()],
             record_system_audio: true,
             system_audio_device: r"Speakers (USB\Audio)".to_string(),
             record_mic: true,
@@ -724,6 +956,7 @@ mod tests {
             mic_muted: true,
             mic_noise_gate_db: -42,
             mic_highpass: false,
+            mic_auto_ducking: true,
             separate_audio_tracks: true,
             output_dir: r"D:\Clips\altf10".to_string(),
             sort_by_game_folder: false,
@@ -864,6 +1097,101 @@ resolution = 10
         let (cfg_err, should_create_err) = Config::load_or_default_from(&dir);
         assert_eq!(cfg_err, Config::default());
         assert!(!should_create_err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_fields_defaults_clamping_and_audio_config() {
+        let def = Config::default();
+        assert!(!def.mic_auto_ducking);
+        assert!(!def.audio_config().auto_ducking);
+        assert_eq!(def.hotkey_mic_mute_mods, 0);
+        assert_eq!(def.hotkey_mic_mute_vk, 0);
+        assert_eq!(def.hotkey_pause_mods, 0);
+        assert_eq!(def.hotkey_pause_vk, 0);
+        assert_eq!(def.hotkey_short_clip_mods, 0);
+        assert_eq!(def.hotkey_short_clip_vk, 0);
+        assert_eq!(def.short_clip_seconds, 30);
+        assert!(def.games_include.is_empty());
+        assert!(def.games_exclude.is_empty());
+
+        let toml = r#"
+mic_auto_ducking = true
+hotkey_mic_mute_mods = 65535
+hotkey_mic_mute_vk = 0xFF
+hotkey_pause_mods = 3
+hotkey_pause_vk = 0
+hotkey_short_clip_mods = 5
+hotkey_short_clip_vk = 120
+short_clip_seconds = 1
+"#;
+        let cfg = Config::from_toml(toml);
+        assert!(cfg.mic_auto_ducking);
+        assert!(cfg.audio_config().auto_ducking);
+        assert_eq!(
+            cfg.hotkey_mic_mute_mods,
+            MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN
+        );
+        // Invalid VK (non-decimal or > 0xFE) leaves default 0 (disabled).
+        assert_eq!(cfg.hotkey_mic_mute_vk, 0);
+        assert_eq!(cfg.hotkey_pause_mods, MOD_ALT | MOD_CONTROL);
+        assert_eq!(cfg.hotkey_pause_vk, 0);
+        assert_eq!(cfg.hotkey_short_clip_mods, MOD_ALT | MOD_SHIFT);
+        assert_eq!(cfg.hotkey_short_clip_vk, 120);
+        assert_eq!(cfg.short_clip_seconds, 5);
+
+        let clamped_high = Config::from_toml("short_clip_seconds = 999\nhotkey_pause_vk = 255\n");
+        assert_eq!(clamped_high.short_clip_seconds, 120);
+        assert_eq!(clamped_high.hotkey_pause_vk, 0);
+    }
+
+    #[test]
+    fn games_include_and_exclude_parse_arrays_and_csv() {
+        let toml = r#"
+games_include = ["game1.exe", 'Literal\Game', "foo, bar", ] # inline comment
+games_exclude = "vlc, mpv.exe, , kodi"
+"#;
+        let cfg = Config::from_toml(toml);
+        assert_eq!(
+            cfg.games_include,
+            vec!["game1.exe", r"Literal\Game", "foo, bar"]
+        );
+        assert_eq!(cfg.games_exclude, vec!["vlc", "mpv.exe", "kodi"]);
+
+        let empty = Config::from_toml("games_include = []\ngames_exclude = \"\"\n");
+        assert!(empty.games_include.is_empty());
+        assert!(empty.games_exclude.is_empty());
+    }
+
+    #[test]
+    fn portable_mode_detection_in_dir() {
+        let unique = format!(
+            "altf10_portable_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!detect_portable_in_dir(&dir));
+
+        let marker = dir.join("portable.txt");
+        std::fs::write(&marker, b"").unwrap();
+        assert!(detect_portable_in_dir(&dir));
+        let _ = std::fs::remove_file(&marker);
+        assert!(!detect_portable_in_dir(&dir));
+
+        let marker2 = dir.join("portable");
+        std::fs::write(&marker2, b"").unwrap();
+        assert!(detect_portable_in_dir(&dir));
+        let _ = std::fs::remove_file(&marker2);
+
+        let cfg_file = dir.join("config.toml");
+        std::fs::write(&cfg_file, b"").unwrap();
+        assert!(detect_portable_in_dir(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
