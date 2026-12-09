@@ -360,3 +360,93 @@ fn unpack_monochrome_cursor(w: u32, h: u32, pitch: usize, raw: &[u8]) -> Vec<u8>
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rows_strips_stride_padding_and_handles_truncated_buffers() {
+        // Stride > width * 4 strips row padding bytes accurately.
+        let w = 2u32;
+        let h = 2u32;
+        let pitch = 12usize; // width*4 = 8 bytes + 4 padding bytes per row
+        let raw = [
+            1, 2, 3, 4, 5, 6, 7, 8, 0xAA, 0xBB, 0xCC, 0xDD, // row 0 + padding
+            9, 10, 11, 12, 13, 14, 15, 16, 0xEE, 0xFF, 0x11, 0x22, // row 1 + padding
+        ];
+        assert_eq!(
+            normalize_rows(w, h, pitch, &raw),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+
+        // Truncated buffer: partial row 1, missing row 2 -> copies available bytes, zeroes remainder.
+        let truncated = [
+            10, 20, 30, 40, 50, 60, 70, 80, 0xFF, 0xFF, 0xFF, 0xFF, // full row 0
+            90, 91, 92, // partial row 1 (3 bytes)
+        ];
+        assert_eq!(
+            normalize_rows(2, 3, 12, &truncated),
+            vec![
+                10, 20, 30, 40, 50, 60, 70, 80, // row 0
+                90, 91, 92, 0, 0, 0, 0, 0, // partial row 1 zero-padded
+                0, 0, 0, 0, 0, 0, 0, 0, // missing row 2 zeroed
+            ]
+        );
+
+        // Completely empty buffer returns all-zero w*h*4 bytes without panicking.
+        assert_eq!(normalize_rows(2, 2, 8, &[]), vec![0u8; 16]);
+    }
+
+    #[test]
+    fn unpack_monochrome_cursor_all_four_states_and_truncated_transparent_invariant() {
+        // 4x2 cursor with pitch = 2 (extra stride padding byte per row).
+        // Row 0 covers all 4 AND/XOR states across pixels x=0..4:
+        //   x=0: AND=0, XOR=0 -> opaque black [0, 0, 0, 0]
+        //   x=1: AND=0, XOR=1 -> opaque white [255, 255, 255, 0]
+        //   x=2: AND=1, XOR=1 -> invert [255, 255, 255, 255]
+        //   x=3: AND=1, XOR=0 -> transparent [0, 0, 0, 255]
+        // AND row 0 = 0b0011_0000 = 0x30, XOR row 0 = 0b0110_0000 = 0x60.
+        // Row 1: all transparent (AND=1, XOR=0 -> 0xF0, 0x00).
+        let raw = [
+            0x30, 0xAA, // AND row 0 + padding byte
+            0xF0, 0xBB, // AND row 1 + padding byte
+            0x60, 0xCC, // XOR row 0 + padding byte
+            0x00, 0xDD, // XOR row 1 + padding byte
+        ];
+        let unpacked = unpack_monochrome_cursor(4, 2, 2, &raw);
+        assert_eq!(
+            unpacked,
+            vec![
+                0, 0, 0, 0, // (0,0) opaque black
+                255, 255, 255, 0, // (1,0) opaque white
+                255, 255, 255, 255, // (2,0) invert
+                0, 0, 0, 255, // (3,0) transparent
+                0, 0, 0, 255, // (0,1) transparent
+                0, 0, 0, 255, // (1,1) transparent
+                0, 0, 0, 255, // (2,1) transparent
+                0, 0, 0, 255, // (3,1) transparent
+            ]
+        );
+
+        // Truncated buffer invariant: every unpopulated pixel MUST remain transparent (RGB=0, A=255),
+        // never opaque black (A=0).
+        let trunc_empty = unpack_monochrome_cursor(4, 2, 1, &[]);
+        assert_eq!(trunc_empty.len(), 4 * 2 * 4);
+        for px in trunc_empty.as_chunks::<4>().0 {
+            assert_eq!(px, &[0, 0, 0, 255]);
+        }
+
+        // Partially truncated XOR plane (only row 0 present, row 1 XOR missing):
+        // row 0 unpacks normally, row 1 remains transparent [0, 0, 0, 255].
+        let partial_raw = [0x00, 0x00, 0xF0]; // AND(2 rows) + XOR(row 0 = 0xF0 -> opaque white)
+        let trunc_partial = unpack_monochrome_cursor(4, 2, 1, &partial_raw);
+        for x in 0..4 {
+            assert_eq!(&trunc_partial[x * 4..(x + 1) * 4], &[255, 255, 255, 0]);
+        }
+        for x in 0..4 {
+            let off = (4 + x) * 4;
+            assert_eq!(&trunc_partial[off..off + 4], &[0, 0, 0, 255]);
+        }
+    }
+}

@@ -1154,4 +1154,114 @@ mod tests {
         assert_eq!(snap2.slice(&snap2.video[1]), vec![2u8; 8_192].as_slice());
         assert_eq!(snap2.slice(&snap2.audio[0][0]), vec![0xCCu8; 1_024].as_slice());
     }
+
+    #[test]
+    fn reconfigure_changing_audio_names_preserves_held_snapshots() {
+        let mut ring = RingBuffer::new(30, 64 * 1024 * 1024);
+        ring.reconfigure(30, 64 * 1024 * 1024, vec!["Mix".into(), "System".into()]);
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67, 0x64]));
+
+        ring.push_video_slice(0, true, &[0x11; 2_048]);
+        ring.push_audio_slice(0, 0, true, &[0xAA; 256]);
+        ring.push_audio_slice(1, 0, true, &[0xBB; 256]);
+        assert_eq!(ring.bytes_used(), 2_048 + 512);
+
+        let snap_old = ring.snapshot(30).expect("snap_old");
+        assert_eq!(snap_old.audio_names, vec!["Mix", "System"]);
+        assert_eq!(snap_old.slice(&snap_old.audio[0][0]), &[0xAA; 256]);
+        assert_eq!(snap_old.slice(&snap_old.audio[1][0]), &[0xBB; 256]);
+
+        // Reconfigure audio_names to 3 tracks while snap_old is held:
+        // existing ring audio is dropped cleanly, video remains, snap_old stays valid.
+        ring.reconfigure(
+            30,
+            64 * 1024 * 1024,
+            vec!["Mix".into(), "System".into(), "Microphone".into()],
+        );
+        assert_eq!(ring.bytes_used(), 2_048);
+
+        ring.push_audio_slice(0, 100 * (SECOND / 1000), true, &[0x1A; 128]);
+        ring.push_audio_slice(1, 100 * (SECOND / 1000), true, &[0x2B; 128]);
+        ring.push_audio_slice(2, 100 * (SECOND / 1000), true, &[0x3C; 128]);
+
+        let snap_mid = ring.snapshot(30).expect("snap_mid");
+        assert_eq!(snap_mid.audio_names, vec!["Mix", "System", "Microphone"]);
+        assert_eq!(snap_mid.audio.len(), 3);
+        assert_eq!(snap_mid.slice(&snap_mid.audio[2][0]), &[0x3C; 128]);
+
+        // Shrink audio_names down to 1 track while both snap_old and snap_mid are held.
+        ring.reconfigure(30, 64 * 1024 * 1024, vec!["Solo".into()]);
+        assert_eq!(ring.bytes_used(), 2_048);
+        ring.push_audio_slice(0, 200 * (SECOND / 1000), true, &[0x99; 64]);
+
+        let snap_new = ring.snapshot(30).expect("snap_new");
+        assert_eq!(snap_new.audio_names, vec!["Solo"]);
+        assert_eq!(snap_new.audio.len(), 1);
+        assert_eq!(snap_new.slice(&snap_new.audio[0][0]), &[0x99; 64]);
+
+        // Previously held snapshots must remain completely unmodified.
+        assert_eq!(snap_old.audio_names, vec!["Mix", "System"]);
+        assert_eq!(snap_old.slice(&snap_old.audio[0][0]), &[0xAA; 256]);
+        assert_eq!(snap_old.slice(&snap_old.audio[1][0]), &[0xBB; 256]);
+        assert_eq!(snap_mid.audio_names, vec!["Mix", "System", "Microphone"]);
+        assert_eq!(snap_mid.slice(&snap_mid.audio[2][0]), &[0x3C; 128]);
+    }
+
+    #[test]
+    fn push_audio_slice_enforces_budget_with_zero_vs_one_video_gop() {
+        // 1. 0 video packets exist: push_audio_slice enforces max_bytes across tracks
+        //    by evicting oldest audio packets by PTS.
+        let max_bytes = 2_000usize;
+        let mut ring = RingBuffer::new(30, max_bytes);
+        ring.reconfigure(30, max_bytes, vec!["Mix".into(), "Mic".into()]);
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67]));
+
+        for i in 0..10 {
+            let pts0 = (i * 2) * 20 * (SECOND / 1000);
+            let pts1 = (i * 2 + 1) * 20 * (SECOND / 1000);
+            ring.push_audio_slice(0, pts0, true, &[0xA0 + i as u8; 500]);
+            assert!(ring.bytes_used() <= max_bytes);
+            ring.push_audio_slice(1, pts1, true, &[0xB0 + i as u8; 500]);
+            assert!(ring.bytes_used() <= max_bytes);
+        }
+        assert_eq!(ring.bytes_used(), 2_000);
+        assert!(ring.snapshot(30).is_none());
+
+        // 2. 1 video GOP exists (1,200 bytes): budget allows 800 bytes of audio (2 * 400B packets)
+        //    while preserving the single video GOP.
+        ring.clear();
+        ring.push_video_slice(0, true, &[0x55; 1_200]);
+        assert_eq!(ring.bytes_used(), 1_200);
+
+        for i in 0..8 {
+            let pts_ms = i * 20;
+            ring.push_audio_slice(0, pts_ms * (SECOND / 1000), true, &[0xC0 + i as u8; 400]);
+            assert!(
+                ring.bytes_used() <= max_bytes,
+                "bytes_used {} > max_bytes {} with 1 video GOP",
+                ring.bytes_used(),
+                max_bytes
+            );
+            ring.push_audio_slice(
+                1,
+                (pts_ms + 10) * (SECOND / 1000),
+                true,
+                &[0xD0 + i as u8; 400],
+            );
+            assert!(
+                ring.bytes_used() <= max_bytes,
+                "bytes_used {} > max_bytes {} with 1 video GOP",
+                ring.bytes_used(),
+                max_bytes
+            );
+        }
+
+        let snap = ring.snapshot(30).expect("1 video GOP must be retained");
+        assert_eq!(snap.video.len(), 1);
+        assert_eq!(ring.bytes_used(), 2_000);
+        assert_eq!(snap.audio[0].len(), 1);
+        assert_eq!(snap.audio[1].len(), 1);
+        assert_eq!(snap.slice(&snap.audio[0][0])[0], 0xC7);
+        assert_eq!(snap.slice(&snap.audio[1][0])[0], 0xD7);
+    }
 }

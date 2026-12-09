@@ -3990,6 +3990,220 @@ mod tests {
         let tiny_mid_budget = 60 * 1024u64; // 40 KB IDR + 15*3 KB = 85 KB > 60 KB
         assert_eq!(info.fit_end_for_max_bytes(2.5, tiny_mid_budget), None);
 
+        //    e) Budget spanning from non-zero snapped start (2.5 -> 2.0s) into GOP 2 ([4.0..6.0]).
+        let cross_gop_budget = 260 * 1024u64; // GOP 1 (~217 KB) + part of GOP 2
+        let cross_end = info
+            .fit_end_for_max_bytes(2.5, cross_gop_budget)
+            .expect("260 KB should span GOP 1 + partial GOP 2");
+        assert!(cross_end > 4.0 && cross_end < 6.0);
+        assert!(info.estimate_trimmed_bytes_exact(2.5, cross_end) <= cross_gop_budget);
+        let cross_out = dir.join("cross_gop.mp4");
+        let cross_res = trim_mp4(&input_path, &cross_out, 2.5, cross_end).unwrap();
+        assert!((cross_res.actual_start_secs - 2.0).abs() < 1e-6);
+        assert!(cross_res.output_bytes <= cross_gop_budget);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_vfr_idle_hold_clamping_and_rangeless_keyframe_cut() {
+        let dir = unique_temp_dir("vfr_idle");
+        let input_path = dir.join("vfr_idle.mp4");
+
+        let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let mut f0 = Vec::new();
+        for nal in [&sps, &pps, &vec![0x65, 0x88, 0x00]] {
+            f0.extend_from_slice(&[0, 0, 0, 1]);
+            f0.extend_from_slice(nal);
+        }
+        let p = vec![0, 0, 0, 1, 0x41, 0x9A, 0x01];
+        let kf2 = vec![0, 0, 0, 1, 0x65, 0x88, 0x02];
+
+        // VFR timeline:
+        //   frame 0 @ 0.0s (KF), dur 0.5s
+        //   frame 1 @ 0.5s (P),  dur 0.5s
+        //   frame 2 @ 1.0s (P),  dur 3.0s (idle hold until 4.0s!)
+        //   frame 3 @ 4.0s (KF), dur 0.5s
+        //   frame 4 @ 4.5s (P),  nominal last dur
+        let clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video: vec![
+                EncodedPacket { pts: 0, is_keyframe: true, data: f0 },
+                EncodedPacket { pts: SECOND / 2, is_keyframe: false, data: p.clone() },
+                EncodedPacket { pts: SECOND, is_keyframe: false, data: p.clone() },
+                EncodedPacket { pts: 4 * SECOND, is_keyframe: true, data: kf2 },
+                EncodedPacket { pts: 4 * SECOND + SECOND / 2, is_keyframe: false, data: p },
+            ],
+            audio: Vec::new(),
+            audio_names: Vec::new(),
+        });
+        write_clip_mp4(&clip, &input_path).unwrap();
+
+        // 1. Cut [1.2s, 2.5s] has NO keyframes in [1.2, 2.5]:
+        //    snaps start down to KF 0 (0.0s), retains frames 0..3, and clamps frame 2's 3.0s idle hold
+        //    down to 1.5s so total trimmed duration is 2.5s (225_000 ticks @ 90 kHz).
+        let out_idle = dir.join("trim_idle.mp4");
+        let res_idle = trim_mp4(&input_path, &out_idle, 1.2, 2.5).unwrap();
+        assert!((res_idle.actual_start_secs - 0.0).abs() < 1e-6);
+        assert!((res_idle.actual_end_secs - 2.5).abs() < 1e-6);
+        assert_eq!(res_idle.video_samples, 3);
+        let meta_idle = parse_mp4_metadata(&out_idle).unwrap();
+        let v_idle = meta_idle.tracks.iter().find(|t| &t.handler_type == b"vide").unwrap();
+        assert_eq!(v_idle.stss, Some(vec![1]));
+        assert_eq!(v_idle.stts, vec![(2, 45_000), (1, 135_000)]);
+        assert_eq!(v_idle.mdhd.duration, 225_000);
+
+        // 2. Cut [4.0s, 4.2s] retains single frame at 4.0s clamped to 0.2s (18_000 ticks).
+        let out_tail = dir.join("trim_tail.mp4");
+        let res_tail = trim_mp4(&input_path, &out_tail, 4.0, 4.2).unwrap();
+        assert_eq!(res_tail.video_samples, 1);
+        let meta_tail = parse_mp4_metadata(&out_tail).unwrap();
+        let v_tail = meta_tail.tracks.iter().find(|t| &t.handler_type == b"vide").unwrap();
+        assert_eq!(v_tail.stts, vec![(1, 18_000)]);
+        assert_eq!(v_tail.mdhd.duration, 18_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_stsc_ctts_co64_stco_rejected_without_panic() {
+        let dir = unique_temp_dir("malformed_tables");
+        let out_path = dir.join("out.mp4");
+
+        let wrap_stbl = |stbl_children: Vec<Vec<u8>>| -> Vec<u8> {
+            let stbl = make_box(b"stbl", &stbl_children.concat());
+            make_box(
+                b"moov",
+                &[
+                    minimal_mvhd_box(),
+                    make_box(
+                        b"trak",
+                        &[
+                            minimal_tkhd_box(),
+                            make_box(
+                                b"mdia",
+                                &[minimal_mdhd_box(), minimal_hdlr_vide_box(), make_box(b"minf", &stbl)]
+                                    .concat(),
+                            ),
+                        ]
+                        .concat(),
+                    ),
+                ]
+                .concat(),
+            )
+        };
+
+        let valid_stts = make_box(b"stts", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 30]);
+        let valid_stsz = make_box(b"stsz", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4]);
+        let valid_stco = make_box(b"stco", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+
+        let cases: &[(&str, Vec<u8>)] = &[
+            // 1. stsc with first_chunk == 0
+            (
+                "stsc_zero_first_chunk.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    valid_stco.clone(),
+                ]),
+            ),
+            // 2. stsc with non-monotonic first_chunk (2 then 1)
+            (
+                "stsc_non_monotonic.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(
+                        b"stsc",
+                        &[
+                            0, 0, 0, 0, 0, 0, 0, 2, // 2 entries
+                            0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, // first_chunk = 2
+                            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, // first_chunk = 1
+                        ],
+                    ),
+                    make_box(b"stco", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 16]),
+                ]),
+            ),
+            // 3. stsc first_chunk > stco chunk count (uncovered samples)
+            (
+                "stsc_mismatched_stco.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    valid_stco.clone(),
+                ]),
+            ),
+            // 4. truncated stco entries
+            (
+                "stco_trunc.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    make_box(b"stco", &[0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0]),
+                ]),
+            ),
+            // 5. truncated co64 entries
+            (
+                "co64_trunc.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    make_box(b"co64", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]),
+                ]),
+            ),
+            // 6. truncated ctts header & entries
+            (
+                "ctts_trunc_hdr.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts.clone(),
+                    valid_stsz.clone(),
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    valid_stco.clone(),
+                    make_box(b"ctts", &[0, 0, 0, 0]),
+                ]),
+            ),
+            (
+                "ctts_trunc_entries.mp4",
+                wrap_stbl(vec![
+                    minimal_stsd_box(),
+                    valid_stts,
+                    valid_stsz,
+                    make_box(b"stsc", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+                    valid_stco,
+                    make_box(b"ctts", &[0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0]),
+                ]),
+            ),
+        ];
+
+        for (name, bytes) in cases {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert!(probe_mp4(&p).is_err(), "{name}: probe_mp4 should return Err");
+            assert!(
+                trim_mp4(&p, &out_path, 0.0, 1.0).is_err(),
+                "{name}: trim_mp4 should return Err"
+            );
+        }
+
+        assert!(!out_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

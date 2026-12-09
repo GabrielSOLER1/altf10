@@ -12,8 +12,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=altf10.manifest");
     println!("cargo:rerun-if-changed=src/cursor_shader.hlsl");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs/heads/main");
+    emit_git_rerun_hints();
 
     let git_sha = detect_git_sha();
     println!("cargo:rustc-env=ALTF10_GIT_SHA={git_sha}");
@@ -36,9 +35,60 @@ fn main() {
 
         let res_path = out_dir.join("altf10.res");
         let res_bytes = build_win32_res_file();
-        if std::fs::write(&res_path, res_bytes).is_ok() {
-            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        std::fs::write(&res_path, res_bytes).unwrap_or_else(|err| {
+            panic!(
+                "failed to write Win32 resource file {}: {err}",
+                res_path.display()
+            )
+        });
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    }
+}
+
+fn emit_git_rerun_hints() {
+    // Handle both a standard `.git` directory and a git worktree `.git` file (`gitdir: ...`).
+    let dot_git = Path::new(".git");
+    let (git_dir, common_dir) = if dot_git.is_dir() {
+        (dot_git.to_path_buf(), dot_git.to_path_buf())
+    } else if dot_git.is_file() {
+        let Ok(contents) = std::fs::read_to_string(dot_git) else {
+            return;
+        };
+        let Some(raw_dir) = contents.trim().strip_prefix("gitdir:") else {
+            return;
+        };
+        let gd = PathBuf::from(raw_dir.trim());
+        let cd = std::fs::read_to_string(gd.join("commondir"))
+            .ok()
+            .map(|s| gd.join(s.trim()))
+            .unwrap_or_else(|| gd.clone());
+        (gd, cd)
+    } else {
+        return;
+    };
+
+    let head_path = git_dir.join("HEAD");
+    if head_path.exists() {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head) = std::fs::read_to_string(&head_path)
+            && let Some(sym_ref) = head.trim().strip_prefix("ref: ")
+        {
+            let sym_ref = sym_ref.trim();
+            let direct_ref = git_dir.join(sym_ref);
+            if direct_ref.exists() {
+                println!("cargo:rerun-if-changed={}", direct_ref.display());
+            } else {
+                let common_ref = common_dir.join(sym_ref);
+                if common_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", common_ref.display());
+                }
+            }
         }
+    }
+
+    let packed_refs = common_dir.join("packed-refs");
+    if packed_refs.exists() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
 }
 
@@ -320,21 +370,21 @@ fn sample_icon_rgba(size: u32, col: usize, row_top: usize) -> [u8; 4] {
     let mut g = 91.0 + (70.0 - 91.0) * t;
     let mut b = 250.0 + (229.0 - 250.0) * t;
 
-    // Crisp white replay arc + center dot.
+    // Crisp white replay arc + triangular arrowhead + center dot (matching `util::create_tray_icon`).
     let dist = dx.hypot(dy);
     let angle = dy.atan2(dx);
-    let in_gap = angle > -2.35 && angle < -1.15;
+    let in_gap = angle > -2.45 && angle < -1.55;
     let ring_cov = if !in_gap {
-        let d_ring = (dist - 7.8).abs() - 1.55;
+        let d_ring = (dist - 8.0).abs() - 1.55;
         (0.5 - d_ring * scale).clamp(0.0, 1.0)
     } else {
         0.0
     };
 
-    // Arrowhead at top-left of arc (~-2.35 rad).
-    let ax = dx + 5.2;
-    let ay = dy + 5.6;
-    let arrow_cov = (0.5 - (ax.hypot(ay) - 2.3) * scale).clamp(0.0, 1.0);
+    // Counter-clockwise replay arrowhead matching `util::create_tray_icon`
+    // (`(11.5, 8.2), (16.2, 4.6), (16.4, 11.4)` in 32x32 pixel space -> centered `(-4.5, -7.8), (0.2, -11.4), (0.4, -4.6)`).
+    let tri_sdf = triangle_sdf((dx, dy), (-4.5, -7.8), (0.2, -11.4), (0.4, -4.6));
+    let arrow_cov = (0.5 - tri_sdf * scale).clamp(0.0, 1.0);
 
     // Center dot.
     let dot_cov = (0.5 - (dist - 2.6) * scale).clamp(0.0, 1.0);
@@ -351,6 +401,48 @@ fn sample_icon_rgba(size: u32, col: usize, row_top: usize) -> [u8; 4] {
         b.round().clamp(0.0, 255.0) as u8,
         a,
     ]
+}
+
+/// Exact 2D signed distance to a triangle (negative inside, positive outside).
+fn triangle_sdf(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    let e0 = (b.0 - a.0, b.1 - a.1);
+    let e1 = (c.0 - b.0, c.1 - b.1);
+    let e2 = (a.0 - c.0, a.1 - c.1);
+
+    let v0 = (p.0 - a.0, p.1 - a.1);
+    let v1 = (p.0 - b.0, p.1 - b.1);
+    let v2 = (p.0 - c.0, p.1 - c.1);
+
+    let edge_vec = |v: (f32, f32), e: (f32, f32)| -> (f32, f32) {
+        let ee = (e.0 * e.0 + e.1 * e.1).max(1e-12);
+        let t = ((v.0 * e.0 + v.1 * e.1) / ee).clamp(0.0, 1.0);
+        (v.0 - e.0 * t, v.1 - e.1 * t)
+    };
+    let pq0 = edge_vec(v0, e0);
+    let pq1 = edge_vec(v1, e1);
+    let pq2 = edge_vec(v2, e2);
+
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d0 = (
+        pq0.0 * pq0.0 + pq0.1 * pq0.1,
+        s * (v0.0 * e0.1 - v0.1 * e0.0),
+    );
+    let d1 = (
+        pq1.0 * pq1.0 + pq1.1 * pq1.1,
+        s * (v1.0 * e1.1 - v1.1 * e1.0),
+    );
+    let d2 = (
+        pq2.0 * pq2.0 + pq2.1 * pq2.1,
+        s * (v2.0 * e2.1 - v2.1 * e2.0),
+    );
+
+    let min_dist_sq = d0.0.min(d1.0).min(d2.0);
+    let min_side = d0.1.min(d1.1).min(d2.1);
+    if min_side >= 0.0 {
+        -min_dist_sq.sqrt()
+    } else {
+        min_dist_sq.sqrt()
+    }
 }
 
 /// Render the `altf10` indigo rounded badge + replay ring icon as a 32bpp Win32 icon DIB.

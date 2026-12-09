@@ -1477,4 +1477,232 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn split_annex_b_leading_junk_long_zero_runs_and_truncated_one_byte_nals() {
+        // Leading non-zero junk before >=5 zero-byte start code, empty NALs, 1-byte NALs, and trailing start code.
+        let stream = [
+            0xDE, 0xAD, 0xBE, 0xEF, // leading junk before first start code
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // 6-zero start code
+            0x65, // 1-byte H.264 IDR
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // 5-zero start code
+            0x00, 0x00, 0x00, 0x01, // empty NAL between start codes
+            0x09, // 1-byte H.264 AUD
+            0x00, 0x00, 0x01, // trailing start code with no payload
+        ];
+        let nals = split_annex_b(&stream);
+        assert_eq!(nals, vec![&[0x65][..], &[0x09][..]]);
+        assert!(is_video_keyframe(VideoCodec::H264, &stream));
+        assert_eq!(sample_mp4_size(VideoCodec::H264, &stream), 5);
+        assert_eq!(
+            annex_b_to_length_prefixed(VideoCodec::H264, &stream),
+            vec![0, 0, 0, 1, 0x65]
+        );
+
+        // HEVC 1-byte truncated NALs (len < 2) must be safely ignored everywhere without panic.
+        let hevc_trunc = [
+            0xAA, 0xBB, // leading junk
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 32 << 1, // 1-byte truncated VPS
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 19 << 1, // 1-byte truncated IDR
+            0x00, 0x00, 0x01, 1 << 1, 0x01, 0x55, // valid 3-byte TRAIL_R
+        ];
+        assert!(extract_hevc_config(&hevc_trunc).is_none());
+        assert!(!is_video_keyframe(VideoCodec::Hevc, &hevc_trunc));
+        assert_eq!(sample_mp4_size(VideoCodec::Hevc, &hevc_trunc), 4 + 3);
+        let mut out = Vec::new();
+        write_sample_mp4(VideoCodec::Hevc, &hevc_trunc, &mut out).unwrap();
+        assert_eq!(out, vec![0, 0, 0, 3, 1 << 1, 0x01, 0x55]);
+    }
+
+    #[test]
+    fn extract_av1_config_raw_av1c_and_sequence_header_variants() {
+        // 1. Raw `av1C` record WITHOUT trailing configOBUs (marker=1, version=1 -> 0x81).
+        //    seq_profile=2 (Professional), level_idx=13 -> (2 << 5) | 13 = 0x4D
+        //    seq_tier_0=1, high_bitdepth=1, twelve_bit=1, mono=0, sub_x=0, sub_y=0, csp=2 -> 0xE2
+        let raw_av1c_no_obus = [0x81u8, 0x4D, 0xE2, 0x00];
+        let cfg1 = extract_av1_config(&raw_av1c_no_obus).expect("raw av1C without configOBUs");
+        assert_eq!(cfg1.seq_profile, 2);
+        assert_eq!(cfg1.seq_level_idx_0, 13);
+        assert!(cfg1.seq_tier_0);
+        assert!(cfg1.high_bitdepth);
+        assert!(cfg1.twelve_bit);
+        assert!(!cfg1.monochrome);
+        assert!(!cfg1.chroma_subsampling_x);
+        assert!(!cfg1.chroma_subsampling_y);
+        assert_eq!(cfg1.chroma_sample_position, 2);
+        assert!(cfg1.seq_header_obu.is_empty());
+
+        // 2. Sequence Header OBU with `reduced_still_picture_header = 1` wrapped inside a raw `av1C` record.
+        let mut bw_reduced = BitWriter::new();
+        bw_reduced.write_bits(1, 3); // seq_profile = 1 (High, 4:4:4)
+        bw_reduced.write_bits(1, 1); // still_picture = 1
+        bw_reduced.write_bits(1, 1); // reduced_still_picture_header = 1
+        bw_reduced.write_bits(9, 5); // seq_level_idx[0] = 9 (no tier bit in reduced mode!)
+        bw_reduced.write_bits(10, 4); // frame_width_bits_minus_1
+        bw_reduced.write_bits(10, 4); // frame_height_bits_minus_1
+        bw_reduced.write_bits(1279, 11); // width = 1280
+        bw_reduced.write_bits(719, 11); // height = 720
+        bw_reduced.write_bits(0, 1); // use_128x128_superblock
+        bw_reduced.write_bits(0, 1); // enable_filter_intra
+        bw_reduced.write_bits(0, 1); // enable_intra_edge_filter
+        bw_reduced.write_bits(0, 1); // enable_superres
+        bw_reduced.write_bits(1, 1); // enable_cdef
+        bw_reduced.write_bits(0, 1); // enable_restoration
+        // color_config() for seq_profile = 1 (monochrome skipped -> false, subsampling_x/y = false)
+        bw_reduced.write_bits(0, 1); // high_bitdepth = 0 (8-bit)
+        bw_reduced.write_bits(0, 1); // color_description_present_flag = 0
+        bw_reduced.write_bits(1, 1); // color_range = full
+        bw_reduced.write_bits(0, 1); // separate_uv_delta_q
+        let reduced_obu = make_obu(OBU_SEQUENCE_HEADER, None, &bw_reduced.finish(), true);
+
+        let mut raw_av1c_with_obus = vec![0x81u8, 0x00, 0x00, 0x00];
+        raw_av1c_with_obus.extend_from_slice(&reduced_obu);
+        let cfg2 = extract_av1_config(&raw_av1c_with_obus).expect("raw av1C with trailing configOBUs");
+        assert_eq!(cfg2.seq_profile, 1);
+        assert_eq!(cfg2.seq_level_idx_0, 9);
+        assert!(!cfg2.seq_tier_0);
+        assert!(!cfg2.high_bitdepth);
+        assert!(!cfg2.monochrome);
+        assert!(!cfg2.chroma_subsampling_x);
+        assert!(!cfg2.chroma_subsampling_y);
+        assert_eq!(cfg2.seq_header_obu, reduced_obu);
+
+        // 3. Sequence Header OBU with `timing_info_present_flag = 1`, `equal_picture_interval = 1`,
+        //    `decoder_model_info_present_flag = 1`, `initial_display_delay_present_flag = 1`,
+        //    2 operating points, and Profile 2 (12-bit 4:2:2).
+        let mut bw_full = BitWriter::new();
+        bw_full.write_bits(2, 3); // seq_profile = 2 (Professional)
+        bw_full.write_bits(0, 1); // still_picture = 0
+        bw_full.write_bits(0, 1); // reduced_still_picture_header = 0
+        bw_full.write_bits(1, 1); // timing_info_present_flag = 1
+        bw_full.write_bits(1001, 32); // num_units_in_display_tick
+        bw_full.write_bits(60000, 32); // time_scale
+        bw_full.write_bits(1, 1); // equal_picture_interval = 1
+        // num_ticks_per_picture_minus_1 as uvlc(1): 0, 1, 0 -> 0 + (1<<1) - 1 = 1
+        bw_full.write_bits(0b010, 3);
+        bw_full.write_bits(1, 1); // decoder_model_info_present_flag = 1
+        bw_full.write_bits(3, 5); // buffer_delay_length_minus_1 = 3 (n = 4 bits)
+        bw_full.write_bits(1, 32); // num_units_in_decoding_tick
+        bw_full.write_bits(2, 5); // buffer_removal_time_length_minus_1
+        bw_full.write_bits(2, 5); // frame_presentation_time_length_minus_1
+        bw_full.write_bits(1, 1); // initial_display_delay_present_flag = 1
+        bw_full.write_bits(1, 5); // operating_points_cnt_minus_1 = 1 (2 operating points)
+        // Operating point 0
+        bw_full.write_bits(0x0FF, 12); // operating_point_idc[0]
+        bw_full.write_bits(10, 5); // seq_level_idx[0] = 10 (>7 -> tier follows)
+        bw_full.write_bits(1, 1); // seq_tier[0] = 1
+        bw_full.write_bits(1, 1); // decoder_model_present_for_this_op[0] = 1
+        bw_full.write_bits(5, 4); // decoder_buffer_delay (4)
+        bw_full.write_bits(6, 4); // encoder_buffer_delay (4)
+        bw_full.write_bits(0, 1); // low_delay_mode_flag (1)
+        bw_full.write_bits(1, 1); // initial_display_delay_present_for_this_op[0] = 1
+        bw_full.write_bits(2, 4); // initial_display_delay_minus_1[0]
+        // Operating point 1
+        bw_full.write_bits(0x001, 12); // operating_point_idc[1]
+        bw_full.write_bits(4, 5); // seq_level_idx[1] = 4 (<=7 -> no tier)
+        bw_full.write_bits(0, 1); // decoder_model_present_for_this_op[1] = 0
+        bw_full.write_bits(0, 1); // initial_display_delay_present_for_this_op[1] = 0
+        // Dimensions
+        bw_full.write_bits(10, 4); // frame_width_bits_minus_1
+        bw_full.write_bits(10, 4); // frame_height_bits_minus_1
+        bw_full.write_bits(1919, 11);
+        bw_full.write_bits(1079, 11);
+        bw_full.write_bits(0, 1); // frame_id_numbers_present_flag
+        bw_full.write_bits(1, 1); // sb128
+        bw_full.write_bits(1, 1); // filter_intra
+        bw_full.write_bits(1, 1); // intra_edge
+        bw_full.write_bits(1, 1); // interintra
+        bw_full.write_bits(1, 1); // masked
+        bw_full.write_bits(1, 1); // warped
+        bw_full.write_bits(1, 1); // dual
+        bw_full.write_bits(0, 1); // enable_order_hint = 0
+        bw_full.write_bits(0, 1); // seq_choose_screen_content_tools = 0
+        bw_full.write_bits(0, 1); // seq_force_screen_content_tools = 0 (no integer_mv)
+        bw_full.write_bits(0, 1); // enable_superres
+        bw_full.write_bits(1, 1); // enable_cdef
+        bw_full.write_bits(1, 1); // enable_restoration
+        // color_config() for profile 2, 12-bit, 4:2:2
+        bw_full.write_bits(1, 1); // high_bitdepth = 1
+        bw_full.write_bits(1, 1); // twelve_bit = 1
+        bw_full.write_bits(0, 1); // monochrome = 0
+        bw_full.write_bits(0, 1); // color_description_present_flag = 0
+        bw_full.write_bits(0, 1); // color_range = 0
+        bw_full.write_bits(1, 1); // chroma_subsampling_x = 1
+        bw_full.write_bits(0, 1); // chroma_subsampling_y = 0 (4:2:2)
+        bw_full.write_bits(0, 1); // separate_uv_delta_q
+        let full_obu = make_obu(OBU_SEQUENCE_HEADER, None, &bw_full.finish(), true);
+
+        let cfg3 = extract_av1_config(&full_obu).expect("timing_info seq header should parse");
+        assert_eq!(cfg3.seq_profile, 2);
+        assert_eq!(cfg3.seq_level_idx_0, 10);
+        assert!(cfg3.seq_tier_0);
+        assert!(cfg3.high_bitdepth);
+        assert!(cfg3.twelve_bit);
+        assert!(!cfg3.monochrome);
+        assert!(cfg3.chroma_subsampling_x);
+        assert!(!cfg3.chroma_subsampling_y);
+        assert_eq!(cfg3.chroma_sample_position, 0);
+    }
+
+    #[test]
+    fn parse_hevc_sps_multi_sub_layers_and_chroma_444() {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0, 4); // sps_video_parameter_set_id
+        bw.write_bits(2, 3); // sps_max_sub_layers_minus1 = 2 (max_sub_layers = 2)
+        bw.write_bits(1, 1); // sps_temporal_id_nesting_flag
+        // profile_tier_level(1, 2)
+        bw.write_bits(1, 2); // general_profile_space = 1
+        bw.write_bits(1, 1); // general_tier_flag = High
+        bw.write_bits(4, 5); // general_profile_idc = 4 (Range Extensions)
+        bw.write_bits(0x0800_0000, 32); // profile_compatibility_flags
+        bw.write_bits(0x9000_0000_0000, 48); // constraint_indicator_flags
+        bw.write_bits(153, 8); // general_level_idc = Level 5.1
+        // sub_layer 0: profile=true, level=true; sub_layer 1: profile=false, level=true
+        bw.write_bits(1, 1);
+        bw.write_bits(1, 1);
+        bw.write_bits(0, 1);
+        bw.write_bits(1, 1);
+        // reserved_zero_2bits for sub_layers 2..8 (6 * 2 bits)
+        for _ in 2..8 {
+            bw.write_bits(0, 2);
+        }
+        // sub_layer 0 profile (88 bits) + level (8 bits)
+        bw.write_bits(0, 64);
+        bw.write_bits(0, 24);
+        bw.write_bits(120, 8);
+        // sub_layer 1 level (8 bits)
+        bw.write_bits(120, 8);
+        // SPS body
+        bw.write_ue(0); // sps_seq_parameter_set_id
+        bw.write_ue(3); // chroma_format_idc = 3 (4:4:4)
+        bw.write_bits(1, 1); // separate_colour_plane_flag = 1
+        bw.write_ue(1920); // pic_width_in_luma_samples
+        bw.write_ue(1080); // pic_height_in_luma_samples
+        bw.write_bits(0, 1); // conformance_window_flag = 0
+        bw.write_ue(4); // bit_depth_luma_minus8 = 4 (12-bit)
+        bw.write_ue(4); // bit_depth_chroma_minus8 = 4 (12-bit)
+
+        let escaped = escape_rbsp(&bw.finish());
+        let mut sps_nal = vec![33 << 1, 0x01];
+        sps_nal.extend_from_slice(&escaped);
+
+        let vps_nal = vec![32 << 1, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let pps_nal = vec![34 << 1, 0x01, 0xC1, 0x72, 0xB4];
+        let mut au = Vec::new();
+        for nal in [&vps_nal, &sps_nal, &pps_nal] {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(nal);
+        }
+
+        let cfg = extract_hevc_config(&au).expect("multi-sublayer 4:4:4 HEVC SPS should parse");
+        assert_eq!(cfg.profile_space, 1);
+        assert!(cfg.tier_flag);
+        assert_eq!(cfg.profile_idc, 4);
+        assert_eq!(cfg.profile_compatibility_flags, 0x0800_0000);
+        assert_eq!(cfg.constraint_indicator_flags, 0x9000_0000_0000);
+        assert_eq!(cfg.level_idc, 153);
+        assert_eq!(cfg.chroma_format_idc, 3);
+        assert_eq!(cfg.bit_depth_luma_minus8, 4);
+        assert_eq!(cfg.bit_depth_chroma_minus8, 4);
+    }
 }

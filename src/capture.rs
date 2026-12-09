@@ -3202,3 +3202,254 @@ fn sleep_interruptible(mut total_ms: u64, stop: &AtomicBool) {
         total_ms -= step;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_output_size_clamps_even_preserves_aspect_and_never_upscales() {
+        // target_height == 0 uses source dimensions clamped to even.
+        assert_eq!(compute_output_size(1920, 1080, 0), (1920, 1080));
+        assert_eq!(compute_output_size(1921, 1081, 0), (1920, 1080));
+
+        // target_height >= src_h never upscales.
+        assert_eq!(compute_output_size(1920, 1080, 1080), (1920, 1080));
+        assert_eq!(compute_output_size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(compute_output_size(1921, 1081, 1440), (1920, 1080));
+
+        // Downscaling preserves aspect ratio and clamps both dims even.
+        assert_eq!(compute_output_size(1920, 1080, 720), (1280, 720));
+        assert_eq!(compute_output_size(2560, 1440, 721), (1280, 720));
+        assert_eq!(compute_output_size(3440, 1440, 1080), (2580, 1080));
+        // Odd source width with odd target height rounds down to even on both axes.
+        assert_eq!(compute_output_size(1366, 768, 721), (1280, 720));
+
+        // Minimum output dimensions are clamped to (2, 2).
+        assert_eq!(compute_output_size(1, 1, 0), (2, 2));
+        assert_eq!(compute_output_size(1000, 3000, 1), (2, 2));
+    }
+
+    #[test]
+    fn compute_cursor_box_clamps_edges_and_rejects_offscreen_or_zero() {
+        // Zero cursor or screen dimensions return None.
+        assert!(compute_cursor_box(10, 10, 0, 32, 1920, 1080).is_none());
+        assert!(compute_cursor_box(10, 10, 32, 0, 1920, 1080).is_none());
+        assert!(compute_cursor_box(10, 10, 32, 32, 0, 1080).is_none());
+        assert!(compute_cursor_box(10, 10, 32, 32, 1920, 0).is_none());
+
+        // Fully offscreen on all 4 sides -> None.
+        assert!(compute_cursor_box(-32, 100, 32, 32, 1920, 1080).is_none());
+        assert!(compute_cursor_box(100, -32, 32, 32, 1920, 1080).is_none());
+        assert!(compute_cursor_box(1920, 100, 32, 32, 1920, 1080).is_none());
+        assert!(compute_cursor_box(100, 1080, 32, 32, 1920, 1080).is_none());
+
+        // Negative top-left coordinates clamp to (0, 0).
+        let tl = compute_cursor_box(-10, -5, 32, 32, 1920, 1080).expect("top-left visible");
+        assert_eq!(tl.left, 0);
+        assert_eq!(tl.top, 0);
+        assert_eq!(tl.right, 22);
+        assert_eq!(tl.bottom, 27);
+        assert_eq!(tl.front, 0);
+        assert_eq!(tl.back, 1);
+
+        // Bottom-right clamping against screen bounds.
+        let br = compute_cursor_box(1900, 1060, 32, 32, 1920, 1080).expect("bottom-right visible");
+        assert_eq!(br.left, 1900);
+        assert_eq!(br.top, 1060);
+        assert_eq!(br.right, 1920);
+        assert_eq!(br.bottom, 1080);
+    }
+
+    #[test]
+    fn blend_cursor_patch_color_masked_monochrome_and_oob_safety() {
+        // 1. COLOR mode: alpha=0 (transparent), alpha=255 (opaque), alpha=128 (blended), plus pitch & OOB.
+        let mut dst = vec![
+            100, 100, 100, 255, // (0,0): will get alpha=0 -> unchanged
+            100, 100, 100, 255, // (1,0): will get alpha=255 -> opaque
+            100, 150, 200, 255, // (0,1): will get alpha=128 -> blended
+            10, 20, 30, 255, // (1,1): OOB in truncated shape_buf -> unchanged
+        ];
+        // Source is 3x3 with pitch = 16 (extra 4-byte padding per row), cropped at off_x=1, off_y=1.
+        // Only supply enough bytes through row 2 col 1 (truncating row 2 col 2 -> (1,1) in dst).
+        let mut shape_color = vec![0u8; 16 * 2 + 8];
+        // row 1, col 1 (dst 0,0): alpha=0
+        shape_color[16 + 4..16 + 8].copy_from_slice(&[10, 20, 30, 0]);
+        // row 1, col 2 (dst 1,0): alpha=255
+        shape_color[16 + 8..16 + 12].copy_from_slice(&[11, 22, 33, 255]);
+        // row 2, col 1 (dst 0,1): alpha=128
+        shape_color[32 + 4..32 + 8].copy_from_slice(&[200, 50, 100, 128]);
+        // row 2, col 2 (dst 1,1): intentionally truncated/OOB!
+        blend_cursor_patch(
+            &mut dst,
+            2,
+            2,
+            1,
+            1,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0,
+            16,
+            3,
+            &shape_color,
+        );
+        assert_eq!(&dst[0..4], &[100, 100, 100, 255]);
+        assert_eq!(&dst[4..8], &[11, 22, 33, 255]);
+        assert_eq!(
+            &dst[8..12],
+            &[
+                ((200 * 128 + 100 * 127 + 127) / 255) as u8,
+                ((50 * 128 + 150 * 127 + 127) / 255) as u8,
+                ((100 * 128 + 200 * 127 + 127) / 255) as u8,
+                255,
+            ]
+        );
+        assert_eq!(&dst[12..16], &[10, 20, 30, 255]);
+
+        // 2. MASKED_COLOR mode: mask=0 replaces RGB, mask!=0 XORs RGB, truncated pixel safe.
+        let mut dst_masked = vec![
+            0x12, 0x34, 0x56, 0xFF, // (0,0) replace
+            0x0F, 0xF0, 0xAA, 0xFF, // (1,0) XOR
+            0x77, 0x88, 0x99, 0xFF, // (0,1) truncated OOB
+            0x00, 0x00, 0x00, 0xFF, // (1,1) truncated OOB
+        ];
+        let shape_masked = [
+            0xAA, 0xBB, 0xCC, 0x00, // mask=0 -> replace with AA BB CC
+            0xFF, 0x0F, 0x55, 0xFF, // mask=FF -> XOR with 0F,F0,AA => F0,FF,FF
+        ];
+        blend_cursor_patch(
+            &mut dst_masked,
+            2,
+            2,
+            0,
+            0,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0,
+            8,
+            2,
+            &shape_masked,
+        );
+        assert_eq!(&dst_masked[0..4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+        assert_eq!(&dst_masked[4..8], &[0xF0, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&dst_masked[8..12], &[0x77, 0x88, 0x99, 0xFF]);
+
+        // 3. MONOCHROME mode: all 4 states (0,0)=black, (0,1)=white, (1,1)=invert, (1,0)=transparent.
+        let mut dst_mono = vec![
+            40, 50, 60, 255, // x=0: (and=0, xor=0) -> 0,0,0
+            40, 50, 60, 255, // x=1: (and=0, xor=1) -> 255,255,255
+            40, 50, 60, 255, // x=2: (and=1, xor=1) -> 215,205,195
+            40, 50, 60, 255, // x=3: (and=1, xor=0) -> unchanged (40,50,60)
+        ];
+        // Bit order is MSB first: x=0 is bit 7 (0x80), x=1 is bit 6 (0x40), x=2 is bit 5 (0x20), x=3 is bit 4 (0x10).
+        // AND: x=0:0, x=1:0, x=2:1, x=3:1 => 0b0011_0000 = 0x30
+        // XOR: x=0:0, x=1:1, x=2:1, x=3:0 => 0b0110_0000 = 0x60
+        let mono_shape = [0x30u8, 0x60u8];
+        blend_cursor_patch(
+            &mut dst_mono,
+            4,
+            1,
+            0,
+            0,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0,
+            1,
+            1,
+            &mono_shape,
+        );
+        assert_eq!(
+            dst_mono,
+            vec![
+                0, 0, 0, 255, // black
+                255, 255, 255, 255, // white
+                215, 205, 195, 255, // inverted
+                40, 50, 60, 255, // transparent
+            ]
+        );
+
+        // Truncated monochrome buffer does not panic and leaves pixels untouched.
+        let before = dst_mono.clone();
+        blend_cursor_patch(
+            &mut dst_mono,
+            4,
+            1,
+            0,
+            0,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0,
+            1,
+            1,
+            &[0x00], // missing XOR plane
+        );
+        assert_eq!(dst_mono, before);
+    }
+
+    #[test]
+    fn extract_keyframe_extradata_av1_seq_obu_and_read_uleb128() {
+        // read_uleb128: valid single/multi-byte & malformed cases.
+        assert_eq!(read_uleb128(&[]), None);
+        assert_eq!(read_uleb128(&[0x00]), Some((0, 1)));
+        assert_eq!(read_uleb128(&[0x7F]), Some((127, 1)));
+        assert_eq!(read_uleb128(&[0x80, 0x01]), Some((128, 2)));
+        assert_eq!(read_uleb128(&[0xE5, 0x8E, 0x26]), Some((624_485, 3)));
+        assert_eq!(read_uleb128(&[0x80; 8]), None);
+
+        // H.264 extradata extracts SPS (7) + PPS (8) and strips AUD (9) & IDR (5).
+        let h264_au = [
+            0, 0, 0, 1, 0x09, 0x10, // AUD
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, // SPS
+            0, 0, 1, 0x68, 0xEB, 0xE3, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, // IDR
+        ];
+        assert_eq!(
+            extract_keyframe_extradata(VideoCodec::H264, &h264_au),
+            vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0, 0, 0, 1, 0x68, 0xEB, 0xE3]
+        );
+        assert!(extract_keyframe_extradata(VideoCodec::H264, &[0, 0, 1, 0x41, 0x9A]).is_empty());
+
+        // HEVC extradata extracts VPS (32), SPS (33), PPS (34) and ignores 1-byte NALs/slices.
+        let hevc_au = [
+            0, 0, 1, 32 << 1, // 1-byte truncated VPS -> ignored
+            0, 0, 0, 1, 32 << 1, 0x01, 0x0C, // VPS
+            0, 0, 1, 33 << 1, 0x01, 0xAA, 0xBB, // SPS
+            0, 0, 1, 34 << 1, 0x01, 0xCC, // PPS
+            0, 0, 0, 1, 19 << 1, 0x01, 0xFF, // IDR
+        ];
+        assert_eq!(
+            extract_keyframe_extradata(VideoCodec::Hevc, &hevc_au),
+            vec![
+                0, 0, 0, 1, 32 << 1, 0x01, 0x0C,
+                0, 0, 0, 1, 33 << 1, 0x01, 0xAA, 0xBB,
+                0, 0, 0, 1, 34 << 1, 0x01, 0xCC,
+            ]
+        );
+
+        // AV1 Sequence Header OBU extraction (valid with TD + extension + size, unsized, and malformed).
+        let td = [0x12u8, 0x00]; // TD, has_size=1, size=0
+        let seq = [0x0Eu8, 0x55, 0x03, 0x01, 0x02, 0x03]; // type=1, ext=1, has_size=1, payload=3 bytes
+        let frame = [0x32u8, 0x02, 0x00, 0xFF];
+        let mut av1_au = Vec::new();
+        av1_au.extend_from_slice(&td);
+        av1_au.extend_from_slice(&seq);
+        av1_au.extend_from_slice(&frame);
+        assert_eq!(
+            extract_av1_sequence_header_obu(&av1_au),
+            Some(seq.to_vec())
+        );
+        assert_eq!(
+            extract_keyframe_extradata(VideoCodec::Av1, &av1_au),
+            seq.to_vec()
+        );
+
+        // Un-sized Sequence Header OBU <= 1024 bytes succeeds; > 1024 bytes is rejected.
+        let unsized_seq = [0x08u8, 0x11, 0x22, 0x33];
+        assert_eq!(
+            extract_av1_sequence_header_obu(&unsized_seq),
+            Some(unsized_seq.to_vec())
+        );
+        let mut oversized_unsized = vec![0x08u8];
+        oversized_unsized.resize(1025, 0xAA);
+        assert_eq!(extract_av1_sequence_header_obu(&oversized_unsized), None);
+
+        // Malformed AV1 bitstreams return None / empty extradata.
+        assert_eq!(extract_av1_sequence_header_obu(&[0x8A, 0x01, 0x00]), None); // forbidden bit set
+        assert_eq!(extract_av1_sequence_header_obu(&[0x0C]), None); // missing extension byte
+        assert_eq!(extract_av1_sequence_header_obu(&[0x0A, 0x10, 0x00]), None); // size exceeds len
+        assert_eq!(extract_av1_sequence_header_obu(&frame), None); // no seq header
+        assert!(extract_keyframe_extradata(VideoCodec::Av1, &[0x8A, 0x01, 0x00]).is_empty());
+    }
+}

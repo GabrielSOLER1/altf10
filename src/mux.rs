@@ -2686,4 +2686,203 @@ mod tests {
             u32::from_be_bytes([0, mic_tkhd.payload[1], mic_tkhd.payload[2], mic_tkhd.payload[3]]);
         assert_eq!(mic_flags, 2, "subsequent audio tracks must stay disabled/alternate");
     }
+
+    #[test]
+    fn mux_multichunk_interleaving_two_entry_stsc_and_empty_tracks0_1() {
+        let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let fps = 60u32;
+        let video_count = 135usize; // 2 full chunks of 60 + 1 partial chunk of 15 -> 2-entry stsc!
+        let audio_count = 100usize; // 2 full chunks of 47 + 1 partial chunk of 6 -> 2-entry stsc!
+
+        let mut video = Vec::with_capacity(video_count);
+        for i in 0..video_count {
+            let is_kf = i % 60 == 0;
+            let mut pkt = Vec::new();
+            if is_kf {
+                pkt.extend_from_slice(&[0, 0, 0, 1]);
+                pkt.extend_from_slice(&sps);
+                pkt.extend_from_slice(&[0, 0, 0, 1]);
+                pkt.extend_from_slice(&pps);
+            }
+            let nal_hdr = if is_kf { 0x65 } else { 0x41 };
+            let tag = (i as u16).to_be_bytes();
+            pkt.extend_from_slice(&[0, 0, 0, 1, nal_hdr, 0x88, tag[0], tag[1], 0xAA]);
+            video.push(EncodedPacket {
+                pts: (i as i64 * SECOND) / i64::from(fps),
+                is_keyframe: is_kf,
+                data: pkt,
+            });
+        }
+
+        let aac_step_100ns =
+            ((i128::from(AAC_FRAME_SAMPLES) * i128::from(SECOND)) / i128::from(AUDIO_SAMPLE_RATE))
+                as i64;
+        let mut audio_t2 = Vec::with_capacity(audio_count);
+        for i in 0..audio_count {
+            let tag = (i as u16).to_be_bytes();
+            audio_t2.push(EncodedPacket {
+                pts: (i as i64) * aac_step_100ns,
+                is_keyframe: true,
+                data: vec![0x21, 0x10, 0x04, tag[0], tag[1], 0x5A],
+            });
+        }
+
+        // Tracks 0 & 1 are empty; Track 2 ("Microphone") has 100 packets and must become enabled (flags=3).
+        let clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video,
+            audio: vec![Vec::new(), Vec::new(), audio_t2],
+            audio_names: vec!["Mix".into(), "System".into(), "Microphone".into()],
+        });
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&clip, &mut mp4).expect("multi-chunk mux should succeed");
+
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        assert_eq!(traks.len(), 2); // 1 video + 1 non-empty audio
+
+        let parse_stsc_entries = |stsc_payload: &[u8]| -> Vec<(u32, u32, u32)> {
+            let n = u32::from_be_bytes(stsc_payload[4..8].try_into().unwrap()) as usize;
+            (0..n)
+                .map(|i| {
+                    let off = 8 + i * 12;
+                    (
+                        u32::from_be_bytes(stsc_payload[off..off + 4].try_into().unwrap()),
+                        u32::from_be_bytes(stsc_payload[off + 4..off + 8].try_into().unwrap()),
+                        u32::from_be_bytes(stsc_payload[off + 8..off + 12].try_into().unwrap()),
+                    )
+                })
+                .collect()
+        };
+        let parse_co64_offsets = |co64_payload: &[u8]| -> Vec<usize> {
+            let n = u32::from_be_bytes(co64_payload[4..8].try_into().unwrap()) as usize;
+            (0..n)
+                .map(|i| {
+                    let off = 8 + i * 8;
+                    u64::from_be_bytes(co64_payload[off..off + 8].try_into().unwrap()) as usize
+                })
+                .collect()
+        };
+
+        // Video stbl: 2-entry stsc [(1, 60, 1), (3, 15, 1)], 3 co64 offsets.
+        let v_c = parse_boxes(traks[0].payload, traks[0].file_offset + traks[0].header_len);
+        let v_mdia = find_box(&v_c, b"mdia");
+        let v_mdia_c = parse_boxes(v_mdia.payload, v_mdia.file_offset + v_mdia.header_len);
+        let v_minf = find_box(&v_mdia_c, b"minf");
+        let v_minf_c = parse_boxes(v_minf.payload, v_minf.file_offset + v_minf.header_len);
+        let v_stbl = find_box(&v_minf_c, b"stbl");
+        let v_stbl_c = parse_boxes(v_stbl.payload, v_stbl.file_offset + v_stbl.header_len);
+        assert_eq!(
+            parse_stsc_entries(find_box(&v_stbl_c, b"stsc").payload),
+            vec![(1, 60, 1), (3, 15, 1)]
+        );
+        let v_offsets = parse_co64_offsets(find_box(&v_stbl_c, b"co64").payload);
+        assert_eq!(v_offsets.len(), 3);
+
+        // Audio stbl: tkhd flags=3, 2-entry stsc [(1, 47, 1), (3, 6, 1)], 3 co64 offsets.
+        let a_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        let a_tkhd = find_box(&a_c, b"tkhd");
+        let a_flags = u32::from_be_bytes([0, a_tkhd.payload[1], a_tkhd.payload[2], a_tkhd.payload[3]]);
+        assert_eq!(a_flags, 3);
+        let a_mdia = find_box(&a_c, b"mdia");
+        let a_mdia_c = parse_boxes(a_mdia.payload, a_mdia.file_offset + a_mdia.header_len);
+        let a_minf = find_box(&a_mdia_c, b"minf");
+        let a_minf_c = parse_boxes(a_minf.payload, a_minf.file_offset + a_minf.header_len);
+        let a_stbl = find_box(&a_minf_c, b"stbl");
+        let a_stbl_c = parse_boxes(a_stbl.payload, a_stbl.file_offset + a_stbl.header_len);
+        assert_eq!(
+            parse_stsc_entries(find_box(&a_stbl_c, b"stsc").payload),
+            vec![(1, 47, 1), (3, 6, 1)]
+        );
+        let a_offsets = parse_co64_offsets(find_box(&a_stbl_c, b"co64").payload);
+        assert_eq!(a_offsets.len(), 3);
+
+        // Chunks are interleaved V0, A0, V1, A1, V2, A2 in mdat.
+        assert!(v_offsets[0] < a_offsets[0]);
+        assert!(a_offsets[0] < v_offsets[1]);
+        assert!(v_offsets[1] < a_offsets[1]);
+        assert!(a_offsets[1] < v_offsets[2]);
+        assert!(v_offsets[2] < a_offsets[2]);
+
+        // Verify sample payloads in the partial tail chunks (video chunk 2, audio chunk 2).
+        let v_chunk2_sample0_off = v_offsets[2]; // sample index 120 (IDR keyframe)
+        assert_eq!(
+            &mp4[v_chunk2_sample0_off..v_chunk2_sample0_off + 9],
+            &[0, 0, 0, 5, 0x65, 0x88, 0, 120, 0xAA]
+        );
+        let a_chunk2_sample0_off = a_offsets[2]; // sample index 94
+        assert_eq!(
+            &mp4[a_chunk2_sample0_off..a_chunk2_sample0_off + 6],
+            &[0x21, 0x10, 0x04, 0, 94, 0x5A]
+        );
+    }
+
+    #[test]
+    fn compute_video_stts_clamps_duplicate_backward_and_oversized_deltas() {
+        let dummy_pkt = PacketRef {
+            pts: 0,
+            is_keyframe: false,
+            chunk_index: 0,
+            offset: 0,
+            len: 0,
+        };
+        let make_sample = |pts: i64| PreparedVideoSample {
+            pts,
+            is_keyframe: false,
+            pkt: dummy_pkt,
+            mp4_len: 10,
+        };
+
+        let samples = vec![
+            make_sample(1_000_000),
+            make_sample(1_000_000), // duplicate PTS -> raw_delta=0 -> clamped to 1
+            make_sample(900_000),   // backward PTS -> raw_delta<0 -> clamped to 1
+            make_sample(1_000_000 + 10 * SECOND), // 10s idle gap -> clamped to 450_000 (and leaves >450_000 catch-up for next frame)
+            make_sample(1_000_000 + 10 * SECOND + SECOND / 60), // catches up remainder -> clamped to 450_000
+            make_sample(1_000_000 + 10 * SECOND + 2 * (SECOND / 60)), // normal 1/60s step -> 1_500 (approx after catch-up)
+        ];
+
+        // With fps = 0, nominal_dur falls back to 90_000 (1s).
+        // Note at i=4: target_next_90k = 903_000, prev_end_90k = 900_002 -> delta = 2_998.
+        let (stts, total_dur) = compute_video_stts(&samples, 0);
+        assert_eq!(
+            stts,
+            vec![
+                (2, 1),
+                (2, MAX_VFR_FRAME_TICKS as u32),
+                (1, 2_998),
+                (1, 90_000),
+            ]
+        );
+        assert_eq!(
+            total_dur,
+            2 + 2 * MAX_VFR_FRAME_TICKS as u64 + 2_998 + 90_000
+        );
+
+        // With fps = 60, nominal_dur = 1500.
+        let (stts60, total_dur60) = compute_video_stts(&samples, 60);
+        assert_eq!(
+            stts60,
+            vec![
+                (2, 1),
+                (2, MAX_VFR_FRAME_TICKS as u32),
+                (1, 2_998),
+                (1, 1_500),
+            ]
+        );
+        assert_eq!(
+            total_dur60,
+            2 + 2 * MAX_VFR_FRAME_TICKS as u64 + 2_998 + 1_500
+        );
+    }
 }
