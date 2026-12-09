@@ -1,7 +1,9 @@
 //! Library root for `altf10`.
-//! Platform-independent modules (`clock`, `config`, `logging`, `types`, `ring`, `nal`, `mux`, `trim`)
-//! compile and test natively on any OS; Windows capture/encode/audio/UI modules compile on Windows.
+//! Platform-independent modules (`audio_dsp`, `clock`, `config`, `logging`, `types`, `ring`, `nal`,
+//! `mux`, `trim`, `util_pure`) compile and test natively on any OS; Windows capture/encode/audio/UI
+//! modules compile on Windows.
 
+pub mod audio_dsp;
 pub mod clock;
 pub mod config;
 pub mod logging;
@@ -10,6 +12,7 @@ pub mod nal;
 pub mod ring;
 pub mod trim;
 pub mod types;
+pub mod util_pure;
 
 #[cfg(windows)]
 pub mod app;
