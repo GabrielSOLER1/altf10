@@ -1,4 +1,4 @@
-//! Windows GPU screen capture (WGC primary, DXGI Desktop Duplication fallback),
+//! Windows GPU screen capture (DXGI Desktop Duplication primary, WGC fallback),
 //! zero-shader GPU BGRA->NV12 color conversion & scaling via `ID3D11VideoProcessor`,
 //! VFR idle frame skipping, and hardware video encoding loop.
 
@@ -19,9 +19,10 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX,
+    DISPLAYCONFIG_SCALING_CENTERED, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, ERROR_SUCCESS, HANDLE, HMODULE, LUID, POINT, RECT, TRUE, WAIT_OBJECT_0,
@@ -51,11 +52,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1,
-    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
@@ -63,8 +65,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentThread,
-    INFINITE, SetEvent, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_BELOW_NORMAL,
-    TIMER_ALL_ACCESS, WaitForSingleObject,
+    INFINITE, ResetEvent, SetEvent, SetThreadPriority, SetWaitableTimer,
+    THREAD_PRIORITY_BELOW_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -72,7 +74,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{Error, IInspectable, Interface, PCWSTR, Result};
+use windows::core::{Error, HRESULT, IInspectable, Interface, PCWSTR, Result};
 
 use crate::clock::{self, MILLISECOND, SECOND};
 use crate::config::CaptureBackendPref;
@@ -82,7 +84,7 @@ use crate::log_info;
 use crate::ring::RingBuffer;
 use crate::types::{MonitorInfo, PipelineStatus, VideoCaptureConfig, VideoCodec, VideoFormat};
 
-const NV12_POOL_SIZE: usize = 2;
+const NV12_POOL_SIZE: usize = 4;
 
 /// RAII wrapper around a Win32 kernel `HANDLE` (Event or Waitable Timer).
 struct OwnedHandle(HANDLE);
@@ -123,6 +125,13 @@ impl OwnedHandle {
     fn set_event(&self) {
         unsafe {
             let _ = SetEvent(self.0);
+        }
+    }
+
+    #[inline]
+    fn reset_event(&self) {
+        unsafe {
+            let _ = ResetEvent(self.0);
         }
     }
 }
@@ -391,6 +400,11 @@ fn utf16_cstr_eq(a: &[u16], b: &[u16]) -> bool {
     a[..a_len] == b[..b_len]
 }
 
+#[inline]
+fn round_mod4(v: u32) -> u32 {
+    v.saturating_add(2) & !3
+}
+
 /// Detect when a landscape monitor is running a non-native stretched resolution
 /// (e.g. 4:3 1280x960 or 1440x1080 stretched onto a 16:9 1920x1080 or 2560x1440 panel)
 /// and return the effective panel-aspect desktop dimensions so `VideoProcessorConverter`
@@ -402,7 +416,12 @@ fn utf16_cstr_eq(a: &[u16], b: &[u16]) -> bool {
 ///   2. `targetVideoSignalInfo.activeSize` (physical GPU DP/HDMI output signal — survives disabled monitor driver)
 ///   3. `ENUM_REGISTRY_SETTINGS` (Windows desktop resolution)
 ///   4. 16:9 fallback for classic 4:3/5:4 stretched sources (`aspect < 1.55`) under display scaling
-fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+fn stretched_source_size(
+    gdi_name: &[u16; 32],
+    src_w: u32,
+    src_h: u32,
+    target_height: u32,
+) -> Option<(u32, u32)> {
     if src_w == 0 || src_h == 0 || src_w <= src_h {
         return None;
     }
@@ -451,6 +470,19 @@ fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option
                     || !utf16_cstr_eq(&src_name.viewGdiDeviceName, gdi_name)
                 {
                     continue;
+                }
+
+                // Respect explicit centered / aspect-ratio-preserved (black bars) GPU scaling modes
+                // so we never stretch a mode the user intentionally configured with black bars.
+                let scaling = path.targetInfo.scaling;
+                if scaling == DISPLAYCONFIG_SCALING_CENTERED
+                    || scaling == DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX
+                {
+                    log_info!(
+                        "Display scaling mode is centered/aspect-preserved ({}); keeping source aspect ratio",
+                        scaling.0
+                    );
+                    return None;
                 }
 
                 // Level 1: EDID preferred panel mode.
@@ -515,22 +547,35 @@ fn stretched_source_size(gdi_name: &[u16; 32], src_w: u32, src_h: u32) -> Option
             (src_ar - ar).abs() >= 0.05
         });
 
-    let (panel_w, panel_h, base_h) = if let Some((pw, ph)) = panel_candidate {
+    let (panel_w, panel_h, base_h, is_level4) = if let Some((pw, ph)) = panel_candidate {
         let base_h = desktop_size.map(|(_, dh)| dh).unwrap_or(ph);
         // If desktop itself was switched to the 4:3 resolution (True Stretched desktop),
         // prefer the physical panel/signal height (e.g. 1080/1440) when larger than src_h.
         let eff_h = if base_h == src_h && ph > src_h { ph } else { base_h };
-        (pw, ph, eff_h)
+        (pw, ph, eff_h, false)
     } else if src_ar < 1.55 {
         // Level 4: Classic 4:3 / 5:4 stretched source with display scaling & disabled monitor driver.
-        let eff_h = desktop_size.map(|(_, dh)| dh).unwrap_or(src_h).max(src_h);
-        (16u32, 9u32, eff_h)
+        // Honor `cfg.height` when configured (e.g. 1080p -> exact 1920x1080 instead of 1706x960).
+        let eff_h = if target_height > 0 {
+            target_height
+        } else {
+            desktop_size.map(|(_, dh)| dh).unwrap_or(src_h).max(src_h)
+        };
+        (16u32, 9u32, eff_h, true)
     } else {
         return None;
     };
 
-    let stretched_h = (base_h & !1).max(2);
-    let stretched_w = (((base_h as u64 * panel_w as u64) / panel_h as u64) as u32 & !1).max(2);
+    let (stretched_w, stretched_h) = if is_level4 {
+        let sh = round_mod4(base_h).max(4);
+        let raw_w = ((sh as u64 * panel_w as u64 + (panel_h as u64 / 2)) / panel_h as u64) as u32;
+        let sw = round_mod4(raw_w).max(4);
+        (sw, sh)
+    } else {
+        let sh = (base_h & !1).max(2);
+        let sw = (((sh as u64 * panel_w as u64) / panel_h as u64) as u32 & !1).max(2);
+        (sw, sh)
+    };
     if stretched_w == src_w && stretched_h == src_h {
         return None;
     }
@@ -544,7 +589,7 @@ fn resolve_output_size(
     src_h: u32,
 ) -> (u32, u32) {
     let (eff_w, eff_h) = if cfg.keep_stretched {
-        if let Some((sw, sh)) = stretched_source_size(gdi_name, src_w, src_h) {
+        if let Some((sw, sh)) = stretched_source_size(gdi_name, src_w, src_h, cfg.height) {
             log_info!(
                 "Stretched resolution detected ({src_w}x{src_h} -> {sw}x{sh}); stretching output to native panel aspect ratio"
             );
@@ -568,7 +613,9 @@ struct VideoProcessorConverter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    vpiv_cache: Vec<(usize, ID3D11VideoProcessorInputView)>,
     fallback_bgra: Option<ID3D11Texture2D>,
+    fallback_vpiv: Option<ID3D11VideoProcessorInputView>,
     next_slot: usize,
     last_slot: Option<usize>,
     src_w: u32,
@@ -741,7 +788,9 @@ impl VideoProcessorConverter {
             enumerator,
             processor,
             nv12_pool,
+            vpiv_cache: Vec::with_capacity(4),
             fallback_bgra: None,
+            fallback_vpiv: None,
             next_slot: 0,
             last_slot: None,
             src_w,
@@ -751,8 +800,16 @@ impl VideoProcessorConverter {
         })
     }
 
-    fn convert(&mut self, src_bgra: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
-        let vpiv = self.create_input_view(src_bgra)?;
+    fn clear_input_view_cache(&mut self) {
+        self.vpiv_cache.clear();
+    }
+
+    fn convert(
+        &mut self,
+        src_bgra: &ID3D11Texture2D,
+        cache_view: bool,
+    ) -> Result<&ID3D11Texture2D> {
+        let vpiv = self.get_or_create_input_view(src_bgra, cache_view)?;
         let slot = self.next_slot;
         self.next_slot = (self.next_slot + 1) % self.nv12_pool.len();
 
@@ -782,10 +839,18 @@ impl VideoProcessorConverter {
         self.last_slot.map(|idx| &self.nv12_pool[idx].0)
     }
 
-    fn create_input_view(
+    fn get_or_create_input_view(
         &mut self,
         src_bgra: &ID3D11Texture2D,
+        cache_view: bool,
     ) -> Result<ID3D11VideoProcessorInputView> {
+        let tex_ptr = src_bgra.as_raw() as usize;
+        if cache_view
+            && let Some((_, cached)) = self.vpiv_cache.iter().find(|(ptr, _)| *ptr == tex_ptr)
+        {
+            return Ok(cached.clone());
+        }
+
         let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -810,11 +875,17 @@ impl VideoProcessorConverter {
         .is_ok()
             && let Some(vpiv) = vpiv_opt
         {
+            if cache_view {
+                if self.vpiv_cache.len() >= 4 {
+                    self.vpiv_cache.remove(0);
+                }
+                self.vpiv_cache.push((tex_ptr, vpiv.clone()));
+            }
             return Ok(vpiv);
         }
 
         // Driver rejected VPIV directly on the captured texture (rare): copy once on GPU.
-        if self.fallback_bgra.is_none() {
+        if self.fallback_bgra.is_none() || self.fallback_vpiv.is_none() {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.src_w,
                 Height: self.src_h,
@@ -832,7 +903,19 @@ impl VideoProcessorConverter {
             };
             let mut tex_opt: Option<ID3D11Texture2D> = None;
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt))? };
-            self.fallback_bgra = tex_opt;
+            let copy_tex = tex_opt.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let copy_res: ID3D11Resource = copy_tex.cast()?;
+            let mut fb_vpiv: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &copy_res,
+                    &self.enumerator,
+                    &vpiv_desc,
+                    Some(&mut fb_vpiv),
+                )?;
+            }
+            self.fallback_vpiv = Some(fb_vpiv.ok_or_else(|| Error::from_hresult(E_FAIL))?);
+            self.fallback_bgra = Some(copy_tex);
         }
 
         let copy_tex = self
@@ -840,16 +923,43 @@ impl VideoProcessorConverter {
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let copy_res: ID3D11Resource = copy_tex.cast()?;
-        unsafe {
-            self.context.CopyResource(&copy_res, &src_res);
-            self.video_device.CreateVideoProcessorInputView(
-                &copy_res,
-                &self.enumerator,
-                &vpiv_desc,
-                Some(&mut vpiv_opt),
-            )?;
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_bgra.GetDesc(&mut src_desc) };
+        if src_desc.Width == self.src_w && src_desc.Height == self.src_h {
+            unsafe {
+                self.context.CopyResource(&copy_res, &src_res);
+            }
+        } else {
+            let copy_w = src_desc.Width.min(self.src_w);
+            let copy_h = src_desc.Height.min(self.src_h);
+            if copy_w > 0 && copy_h > 0 {
+                let src_box = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: copy_w,
+                    bottom: copy_h,
+                    back: 1,
+                };
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &copy_res,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_res,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
         }
-        vpiv_opt.ok_or_else(|| Error::from_hresult(E_FAIL))
+
+        self.fallback_vpiv
+            .clone()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))
     }
 }
 
@@ -875,7 +985,10 @@ impl CapturedFrame {
         let Self {
             tex, dupl_guard, ..
         } = self;
-        let nv12_res = converter.convert(&tex).cloned();
+        // Only cache the VPIV for persistent textures (WGC pool / DXGI composited canvas).
+        // Ephemeral DXGI acquired desktop textures must release every COM ref before ReleaseFrame.
+        let cache_view = dupl_guard.is_none();
+        let nv12_res = converter.convert(&tex, cache_view).cloned();
         drop(tex);
         drop(dupl_guard);
         nv12_res
@@ -889,7 +1002,7 @@ enum CaptureEvent {
     NeedReset(String),
 }
 
-/// Primary Windows 11 / Win10 21H2+ capture backend using `Windows.Graphics.Capture`.
+/// Fallback Windows 11 / Win10 21H2+ capture backend using `Windows.Graphics.Capture`.
 struct WgcBackend {
     winrt_device: IDirect3DDevice,
     _item: GraphicsCaptureItem,
@@ -899,6 +1012,7 @@ struct WgcBackend {
     item_closed: Arc<AtomicBool>,
     pool_size: SizeInt32,
     active_frame: Option<Direct3D11CaptureFrame>,
+    textures_invalidated: bool,
 }
 
 impl WgcBackend {
@@ -982,6 +1096,7 @@ impl WgcBackend {
             item_closed,
             pool_size: size,
             active_frame: None,
+            textures_invalidated: false,
         })
     }
 
@@ -989,10 +1104,21 @@ impl WgcBackend {
         (self.pool_size.Width as u32, self.pool_size.Height as u32)
     }
 
+    fn take_textures_invalidated(&mut self) -> bool {
+        std::mem::take(&mut self.textures_invalidated)
+    }
+
     fn acquire(&mut self, timeout_ms: u32) -> CaptureEvent {
         // Return the previous frame to the 2-buffer pool before pulling the next one.
         self.release_active_frame();
 
+        if self.item_closed.load(Ordering::Acquire) {
+            return CaptureEvent::NeedReset("WGC capture item closed".to_string());
+        }
+
+        // Clear any stale signal left by a previously consumed frame BEFORE draining, so
+        // any concurrent or subsequent FrameArrived/Closed signal is never lost.
+        self.frame_event.reset_event();
         if self.item_closed.load(Ordering::Acquire) {
             return CaptureEvent::NeedReset("WGC capture item closed".to_string());
         }
@@ -1005,15 +1131,28 @@ impl WgcBackend {
             return CaptureEvent::Timeout;
         }
 
-        let wait = unsafe { WaitForSingleObject(self.frame_event.raw(), timeout_ms) };
-        if self.item_closed.load(Ordering::Acquire) {
-            return CaptureEvent::NeedReset("WGC capture item closed".to_string());
-        }
-        if wait != WAIT_OBJECT_0 {
-            return CaptureEvent::Timeout;
-        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return CaptureEvent::Timeout;
+            }
+            let wait_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
 
-        self.drain_latest_frame().unwrap_or(CaptureEvent::Timeout)
+            let wait = unsafe { WaitForSingleObject(self.frame_event.raw(), wait_ms) };
+            if self.item_closed.load(Ordering::Acquire) {
+                return CaptureEvent::NeedReset("WGC capture item closed".to_string());
+            }
+            if wait != WAIT_OBJECT_0 {
+                return CaptureEvent::Timeout;
+            }
+
+            if let Some(ev) = self.drain_latest_frame() {
+                return ev;
+            }
+            // Spurious wake from a signal whose frame was already drained above; keep waiting
+            // until the remaining timeout deadline expires.
+        }
     }
 
     fn drain_latest_frame(&mut self) -> Option<CaptureEvent> {
@@ -1057,6 +1196,7 @@ impl WgcBackend {
                 )));
             }
             self.pool_size = content_size;
+            self.textures_invalidated = true;
         }
 
         let surface = match frame.Surface() {
@@ -1128,7 +1268,7 @@ impl Drop for DuplFrameGuard {
     }
 }
 
-/// Fallback capture backend using DXGI Desktop Duplication (`IDXGIOutputDuplication`).
+/// Primary capture backend using DXGI Desktop Duplication (`IDXGIOutputDuplication`).
 struct DxgiBackend {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -1136,10 +1276,14 @@ struct DxgiBackend {
     width: u32,
     height: u32,
     capture_cursor: bool,
-    desktop_bgra: Option<ID3D11Texture2D>,
-    desktop_cache_valid: bool,
+    /// Single full-screen BGRA canvas used only while the hardware cursor is visible.
     composited_bgra: Option<ID3D11Texture2D>,
     composited_valid: bool,
+    /// Tiny GPU texture saving only the clean background patch under `prev_cursor_rect`
+    /// so we never need a second full-screen desktop copy (cuts cursor VRAM & bandwidth in half).
+    saved_patch_tex: Option<ID3D11Texture2D>,
+    saved_patch_w: u32,
+    saved_patch_h: u32,
     prev_cursor_rect: Option<D3D11_BOX>,
     gpu_cursor: Option<GpuCursorOverlay>,
     patch_staging: Option<ID3D11Texture2D>,
@@ -1152,6 +1296,8 @@ struct DxgiBackend {
     cursor_pos: POINT,
     cursor_visible: bool,
     cursor_hidden_since: Option<Instant>,
+    has_emitted_frame: bool,
+    textures_invalidated: bool,
 }
 
 impl DxgiBackend {
@@ -1183,10 +1329,11 @@ impl DxgiBackend {
             width: desc.ModeDesc.Width,
             height: desc.ModeDesc.Height,
             capture_cursor,
-            desktop_bgra: None,
-            desktop_cache_valid: false,
             composited_bgra: None,
             composited_valid: false,
+            saved_patch_tex: None,
+            saved_patch_w: 0,
+            saved_patch_h: 0,
             prev_cursor_rect: None,
             gpu_cursor,
             patch_staging: None,
@@ -1199,6 +1346,8 @@ impl DxgiBackend {
             cursor_pos: POINT::default(),
             cursor_visible: false,
             cursor_hidden_since: None,
+            has_emitted_frame: false,
+            textures_invalidated: false,
         })
     }
 
@@ -1206,186 +1355,253 @@ impl DxgiBackend {
         (self.width, self.height)
     }
 
-    fn acquire(&mut self, timeout_ms: u32) -> CaptureEvent {
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource_opt: Option<IDXGIResource> = None;
+    fn take_textures_invalidated(&mut self) -> bool {
+        std::mem::take(&mut self.textures_invalidated)
+    }
 
-        let res = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
-        };
-
-        match res {
-            Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if !(self.capture_cursor && self.cursor_visible && self.has_cursor_shape) {
-                    self.maybe_release_idle_cursor_textures();
-                }
-                return CaptureEvent::Timeout;
-            }
-            Err(e)
-                if e.code() == DXGI_ERROR_ACCESS_LOST
-                    || e.code() == DXGI_ERROR_DEVICE_REMOVED
-                    || e.code() == DXGI_ERROR_DEVICE_RESET =>
-            {
-                return CaptureEvent::NeedReset(format!("DXGI duplication lost: {e}"));
-            }
-            Err(e) => {
-                return CaptureEvent::NeedReset(format!("DXGI AcquireNextFrame error: {e}"));
-            }
+    fn clear_cursor_shape(&mut self) {
+        self.has_cursor_shape = false;
+        self.cursor_shape_buf.clear();
+        self.cursor_shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        if let Some(gpu) = self.gpu_cursor.as_mut() {
+            gpu.clear_shape();
         }
+    }
 
-        // Bind `release_guard` BEFORE `acquired_tex` and immediately move out of `resource_opt`
-        // so that even on early returns, `acquired_tex` is always dropped BEFORE `ReleaseFrame`.
-        let release_guard = DuplFrameGuard(self.duplication.clone());
-        let acquired_tex: Option<ID3D11Texture2D> = resource_opt
-            .take()
-            .and_then(|res| res.cast::<ID3D11Texture2D>().ok());
+    fn acquire(&mut self, timeout_ms: u32) -> CaptureEvent {
+        let deadline =
+            (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
 
-        let desktop_updated = frame_info.LastPresentTime != 0;
-        let mouse_updated = frame_info.LastMouseUpdateTime != 0;
-
-        if self.capture_cursor && mouse_updated {
-            self.cursor_pos = frame_info.PointerPosition.Position;
-            self.cursor_visible = frame_info.PointerPosition.Visible.as_bool();
-
-            if frame_info.PointerShapeBufferSize > 0 {
-                let needed = frame_info.PointerShapeBufferSize as usize;
-                self.cursor_shape_buf.resize(needed, 0);
-                let mut required = 0u32;
-                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                if unsafe {
-                    self.duplication.GetFramePointerShape(
-                        frame_info.PointerShapeBufferSize,
-                        self.cursor_shape_buf.as_mut_ptr().cast::<c_void>(),
-                        &mut required,
-                        &mut shape_info,
-                    )
+        loop {
+            let wait_ms = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return CaptureEvent::Timeout;
+                    }
+                    rem.as_millis().clamp(1, u32::MAX as u128) as u32
                 }
-                .is_ok()
+                None => 0,
+            };
+
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource_opt: Option<IDXGIResource> = None;
+
+            let res = unsafe {
+                self.duplication
+                    .AcquireNextFrame(wait_ms, &mut frame_info, &mut resource_opt)
+            };
+
+            match res {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if !(self.capture_cursor && self.cursor_visible && self.has_cursor_shape) {
+                        self.maybe_release_idle_cursor_textures();
+                    }
+                    return CaptureEvent::Timeout;
+                }
+                Err(e)
+                    if e.code() == DXGI_ERROR_ACCESS_LOST
+                        || e.code() == DXGI_ERROR_DEVICE_REMOVED
+                        || e.code() == DXGI_ERROR_DEVICE_RESET =>
                 {
-                    self.cursor_shape_buf.truncate(required as usize);
-                    self.cursor_shape_info = shape_info;
-                    self.has_cursor_shape = true;
-                    if let Some(gpu) = self.gpu_cursor.as_mut()
-                        && let Err(e) =
-                            gpu.upload_shape(&self.cursor_shape_info, &self.cursor_shape_buf)
-                    {
-                        log_info!("GPU cursor upload failed ({e})");
+                    return CaptureEvent::NeedReset(format!("DXGI duplication lost: {e}"));
+                }
+                Err(e) => {
+                    return CaptureEvent::NeedReset(format!("DXGI AcquireNextFrame error: {e}"));
+                }
+            }
+
+            // Bind `release_guard` BEFORE `acquired_tex` and immediately move out of `resource_opt`
+            // so that even on early returns, `acquired_tex` is always dropped BEFORE `ReleaseFrame`.
+            let release_guard = DuplFrameGuard(self.duplication.clone());
+            let acquired_tex: Option<ID3D11Texture2D> = resource_opt
+                .take()
+                .and_then(|res| res.cast::<ID3D11Texture2D>().ok());
+
+            let desktop_updated = frame_info.LastPresentTime != 0;
+            let mouse_updated = frame_info.LastMouseUpdateTime != 0;
+
+            if self.capture_cursor && mouse_updated {
+                self.cursor_pos = frame_info.PointerPosition.Position;
+                self.cursor_visible = frame_info.PointerPosition.Visible.as_bool();
+
+                if frame_info.PointerShapeBufferSize > 0 {
+                    let needed = frame_info.PointerShapeBufferSize as usize;
+                    self.cursor_shape_buf.resize(needed, 0);
+                    let mut required = 0u32;
+                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    match unsafe {
+                        self.duplication.GetFramePointerShape(
+                            frame_info.PointerShapeBufferSize,
+                            self.cursor_shape_buf.as_mut_ptr().cast::<c_void>(),
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    } {
+                        Ok(()) => {
+                            let shape_type = shape_info.Type as i32;
+                            let shape_h =
+                                if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 {
+                                    shape_info.Height / 2
+                                } else {
+                                    shape_info.Height
+                                };
+                            if shape_info.Width == 0 || shape_h == 0 {
+                                self.clear_cursor_shape();
+                            } else {
+                                self.cursor_shape_buf.truncate(required as usize);
+                                self.cursor_shape_info = shape_info;
+                                self.has_cursor_shape = true;
+                                if let Some(gpu) = self.gpu_cursor.as_mut()
+                                    && let Err(e) = gpu.upload_shape(
+                                        &self.cursor_shape_info,
+                                        &self.cursor_shape_buf,
+                                    )
+                                {
+                                    log_info!("GPU cursor upload failed ({e})");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log_info!("DXGI GetFramePointerShape failed ({e}); clearing cursor shape");
+                            self.clear_cursor_shape();
+                        }
                     }
                 }
             }
-        }
 
-        let need_cursor_composite =
-            self.capture_cursor && self.cursor_visible && self.has_cursor_shape;
+            let need_cursor_composite =
+                self.capture_cursor && self.cursor_visible && self.has_cursor_shape;
 
-        if need_cursor_composite {
-            self.cursor_hidden_since = None;
-            if !desktop_updated && !mouse_updated {
-                drop(acquired_tex);
-                drop(release_guard);
-                return CaptureEvent::Timeout;
-            }
-
-            // Populate or refresh `desktop_bgra` whenever the desktop updated OR the cache
-            // was left stale/unpopulated while the cursor was hidden (zero-copy direct path).
-            let mut refreshed_desktop = false;
-            if (desktop_updated || !self.desktop_cache_valid || self.desktop_bgra.is_none())
-                && let Some(tex) = acquired_tex.as_ref()
-            {
-                self.sync_dimensions_from_tex(tex);
-                if let Err(e) = self.copy_to_desktop_cache(tex) {
+            if need_cursor_composite {
+                self.cursor_hidden_since = None;
+                if !desktop_updated && !mouse_updated {
                     drop(acquired_tex);
                     drop(release_guard);
-                    return CaptureEvent::NeedReset(format!("DXGI desktop copy failed: {e}"));
+                    if deadline.is_some() {
+                        continue;
+                    }
+                    return CaptureEvent::Timeout;
                 }
-                self.desktop_cache_valid = true;
-                self.composited_valid = false;
-                self.prev_cursor_rect = None;
-                refreshed_desktop = true;
-            }
 
-            // Release the acquired DXGI texture strictly BEFORE calling ReleaseFrame().
-            drop(acquired_tex);
-            drop(release_guard);
+                // Populate or refresh the single full-screen `composited_bgra` canvas whenever
+                // the desktop updated OR the canvas was invalidated while cursor was hidden.
+                let mut refreshed_desktop = false;
+                if (desktop_updated || !self.composited_valid || self.composited_bgra.is_none())
+                    && let Some(tex) = acquired_tex.as_ref()
+                {
+                    self.sync_dimensions_from_tex(tex);
+                    if let Err(e) = self.copy_to_composited_canvas(tex) {
+                        drop(acquired_tex);
+                        drop(release_guard);
+                        return CaptureEvent::NeedReset(format!("DXGI desktop copy failed: {e}"));
+                    }
+                    self.composited_valid = true;
+                    self.prev_cursor_rect = None;
+                    refreshed_desktop = true;
+                }
 
-            if !self.desktop_cache_valid || self.desktop_bgra.is_none() {
-                return CaptureEvent::Timeout;
-            }
+                // Release the acquired DXGI texture strictly BEFORE calling ReleaseFrame().
+                drop(acquired_tex);
+                drop(release_guard);
 
-            match self.composite_cursor(desktop_updated || refreshed_desktop) {
-                Ok(tex) => CaptureEvent::Frame(CapturedFrame {
-                    tex,
-                    width: self.width,
-                    height: self.height,
-                    dupl_guard: None,
-                }),
-                Err(_) => {
+                if !self.composited_valid || self.composited_bgra.is_none() {
+                    if deadline.is_some() {
+                        continue;
+                    }
+                    return CaptureEvent::Timeout;
+                }
+
+                match self.composite_cursor(desktop_updated || refreshed_desktop) {
+                    Ok(tex) => {
+                        self.has_emitted_frame = true;
+                        return CaptureEvent::Frame(CapturedFrame {
+                            tex,
+                            width: self.width,
+                            height: self.height,
+                            dupl_guard: None,
+                        });
+                    }
+                    Err(_) => {
+                        // `composite_cursor` restores the saved patch on draw failure, so
+                        // `composited_bgra` still holds a clean desktop image we can emit.
+                        let Some(clean_tex) = self.composited_bgra.clone() else {
+                            return CaptureEvent::Timeout;
+                        };
+                        self.has_emitted_frame = true;
+                        return CaptureEvent::Frame(CapturedFrame {
+                            tex: clean_tex,
+                            width: self.width,
+                            height: self.height,
+                            dupl_guard: None,
+                        });
+                    }
+                }
+            } else {
+                // Cursor is hidden, disabled, or shape unavailable: zero-copy direct DXGI path!
+                // Pass the acquired DXGI texture straight to `VideoProcessorConverter::convert`
+                // without any full-screen `CopyResource`.
+                self.maybe_release_idle_cursor_textures();
+                let cursor_just_hid = self.capture_cursor && mouse_updated && self.composited_valid;
+                let cold_start_prime =
+                    !self.has_emitted_frame && mouse_updated && acquired_tex.is_some();
+                if !desktop_updated && !cursor_just_hid && !cold_start_prime {
+                    drop(acquired_tex);
+                    drop(release_guard);
+                    if deadline.is_some() {
+                        continue;
+                    }
+                    return CaptureEvent::Timeout;
+                }
+
+                if let Some(tex) = acquired_tex {
+                    self.sync_dimensions_from_tex(&tex);
                     self.composited_valid = false;
                     self.prev_cursor_rect = None;
-                    let Some(desktop_tex) = self.desktop_bgra.clone() else {
-                        return CaptureEvent::Timeout;
-                    };
-                    CaptureEvent::Frame(CapturedFrame {
-                        tex: desktop_tex,
+                    self.has_emitted_frame = true;
+                    return CaptureEvent::Frame(CapturedFrame {
+                        tex,
+                        width: self.width,
+                        height: self.height,
+                        dupl_guard: Some(release_guard),
+                    });
+                }
+
+                drop(release_guard);
+                if self.composited_valid
+                    && let Some(clean_tex) = self.composited_bgra.clone()
+                {
+                    // Erase the previously drawn cursor from the canvas before emitting.
+                    self.restore_saved_cursor_patch();
+                    self.has_emitted_frame = true;
+                    return CaptureEvent::Frame(CapturedFrame {
+                        tex: clean_tex,
                         width: self.width,
                         height: self.height,
                         dupl_guard: None,
-                    })
+                    });
                 }
-            }
-        } else {
-            // Cursor is hidden, disabled, or shape unavailable: zero-copy direct DXGI path!
-            // Pass the acquired DXGI texture straight to `VideoProcessorConverter::convert`
-            // without any full-screen `CopyResource` to `desktop_bgra`.
-            self.maybe_release_idle_cursor_textures();
-            let cursor_just_hid = self.capture_cursor && mouse_updated && self.composited_valid;
-            if !desktop_updated && !cursor_just_hid {
-                drop(acquired_tex);
-                drop(release_guard);
+                if deadline.is_some() {
+                    continue;
+                }
                 return CaptureEvent::Timeout;
             }
-
-            self.composited_valid = false;
-            self.prev_cursor_rect = None;
-
-            if let Some(tex) = acquired_tex {
-                self.sync_dimensions_from_tex(&tex);
-                self.desktop_cache_valid = false;
-                return CaptureEvent::Frame(CapturedFrame {
-                    tex,
-                    width: self.width,
-                    height: self.height,
-                    dupl_guard: Some(release_guard),
-                });
-            }
-
-            drop(release_guard);
-            if self.desktop_cache_valid
-                && let Some(desktop_tex) = self.desktop_bgra.clone()
-            {
-                return CaptureEvent::Frame(CapturedFrame {
-                    tex: desktop_tex,
-                    width: self.width,
-                    height: self.height,
-                    dupl_guard: None,
-                });
-            }
-            CaptureEvent::Timeout
         }
     }
 
     fn maybe_release_idle_cursor_textures(&mut self) {
-        if self.desktop_bgra.is_some() || self.composited_bgra.is_some() {
+        if self.composited_bgra.is_some() || self.saved_patch_tex.is_some() {
             let since = *self.cursor_hidden_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(5) {
-                self.desktop_bgra = None;
-                self.desktop_cache_valid = false;
                 self.composited_bgra = None;
                 self.composited_valid = false;
+                self.saved_patch_tex = None;
+                self.saved_patch_w = 0;
+                self.saved_patch_h = 0;
                 self.prev_cursor_rect = None;
                 self.cursor_hidden_since = None;
+                self.textures_invalidated = true;
                 if let Some(gpu) = self.gpu_cursor.as_mut() {
                     gpu.invalidate_surface_views();
                 }
@@ -1400,24 +1616,28 @@ impl DxgiBackend {
         if desc.Width != self.width || desc.Height != self.height {
             self.width = desc.Width;
             self.height = desc.Height;
-            self.desktop_bgra = None;
-            self.desktop_cache_valid = false;
             self.composited_bgra = None;
             self.composited_valid = false;
+            self.saved_patch_tex = None;
+            self.saved_patch_w = 0;
+            self.saved_patch_h = 0;
             self.prev_cursor_rect = None;
             self.cursor_hidden_since = None;
+            self.has_emitted_frame = false;
+            self.textures_invalidated = true;
             if let Some(gpu) = self.gpu_cursor.as_mut() {
                 gpu.invalidate_surface_views();
             }
         }
     }
 
-    fn copy_to_desktop_cache(&mut self, src: &ID3D11Texture2D) -> Result<()> {
-        if self.desktop_bgra.is_none() {
-            self.desktop_bgra = Some(create_bgra_texture(&self.device, self.width, self.height)?);
+    fn copy_to_composited_canvas(&mut self, src: &ID3D11Texture2D) -> Result<()> {
+        if self.composited_bgra.is_none() {
+            self.composited_bgra =
+                Some(create_bgra_texture(&self.device, self.width, self.height)?);
         }
         let dst = self
-            .desktop_bgra
+            .composited_bgra
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let dst_res: ID3D11Resource = dst.cast()?;
@@ -1428,108 +1648,178 @@ impl DxgiBackend {
         Ok(())
     }
 
-    /// Composite the hardware cursor onto `composited_bgra`.
-    ///
-    /// On mouse-only updates (`!desktop_updated`) where `composited_bgra` is already valid,
-    /// restores ONLY the tiny previous cursor bounding box (~32x32 = 4 KB) via
-    /// `CopySubresourceRegion` instead of copying the entire 1080p/4K frame (8–33 MB VRAM).
-    fn composite_cursor(&mut self, desktop_updated: bool) -> Result<ID3D11Texture2D> {
-        let desktop = self
-            .desktop_bgra
-            .as_ref()
-            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-
-        let can_patch_only =
-            !desktop_updated && self.composited_valid && self.composited_bgra.is_some();
-
-        if self.composited_bgra.is_none() {
-            self.composited_bgra =
-                Some(create_bgra_texture(&self.device, self.width, self.height)?);
+    fn restore_saved_cursor_patch(&mut self) {
+        let Some(prev_box) = self.prev_cursor_rect.take() else {
+            return;
+        };
+        let (Some(composited), Some(patch)) =
+            (self.composited_bgra.as_ref(), self.saved_patch_tex.as_ref())
+        else {
+            return;
+        };
+        let pw = prev_box.right.saturating_sub(prev_box.left);
+        let ph = prev_box.bottom.saturating_sub(prev_box.top);
+        if pw == 0 || ph == 0 {
+            return;
         }
-        let composited = self
-            .composited_bgra
-            .as_ref()
-            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
-
-        let comp_res: ID3D11Resource = composited.cast()?;
-        let desk_res: ID3D11Resource = desktop.cast()?;
-
-        if can_patch_only {
-            if let Some(prev_box) = self.prev_cursor_rect {
-                unsafe {
-                    self.context.CopySubresourceRegion(
-                        &comp_res,
-                        0,
-                        prev_box.left,
-                        prev_box.top,
-                        0,
-                        &desk_res,
-                        0,
-                        Some(&prev_box),
-                    );
-                }
-            }
-        } else {
-            unsafe {
-                self.context.CopyResource(&comp_res, &desk_res);
-            }
-        }
-
-        // Fast path: 100% GPU quad shader (zero CPU readback, zero Map(READ) stall).
-        if let Some(gpu) = self.gpu_cursor.as_mut() {
-            let (cw, ch) = gpu.cursor_size();
-            let new_rect = compute_cursor_box(
-                self.cursor_pos.x,
-                self.cursor_pos.y,
-                cw,
-                ch,
-                self.width,
-                self.height,
+        let (Ok(comp_res), Ok(patch_res)) = (
+            composited.cast::<ID3D11Resource>(),
+            patch.cast::<ID3D11Resource>(),
+        ) else {
+            return;
+        };
+        let patch_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: pw,
+            bottom: ph,
+            back: 1,
+        };
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &comp_res,
+                0,
+                prev_box.left,
+                prev_box.top,
+                0,
+                &patch_res,
+                0,
+                Some(&patch_box),
             );
-            if new_rect.is_some()
-                && let Err(e) = gpu.draw(
-                    desktop,
-                    composited,
-                    self.width,
-                    self.height,
-                    self.cursor_pos.x,
-                    self.cursor_pos.y,
-                )
-            {
-                self.composited_valid = false;
-                self.prev_cursor_rect = None;
-                return Err(e);
-            }
-            self.prev_cursor_rect = new_rect;
-            self.composited_valid = true;
-            return Ok(composited.clone());
+        }
+    }
+
+    fn ensure_saved_patch_tex(&mut self, rw: u32, rh: u32) -> Result<()> {
+        if self.saved_patch_tex.is_some() && self.saved_patch_w >= rw && self.saved_patch_h >= rh {
+            return Ok(());
+        }
+        let sw = rw.max(64);
+        let sh = rh.max(64);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: sw,
+            Height: sh,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt))? };
+        self.saved_patch_tex = tex_opt;
+        self.saved_patch_w = sw;
+        self.saved_patch_h = sh;
+        Ok(())
+    }
+
+    /// Composite the hardware cursor onto the single full-screen `composited_bgra` canvas.
+    ///
+    /// - When `desktop_updated == true`, `composited_bgra` already holds the clean updated desktop
+    ///   (1 full-screen GPU copy total instead of 2).
+    /// - When `desktop_updated == false`, restores ONLY the tiny `prev_cursor_rect` background
+    ///   from `saved_patch_tex` via `CopySubresourceRegion`.
+    /// - Before drawing the new cursor, saves ONLY the tiny `new_box` clean background into
+    ///   `saved_patch_tex` and uses `saved_patch_tex` as the background SRV for the cursor shader.
+    fn composite_cursor(&mut self, desktop_updated: bool) -> Result<ID3D11Texture2D> {
+        // Restore previous cursor patch BEFORE reallocating/overwriting `saved_patch_tex`.
+        if !desktop_updated {
+            self.restore_saved_cursor_patch();
+        } else {
+            self.prev_cursor_rect = None;
         }
 
-        let shape_type = self.cursor_shape_info.Type as i32;
-        let shape_w = self.cursor_shape_info.Width;
-        let shape_h = if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 {
-            self.cursor_shape_info.Height / 2
+        let (cw, ch) = if let Some(gpu) = self.gpu_cursor.as_ref() {
+            gpu.cursor_size()
         } else {
-            self.cursor_shape_info.Height
+            let shape_type = self.cursor_shape_info.Type as i32;
+            let sh = if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 {
+                self.cursor_shape_info.Height / 2
+            } else {
+                self.cursor_shape_info.Height
+            };
+            (self.cursor_shape_info.Width, sh)
         };
 
-        let Some(src_box) = compute_cursor_box(
+        let Some(new_box) = compute_cursor_box(
             self.cursor_pos.x,
             self.cursor_pos.y,
-            shape_w,
-            shape_h,
+            cw,
+            ch,
             self.width,
             self.height,
         ) else {
             self.prev_cursor_rect = None;
             self.composited_valid = true;
-            return Ok(composited.clone());
+            return self
+                .composited_bgra
+                .clone()
+                .ok_or_else(|| Error::from_hresult(E_FAIL));
         };
 
-        let rw = src_box.right - src_box.left;
-        let rh = src_box.bottom - src_box.top;
-        let src_off_x = (src_box.left as i32 - self.cursor_pos.x) as u32;
-        let src_off_y = (src_box.top as i32 - self.cursor_pos.y) as u32;
+        let rw = new_box.right - new_box.left;
+        let rh = new_box.bottom - new_box.top;
+        self.ensure_saved_patch_tex(rw, rh)?;
+
+        let composited = self
+            .composited_bgra
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        let saved_patch = self
+            .saved_patch_tex
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        let comp_res: ID3D11Resource = composited.cast()?;
+        let patch_res: ID3D11Resource = saved_patch.cast()?;
+
+        // Save the clean desktop pixels under the new cursor rect into `saved_patch_tex[0..rw, 0..rh]`.
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &patch_res,
+                0,
+                0,
+                0,
+                0,
+                &comp_res,
+                0,
+                Some(&new_box),
+            );
+        }
+
+        // Fast path: 100% GPU quad shader reading `saved_patch` as SRV and writing `composited` as RTV.
+        if let Some(gpu) = self.gpu_cursor.as_mut() {
+            if let Err(e) = gpu.draw(
+                saved_patch,
+                composited,
+                self.width,
+                self.height,
+                self.cursor_pos.x,
+                self.cursor_pos.y,
+                new_box.left,
+                new_box.top,
+                rw,
+                rh,
+            ) {
+                // Restore clean background under `new_box` so `composited_bgra` stays uncorrupted.
+                self.prev_cursor_rect = Some(new_box);
+                self.restore_saved_cursor_patch();
+                return Err(e);
+            }
+            self.prev_cursor_rect = Some(new_box);
+            self.composited_valid = true;
+            return Ok(composited.clone());
+        }
+
+        // CPU patch fallback path (only when GPU shader is unavailable).
+        let shape_type = self.cursor_shape_info.Type as i32;
+        let src_off_x = (new_box.left as i32 - self.cursor_pos.x) as u32;
+        let src_off_y = (new_box.top as i32 - self.cursor_pos.y) as u32;
 
         // Ensure our tiny CPU-read staging patch texture is large enough.
         if self.patch_staging.is_none() || self.patch_staging_w < rw || self.patch_staging_h < rh {
@@ -1562,6 +1852,14 @@ impl DxgiBackend {
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let staging_res: ID3D11Resource = staging.cast()?;
+        let patch_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: rw,
+            bottom: rh,
+            back: 1,
+        };
 
         unsafe {
             self.context.CopySubresourceRegion(
@@ -1570,9 +1868,9 @@ impl DxgiBackend {
                 0,
                 0,
                 0,
-                &desk_res,
+                &patch_res,
                 0,
-                Some(&src_box),
+                Some(&patch_box),
             );
         }
 
@@ -1608,7 +1906,7 @@ impl DxgiBackend {
             src_off_y,
             shape_type,
             self.cursor_shape_info.Pitch,
-            shape_h,
+            ch,
             &self.cursor_shape_buf,
         );
 
@@ -1616,14 +1914,14 @@ impl DxgiBackend {
             self.context.UpdateSubresource(
                 &comp_res,
                 0,
-                Some(&src_box),
+                Some(&new_box),
                 self.patch_rgba.as_ptr().cast::<c_void>(),
                 rw * 4,
                 0,
             );
         }
 
-        self.prev_cursor_rect = Some(src_box);
+        self.prev_cursor_rect = Some(new_box);
         self.composited_valid = true;
         Ok(composited.clone())
     }
@@ -1847,6 +2145,38 @@ impl CaptureBackend {
             w.release_active_frame();
         }
     }
+
+    fn take_textures_invalidated(&mut self) -> bool {
+        match self {
+            Self::Wgc(w) => w.take_textures_invalidated(),
+            Self::Dxgi(d) => d.take_textures_invalidated(),
+        }
+    }
+}
+
+/// Reason a capture/encode session exited `run_capture_loop` and needs a reset.
+enum ResetReason {
+    Capture(String),
+    EncodeOrConvert { message: String, hr: HRESULT },
+}
+
+impl ResetReason {
+    fn message(&self) -> &str {
+        match self {
+            Self::Capture(msg) | Self::EncodeOrConvert { message: msg, .. } => msg,
+        }
+    }
+}
+
+fn is_device_loss_hr(hr: HRESULT) -> bool {
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+            | DXGI_ERROR_ACCESS_LOST
+    )
 }
 
 /// Active GPU conversion + hardware encoding state tied to a concrete source resolution.
@@ -1856,6 +2186,7 @@ struct EncodeSession {
     src_w: u32,
     src_h: u32,
     last_extradata_len: usize,
+    last_keyframe_pts: Option<i64>,
 }
 
 impl EncodeSession {
@@ -1913,6 +2244,7 @@ impl EncodeSession {
             src_w,
             src_h,
             last_extradata_len,
+            last_keyframe_pts: None,
         })
     }
 
@@ -1938,6 +2270,7 @@ impl EncodeSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_nv12_into_ring(
         &mut self,
         nv12: &ID3D11Texture2D,
@@ -1945,49 +2278,132 @@ impl EncodeSession {
         duration_100ns: i64,
         ring: &Arc<Mutex<RingBuffer>>,
         fps: u32,
-    ) -> Result<()> {
+        gop_seconds: u32,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
         let codec = self.encoder.codec();
         let ten_bit = self.encoder.is_ten_bit();
         let width = self.converter.dst_w;
         let height = self.converter.dst_h;
         let mut need_extradata = self.last_extradata_len == 0;
         let mut captured_extradata_len = 0usize;
+        let mut last_kf = self.last_keyframe_pts;
 
+        // Drain already-ready MFT outputs FIRST so any natural keyframe that finished on the
+        // previous frame updates `last_keyframe_pts` before we decide whether to force an IDR.
         self.encoder
-            .encode_into(nv12, pts_100ns, duration_100ns, |pts, is_keyframe, data| {
-                if let Ok(mut guard) = ring.lock() {
-                    if need_extradata && is_keyframe {
-                        let extra = extract_keyframe_extradata(codec, data);
-                        if !extra.is_empty() {
-                            captured_extradata_len = extra.len();
-                            need_extradata = false;
-                            guard.set_format(VideoFormat {
-                                codec,
-                                width,
-                                height,
-                                fps,
-                                ten_bit,
-                                extradata: extra,
-                            });
-                        }
-                    }
-                    guard.push_video_slice(pts, is_keyframe, data);
-                }
+            .drain_ready_into(|pts, is_keyframe, data| {
+                push_encoded_packet(
+                    ring,
+                    codec,
+                    width,
+                    height,
+                    fps,
+                    ten_bit,
+                    pts,
+                    is_keyframe,
+                    data,
+                    &mut need_extradata,
+                    &mut captured_extradata_len,
+                    &mut last_kf,
+                );
             })?;
+
+        // Enforce wall-clock GOP keyframe spacing so VFR idle keepalives (1 fps) and low-fps
+        // captures always produce a keyframe at least every `gop_seconds`.
+        let gop_interval = (gop_seconds.max(1) as i64).saturating_mul(SECOND);
+        let mut forced_keyframe = false;
+        if let Some(prev_kf) = last_kf
+            && pts_100ns.saturating_sub(prev_kf) >= gop_interval
+        {
+            self.encoder.force_keyframe();
+            forced_keyframe = true;
+        }
+
+        let submitted = self.encoder.encode_into(
+            nv12,
+            pts_100ns,
+            duration_100ns,
+            stop,
+            |pts, is_keyframe, data| {
+                push_encoded_packet(
+                    ring,
+                    codec,
+                    width,
+                    height,
+                    fps,
+                    ten_bit,
+                    pts,
+                    is_keyframe,
+                    data,
+                    &mut need_extradata,
+                    &mut captured_extradata_len,
+                    &mut last_kf,
+                );
+            },
+        )?;
+
+        if submitted && (forced_keyframe || last_kf.is_none()) {
+            last_kf = Some(last_kf.map_or(pts_100ns, |prev| prev.max(pts_100ns)));
+        }
+        self.last_keyframe_pts = last_kf;
 
         if captured_extradata_len > 0 {
             self.last_extradata_len = captured_extradata_len;
         }
         self.maybe_refresh_extradata(ring, fps);
-        Ok(())
+        Ok(submitted)
     }
 
-    fn drain_into(&mut self, ring: &Arc<Mutex<RingBuffer>>) {
-        self.encoder.drain_into(|pts, is_keyframe, data| {
+    fn drain_into(&mut self, ring: &Arc<Mutex<RingBuffer>>, stop: &AtomicBool) {
+        let mut last_kf = self.last_keyframe_pts;
+        self.encoder.drain_into(stop, |pts, is_keyframe, data| {
+            if is_keyframe {
+                last_kf = Some(last_kf.map_or(pts, |prev| prev.max(pts)));
+            }
             if let Ok(mut guard) = ring.lock() {
                 guard.push_video_slice(pts, is_keyframe, data);
             }
         });
+        self.last_keyframe_pts = last_kf;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_encoded_packet(
+    ring: &Arc<Mutex<RingBuffer>>,
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    ten_bit: bool,
+    pts: i64,
+    is_keyframe: bool,
+    data: &[u8],
+    need_extradata: &mut bool,
+    captured_extradata_len: &mut usize,
+    last_kf: &mut Option<i64>,
+) {
+    if is_keyframe {
+        *last_kf = Some(last_kf.map_or(pts, |prev| prev.max(pts)));
+    }
+    if let Ok(mut guard) = ring.lock() {
+        if *need_extradata && is_keyframe {
+            let extra = extract_keyframe_extradata(codec, data);
+            if !extra.is_empty() {
+                *captured_extradata_len = extra.len();
+                *need_extradata = false;
+                guard.set_format(VideoFormat {
+                    codec,
+                    width,
+                    height,
+                    fps,
+                    ten_bit,
+                    extradata: extra,
+                });
+            }
+        }
+        guard.push_video_slice(pts, is_keyframe, data);
     }
 }
 
@@ -2203,27 +2619,32 @@ pub fn run(
             guard.actual_fps = 0;
         }
 
-        session.drain_into(&ring);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        session.drain_into(&ring, &stop);
 
         if stop.load(Ordering::Relaxed) {
             break;
         }
 
         if let Some(reason) = reset_reason {
-            // If 10-bit P010 succeeded at MFT init but failed lazily on VideoProcessorBlt /
-            // ProcessInput / ProcessOutput, permanently fall back to 8-bit NV12 so the buffer
-            // never enters a 1-second crash/restart loop.
-            let is_encode_error = reason.starts_with("Encode failed:")
-                || reason.starts_with("Keepalive encode failed:")
-                || reason.starts_with("CFR repeat encode failed:")
-                || reason.starts_with("VideoProcessorBlt failed:");
-            if session_was_ten_bit && effective_cfg.ten_bit && is_encode_error {
+            // Only permanently fall back from 10-bit P010 to 8-bit NV12 when a convert/encode
+            // call failed on a healthy D3D11 device (not during a transient GPU TDR / device loss).
+            let device_lost = unsafe { device.GetDeviceRemovedReason() }.is_err();
+            let disable_ten_bit = matches!(
+                reason,
+                ResetReason::EncodeOrConvert { hr, .. } if !device_lost && !is_device_loss_hr(hr)
+            );
+            if session_was_ten_bit && effective_cfg.ten_bit && disable_ten_bit {
                 log_info!(
-                    "10-bit P010 failed at runtime ({reason}); permanently falling back to 8-bit NV12 for this session"
+                    "10-bit P010 failed at runtime ({}); permanently falling back to 8-bit NV12 for this session",
+                    reason.message()
                 );
                 effective_cfg.ten_bit = false;
             } else {
-                log_info!("Capture session resetting: {reason}");
+                log_info!("Capture session resetting: {}", reason.message());
             }
             sleep_interruptible(250, &stop);
         }
@@ -2246,8 +2667,9 @@ fn run_capture_loop(
     stop: &AtomicBool,
     status: &Arc<Mutex<PipelineStatus>>,
     timer: Option<&HighResTimer>,
-) -> Option<String> {
+) -> Option<ResetReason> {
     let fps = cfg.fps.max(1);
+    let gop_seconds = cfg.gop_seconds.max(1);
     let frame_interval = SECOND / fps as i64;
     let keepalive_interval = SECOND;
 
@@ -2284,7 +2706,12 @@ fn run_capture_loop(
                 }
             };
 
-            match backend.acquire(timeout_ms) {
+            let ev = backend.acquire(timeout_ms);
+            if backend.take_textures_invalidated() {
+                session.converter.clear_input_view_cache();
+            }
+
+            match ev {
                 CaptureEvent::Frame(frame) => {
                     if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
@@ -2298,16 +2725,17 @@ fn run_capture_loop(
                             frame.height,
                             session,
                             ring,
+                            stop,
                             status,
                         )
                     {
                         drop(frame);
                         backend.release_active_frame();
-                        return Some(reason);
+                        return Some(ResetReason::Capture(reason));
                     }
 
                     let pts = clock::now();
-                    if let Err(reason) = convert_and_encode_frame(
+                    match convert_and_encode_frame(
                         backend,
                         session,
                         frame,
@@ -2315,28 +2743,73 @@ fn run_capture_loop(
                         frame_interval,
                         ring,
                         fps,
+                        gop_seconds,
+                        stop,
                     ) {
-                        return Some(reason);
+                        Ok(true) => {
+                            last_encode_pts = pts;
+                            has_encoded = true;
+                            fps_encoded_count = fps_encoded_count.saturating_add(1);
+                        }
+                        Ok(false) => {}
+                        Err(reason) => return Some(reason),
                     }
-                    last_encode_pts = pts;
-                    has_encoded = true;
-                    fps_encoded_count = fps_encoded_count.saturating_add(1);
                 }
                 CaptureEvent::Timeout => {
-                    // Keepalive re-encode once per second when desktop is completely static so
-                    // GOP keyframes and 2m30 replay duration tracking stay exact.
-                    // Intentionally excluded from `fps_encoded_count` so static desktop shows `0 fps`.
-                    if has_encoded && (clock::now() - last_encode_pts) >= keepalive_interval {
-                        let pts = clock::now();
-                        if let Err(e) =
-                            encode_keepalive_frame(session, pts, keepalive_interval, ring, fps)
-                        {
-                            return Some(format!("Keepalive encode failed: {e}"));
+                    // On cold start, if a frame was already converted to NV12 (e.g. first encode
+                    // timed out before the MFT requested input), prime the encoder cleanly once
+                    // ready. Once primed, keepalive re-encodes once per second on a static desktop
+                    // (intentionally excluded from `fps_encoded_count` so static desktop shows 0 fps).
+                    if !has_encoded {
+                        if session.converter.last_nv12().is_some() {
+                            let pts = clock::now();
+                            match encode_keepalive_frame(
+                                session,
+                                pts,
+                                frame_interval,
+                                ring,
+                                fps,
+                                gop_seconds,
+                                stop,
+                            ) {
+                                Ok(true) => {
+                                    last_encode_pts = pts;
+                                    has_encoded = true;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    return Some(ResetReason::EncodeOrConvert {
+                                        message: format!("Keepalive encode failed: {e}"),
+                                        hr: e.code(),
+                                    });
+                                }
+                            }
                         }
-                        last_encode_pts = pts;
+                    } else if (clock::now() - last_encode_pts) >= keepalive_interval {
+                        let pts = clock::now();
+                        match encode_keepalive_frame(
+                            session,
+                            pts,
+                            keepalive_interval,
+                            ring,
+                            fps,
+                            gop_seconds,
+                            stop,
+                        ) {
+                            Ok(true) => {
+                                last_encode_pts = pts;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                return Some(ResetReason::EncodeOrConvert {
+                                    message: format!("Keepalive encode failed: {e}"),
+                                    hr: e.code(),
+                                });
+                            }
+                        }
                     }
                 }
-                CaptureEvent::NeedReset(reason) => return Some(reason),
+                CaptureEvent::NeedReset(reason) => return Some(ResetReason::Capture(reason)),
             }
         } else {
             // Constant frame rate mode using high-resolution waitable timer.
@@ -2348,8 +2821,13 @@ fn run_capture_loop(
                 }
             }
 
-            let poll_ms = if has_encoded { 0 } else { 16 };
-            match backend.acquire(poll_ms) {
+            let poll_ms = if has_encoded { 0 } else { 50 };
+            let ev = backend.acquire(poll_ms);
+            if backend.take_textures_invalidated() {
+                session.converter.clear_input_view_cache();
+            }
+
+            match ev {
                 CaptureEvent::Frame(frame) => {
                     if (frame.width != session.src_w || frame.height != session.src_h)
                         && let Err(reason) = recreate_session(
@@ -2363,16 +2841,17 @@ fn run_capture_loop(
                             frame.height,
                             session,
                             ring,
+                            stop,
                             status,
                         )
                     {
                         drop(frame);
                         backend.release_active_frame();
-                        return Some(reason);
+                        return Some(ResetReason::Capture(reason));
                     }
 
                     let pts = clock::now();
-                    if let Err(reason) = convert_and_encode_frame(
+                    match convert_and_encode_frame(
                         backend,
                         session,
                         frame,
@@ -2380,32 +2859,81 @@ fn run_capture_loop(
                         frame_interval,
                         ring,
                         fps,
+                        gop_seconds,
+                        stop,
                     ) {
-                        return Some(reason);
+                        Ok(true) => {
+                            last_encode_pts = pts;
+                            has_encoded = true;
+                            fps_encoded_count = fps_encoded_count.saturating_add(1);
+                        }
+                        Ok(false) => {}
+                        Err(reason) => return Some(reason),
                     }
-                    last_encode_pts = pts;
-                    has_encoded = true;
-                    fps_encoded_count = fps_encoded_count.saturating_add(1);
                 }
                 CaptureEvent::Timeout => {
-                    if has_encoded {
-                        let pts = clock::now();
-                        if let Err(e) =
-                            encode_keepalive_frame(session, pts, frame_interval, ring, fps)
-                        {
-                            return Some(format!("CFR repeat encode failed: {e}"));
+                    if !has_encoded {
+                        if session.converter.last_nv12().is_some() {
+                            let pts = clock::now();
+                            match encode_keepalive_frame(
+                                session,
+                                pts,
+                                frame_interval,
+                                ring,
+                                fps,
+                                gop_seconds,
+                                stop,
+                            ) {
+                                Ok(true) => {
+                                    last_encode_pts = pts;
+                                    has_encoded = true;
+                                    fps_encoded_count = fps_encoded_count.saturating_add(1);
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    return Some(ResetReason::EncodeOrConvert {
+                                        message: format!("CFR repeat encode failed: {e}"),
+                                        hr: e.code(),
+                                    });
+                                }
+                            }
                         }
-                        last_encode_pts = pts;
-                        fps_encoded_count = fps_encoded_count.saturating_add(1);
+                    } else {
+                        let pts = clock::now();
+                        match encode_keepalive_frame(
+                            session,
+                            pts,
+                            frame_interval,
+                            ring,
+                            fps,
+                            gop_seconds,
+                            stop,
+                        ) {
+                            Ok(true) => {
+                                last_encode_pts = pts;
+                                fps_encoded_count = fps_encoded_count.saturating_add(1);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                return Some(ResetReason::EncodeOrConvert {
+                                    message: format!("CFR repeat encode failed: {e}"),
+                                    hr: e.code(),
+                                });
+                            }
+                        }
                     }
                 }
-                CaptureEvent::NeedReset(reason) => return Some(reason),
+                CaptureEvent::NeedReset(reason) => return Some(ResetReason::Capture(reason)),
             }
 
-            next_cfr_tick += frame_interval;
-            let after = clock::now();
-            if after - next_cfr_tick > frame_interval * 2 {
-                next_cfr_tick = after;
+            if has_encoded {
+                next_cfr_tick += frame_interval;
+                let after = clock::now();
+                if after - next_cfr_tick > frame_interval * 2 {
+                    next_cfr_tick = after;
+                }
+            } else {
+                next_cfr_tick = clock::now();
             }
         }
 
@@ -2438,6 +2966,7 @@ fn recreate_session(
     new_h: u32,
     session: &mut EncodeSession,
     ring: &Arc<Mutex<RingBuffer>>,
+    stop: &AtomicBool,
     status: &Arc<Mutex<PipelineStatus>>,
 ) -> std::result::Result<(), String> {
     let (new_dst_w, new_dst_h) = resolve_output_size(cfg, gdi_name, new_w, new_h);
@@ -2480,7 +3009,7 @@ fn recreate_session(
         new_dst_w,
         new_dst_h
     );
-    session.drain_into(ring);
+    session.drain_into(ring, stop);
     let mut new_session =
         EncodeSession::new(device, context, adapter_luid, gdi_name, cfg, new_w, new_h)
             .map_err(|e| format!("Failed to recreate encoder for {new_w}x{new_h}: {e}"))?;
@@ -2505,6 +3034,7 @@ fn recreate_session(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_and_encode_frame(
     backend: &mut CaptureBackend,
     session: &mut EncodeSession,
@@ -2513,15 +3043,23 @@ fn convert_and_encode_frame(
     duration_100ns: i64,
     ring: &Arc<Mutex<RingBuffer>>,
     fps: u32,
-) -> std::result::Result<(), String> {
+    gop_seconds: u32,
+    stop: &AtomicBool,
+) -> std::result::Result<bool, ResetReason> {
     // Convert on GPU via `VideoProcessorBlt`, then immediately release the acquired
     // DXGI texture + `ReleaseFrame()` (or WGC pool frame) BEFORE invoking the encoder.
     let conv_res = frame.convert_and_release(&mut session.converter);
     backend.release_active_frame();
-    let nv12 = conv_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
+    let nv12 = conv_res.map_err(|e| ResetReason::EncodeOrConvert {
+        message: format!("VideoProcessorBlt failed: {e}"),
+        hr: e.code(),
+    })?;
     session
-        .encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps)
-        .map_err(|e| format!("Encode failed: {e}"))
+        .encode_nv12_into_ring(&nv12, pts_100ns, duration_100ns, ring, fps, gop_seconds, stop)
+        .map_err(|e| ResetReason::EncodeOrConvert {
+            message: format!("Encode failed: {e}"),
+            hr: e.code(),
+        })
 }
 
 fn encode_keepalive_frame(
@@ -2530,11 +3068,21 @@ fn encode_keepalive_frame(
     duration_100ns: i64,
     ring: &Arc<Mutex<RingBuffer>>,
     fps: u32,
-) -> Result<()> {
+    gop_seconds: u32,
+    stop: &AtomicBool,
+) -> Result<bool> {
     let Some(last_nv12) = session.converter.last_nv12().cloned() else {
-        return Ok(());
+        return Ok(false);
     };
-    session.encode_nv12_into_ring(&last_nv12, pts_100ns, duration_100ns, ring, fps)
+    session.encode_nv12_into_ring(
+        &last_nv12,
+        pts_100ns,
+        duration_100ns,
+        ring,
+        fps,
+        gop_seconds,
+        stop,
+    )
 }
 
 /// Extract compact codec configuration parameter sets from a keyframe payload when the

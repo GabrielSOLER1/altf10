@@ -34,6 +34,8 @@ struct CursorParams {
     screen_size: [f32; 2],
     cursor_pos: [f32; 2],
     cursor_size: [f32; 2],
+    patch_origin: [f32; 2],
+    patch_size: [f32; 2],
     mode: u32,
     _pad: u32,
 }
@@ -52,9 +54,10 @@ pub struct GpuCursorOverlay {
     cursor_h: u32,
     cursor_mode: u32,
 
-    // Cached views for the current desktop/composited textures (recreated on resolution change).
-    cached_desktop_ptr: usize,
-    desktop_srv: Option<ID3D11ShaderResourceView>,
+    // Cached views for the current background patch and composited canvas textures
+    // (recreated only when the underlying texture pointers change).
+    cached_bg_ptr: usize,
+    bg_srv: Option<ID3D11ShaderResourceView>,
     cached_comp_ptr: usize,
     comp_rtv: Option<ID3D11RenderTargetView>,
 }
@@ -109,11 +112,20 @@ impl GpuCursorOverlay {
             cursor_w: 0,
             cursor_h: 0,
             cursor_mode: 0,
-            cached_desktop_ptr: 0,
-            desktop_srv: None,
+            cached_bg_ptr: 0,
+            bg_srv: None,
             cached_comp_ptr: 0,
             comp_rtv: None,
         })
+    }
+
+    /// Clear the uploaded GPU cursor shape so no stale cursor remains after a shape error or empty shape.
+    pub fn clear_shape(&mut self) {
+        self.cursor_tex = None;
+        self.cursor_srv = None;
+        self.cursor_w = 0;
+        self.cursor_h = 0;
+        self.cursor_mode = 0;
     }
 
     /// Upload a new cursor bitmap to the GPU. Called ONLY when the cursor shape changes.
@@ -126,6 +138,7 @@ impl GpuCursorOverlay {
             info.Height
         };
         if w == 0 || h == 0 {
+            self.clear_shape();
             return Ok(());
         }
 
@@ -137,8 +150,12 @@ impl GpuCursorOverlay {
         } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 {
             (0u32, normalize_rows(w, h, info.Pitch as usize, raw), w * 4)
         } else {
+            self.clear_shape();
             return Ok(());
         };
+
+        // Clear any prior shape up front so a GPU allocation failure never leaves a stale cursor.
+        self.clear_shape();
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
@@ -178,8 +195,8 @@ impl GpuCursorOverlay {
     }
 
     pub fn invalidate_surface_views(&mut self) {
-        self.cached_desktop_ptr = 0;
-        self.desktop_srv = None;
+        self.cached_bg_ptr = 0;
+        self.bg_srv = None;
         self.cached_comp_ptr = 0;
         self.comp_rtv = None;
     }
@@ -189,28 +206,39 @@ impl GpuCursorOverlay {
         (self.cursor_w, self.cursor_h)
     }
 
-    /// Composite the cached GPU cursor texture onto `composited` (which already holds a GPU copy
-    /// of `desktop`) using a single 4-vertex quad draw call. Zero CPU readback.
+    /// Composite the cached GPU cursor texture onto `composited` using `bg_patch` (which holds
+    /// the saved clean desktop background covering `[patch_origin .. patch_origin + patch_size)`)
+    /// with a single 4-vertex quad draw call. Zero CPU readback and no full-screen desktop copy.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
-        desktop: &ID3D11Texture2D,
+        bg_patch: &ID3D11Texture2D,
         composited: &ID3D11Texture2D,
         screen_w: u32,
         screen_h: u32,
         cursor_x: i32,
         cursor_y: i32,
+        patch_origin_x: u32,
+        patch_origin_y: u32,
+        patch_w: u32,
+        patch_h: u32,
     ) -> Result<()> {
-        if self.cursor_srv.is_none() || self.cursor_w == 0 || self.cursor_h == 0 {
+        if self.cursor_srv.is_none()
+            || self.cursor_w == 0
+            || self.cursor_h == 0
+            || patch_w == 0
+            || patch_h == 0
+        {
             return Ok(());
         }
 
         // Refresh cached SRV / RTV only if the underlying texture pointers changed.
-        let desk_ptr = windows::core::Interface::as_raw(desktop) as usize;
-        if self.desktop_srv.is_none() || self.cached_desktop_ptr != desk_ptr {
+        let bg_ptr = windows::core::Interface::as_raw(bg_patch) as usize;
+        if self.bg_srv.is_none() || self.cached_bg_ptr != bg_ptr {
             let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
-            unsafe { self.device.CreateShaderResourceView(desktop, None, Some(&mut srv_opt))? };
-            self.desktop_srv = srv_opt;
-            self.cached_desktop_ptr = desk_ptr;
+            unsafe { self.device.CreateShaderResourceView(bg_patch, None, Some(&mut srv_opt))? };
+            self.bg_srv = srv_opt;
+            self.cached_bg_ptr = bg_ptr;
         }
 
         let comp_ptr = windows::core::Interface::as_raw(composited) as usize;
@@ -225,6 +253,8 @@ impl GpuCursorOverlay {
             screen_size: [screen_w as f32, screen_h as f32],
             cursor_pos: [cursor_x as f32, cursor_y as f32],
             cursor_size: [self.cursor_w as f32, self.cursor_h as f32],
+            patch_origin: [patch_origin_x as f32, patch_origin_y as f32],
+            patch_size: [patch_w as f32, patch_h as f32],
             mode: self.cursor_mode,
             _pad: 0,
         };
@@ -264,7 +294,7 @@ impl GpuCursorOverlay {
             self.context.PSSetShader(&self.ps, None);
             self.context.PSSetConstantBuffers(0, Some(&cbs));
 
-            let srvs = [self.cursor_srv.clone(), self.desktop_srv.clone()];
+            let srvs = [self.cursor_srv.clone(), self.bg_srv.clone()];
             self.context.PSSetShaderResources(0, Some(&srvs));
 
             self.context.Draw(4, 0);
@@ -300,6 +330,11 @@ fn normalize_rows(w: u32, h: u32, pitch: usize, raw: &[u8]) -> Vec<u8> {
 /// - `A = 255`: `RGB = 255` invert background (`AND=1, XOR=1`), `RGB = 0` transparent (`AND=1, XOR=0`)
 fn unpack_monochrome_cursor(w: u32, h: u32, pitch: usize, raw: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    // Initialize every pixel as transparent (`RGB = 0, A = 255` in shader mode 2) so truncated
+    // or out-of-bounds cursor rows never render as opaque black (`A = 0`).
+    for px in out.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
     let xor_base = (h as usize) * pitch;
     for y in 0..(h as usize) {
         for x in 0..(w as usize) {

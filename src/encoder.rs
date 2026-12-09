@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,20 +23,22 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
+    MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_VIDEO_PROFILE, MF_MT_YUV_MATRIX,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint,
-    eAVEncAV1VProfile_Main_420_10, eAVEncCommonRateControlMode_CBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
-    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
+    MFVideoTransferMatrix_BT709, MF_E_BUFFERTOOSMALL, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_VIDEO_PROFILE, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION, MFSampleExtension_CleanPoint, eAVEncAV1VProfile_Main_420_10,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -116,6 +119,30 @@ impl Drop for BufferLock<'_> {
     }
 }
 
+/// RAII guard ensuring `IMFActivate::ShutdownObject` is invoked if MFT initialization
+/// fails after `ActivateObject` succeeds. Disarmed once ownership moves into `HardwareEncoder`.
+struct ActivateGuard(Option<IMFActivate>);
+
+impl ActivateGuard {
+    fn new(activate: IMFActivate) -> Self {
+        Self(Some(activate))
+    }
+
+    fn disarm(mut self) -> Option<IMFActivate> {
+        self.0.take()
+    }
+}
+
+impl Drop for ActivateGuard {
+    fn drop(&mut self) {
+        if let Some(activate) = self.0.take() {
+            unsafe {
+                let _ = activate.ShutdownObject();
+            }
+        }
+    }
+}
+
 /// Asynchronous Media Foundation Hardware MFT video encoder.
 ///
 /// Field declaration order is significant: COM interfaces drop before `_mf_guard`
@@ -128,6 +155,7 @@ pub struct HardwareEncoder {
     activate: Option<IMFActivate>,
     reusable_output: Option<(IMFSample, IMFMediaBuffer)>,
     input_sample_cache: Vec<(usize, IMFSample)>,
+    params: EncoderParams,
     codec: VideoCodec,
     ten_bit: bool,
     name: String,
@@ -137,6 +165,8 @@ pub struct HardwareEncoder {
     mft_provides_samples: bool,
     output_sample_size: u32,
     pending_need_input: usize,
+    last_submitted_pts: Option<i64>,
+    last_output_pts: Option<i64>,
     _mf_guard: MfGuard,
 }
 
@@ -275,6 +305,8 @@ impl HardwareEncoder {
         let mf_guard = MfGuard::new()?;
 
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        // Ensure `activate.ShutdownObject()` is called on any partial-init failure below.
+        let activate_guard = ActivateGuard::new(activate);
 
         // Unlock async hardware MFT and request low-latency mode.
         if let Ok(mft_attrs) = unsafe { transform.GetAttributes() } {
@@ -371,9 +403,10 @@ impl HardwareEncoder {
             events,
             codec_api,
             _device_manager: device_manager,
-            activate: Some(activate),
+            activate: activate_guard.disarm(),
             reusable_output: None,
-            input_sample_cache: Vec::with_capacity(4),
+            input_sample_cache: Vec::with_capacity(8),
+            params: params.clone(),
             codec,
             ten_bit,
             name: friendly_name.to_string(),
@@ -383,6 +416,8 @@ impl HardwareEncoder {
             mft_provides_samples,
             output_sample_size,
             pending_need_input: 0,
+            last_submitted_pts: None,
+            last_output_pts: None,
             _mf_guard: mf_guard,
         })
     }
@@ -420,28 +455,44 @@ impl HardwareEncoder {
         self.input_sample_cache.clear();
     }
 
-    /// Submit one GPU-resident NV12 `ID3D11Texture2D` and stream any ready compressed packets
-    /// directly to `on_packet(pts_100ns, is_keyframe, payload)` with zero per-frame heap allocations.
+    /// Non-blockingly drain any immediately ready MFT events (`METransformHaveOutput` and
+    /// `METransformNeedInput`), delivering ready compressed packets to `on_packet`.
+    pub fn drain_ready_into(
+        &mut self,
+        mut on_packet: impl FnMut(i64, bool, &[u8]),
+    ) -> Result<()> {
+        while self.pump_one_event_nowait(&mut on_packet)? {}
+        Ok(())
+    }
+
+    /// Submit one GPU-resident NV12/P010 `ID3D11Texture2D` and non-blockingly drain any
+    /// immediately ready compressed packets directly to `on_packet(pts_100ns, is_keyframe, payload)`
+    /// with zero per-frame heap allocations.
+    ///
+    /// Returns `Ok(true)` if the frame was actually submitted to `ProcessInput`, or `Ok(false)` if
+    /// `stop` was signaled or `METransformNeedInput` did not arrive within the bounded timeout.
     pub fn encode_into(
         &mut self,
         nv12_tex: &ID3D11Texture2D,
         pts_100ns: i64,
         duration_100ns: i64,
+        stop: &AtomicBool,
         mut on_packet: impl FnMut(i64, bool, &[u8]),
-    ) -> Result<()> {
-        let emitted = std::cell::Cell::new(0usize);
-        let mut sink = |pts: i64, is_keyframe: bool, data: &[u8]| {
-            emitted.set(emitted.get() + 1);
-            on_packet(pts, is_keyframe, data);
-        };
+    ) -> Result<bool> {
+        // Non-blockingly drain any already-ready outputs and input tokens first so async MFTs
+        // with pipeline depth >= 1 keep flowing without stalling high-fps capture.
+        while self.pump_one_event_nowait(&mut on_packet)? {}
 
-        // Wait (with bounded timeout) for at least one METransformNeedInput token,
-        // draining any METransformHaveOutput events along the way so the MFT never stalls.
+        // Wait (with bounded timeout, immediately interruptible via `stop`) for at least one
+        // METransformNeedInput token, draining any METransformHaveOutput events along the way.
         if self.pending_need_input == 0 {
             let deadline = Instant::now() + Duration::from_millis(200);
             let mut spins = 0u32;
             while self.pending_need_input == 0 {
-                if !self.pump_one_event_nowait(&mut sink)? {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                if !self.pump_one_event_nowait(&mut on_packet)? {
                     if Instant::now() >= deadline {
                         break;
                     }
@@ -455,9 +506,10 @@ impl HardwareEncoder {
             }
         }
 
-        if self.pending_need_input == 0 {
-            // MFT did not request input within timeout; any already-drained outputs were emitted.
-            return Ok(());
+        if self.pending_need_input == 0 || stop.load(Ordering::Relaxed) {
+            // MFT did not request input within timeout (or stop requested); any already-drained
+            // outputs were emitted, and the caller is told this frame was NOT submitted.
+            return Ok(false);
         }
 
         // Reuse the cached (IMFSample, IMFMediaBuffer) wrapper for this pool texture (zero COM
@@ -482,7 +534,7 @@ impl HardwareEncoder {
             unsafe {
                 sample.AddBuffer(&buffer)?;
             }
-            if self.input_sample_cache.len() >= 4 {
+            if self.input_sample_cache.len() >= 8 {
                 self.input_sample_cache.clear();
             }
             self.input_sample_cache.push((tex_ptr, sample));
@@ -506,29 +558,25 @@ impl HardwareEncoder {
             return Err(e);
         }
 
-        // Drain any immediately available outputs and wait briefly (up to 15ms) for the
-        // low-latency hardware encoder to emit the compressed packet for this frame.
-        let out_deadline = Instant::now() + Duration::from_millis(15);
-        let mut spins = 0u32;
-        loop {
-            while self.pump_one_event_nowait(&mut sink)? {}
-            if emitted.get() > 0 || Instant::now() >= out_deadline {
-                break;
-            }
-            if spins < 4 {
-                thread::yield_now();
-            } else {
-                thread::sleep(Duration::from_millis(1));
-            }
-            spins = spins.saturating_add(1);
-        }
+        self.last_submitted_pts = Some(
+            self.last_submitted_pts
+                .map_or(pts_100ns, |prev| prev.max(pts_100ns)),
+        );
 
-        Ok(())
+        // Drain any immediately available outputs non-blockingly without sleeping so async MFTs
+        // with pipeline depth >= 1 never stall 120/240 fps capture.
+        while self.pump_one_event_nowait(&mut on_packet)? {}
+
+        Ok(true)
     }
 
-    /// Flush remaining buffered frames from the hardware encoder on stop or reset,
+    /// Flush remaining buffered frames from the hardware encoder on reset,
     /// delivering each borrowed payload directly to `on_packet` with zero per-frame allocations.
-    pub fn drain_into(&mut self, mut on_packet: impl FnMut(i64, bool, &[u8])) {
+    /// Exits immediately if `stop` is signaled.
+    pub fn drain_into(&mut self, stop: &AtomicBool, mut on_packet: impl FnMut(i64, bool, &[u8])) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         unsafe {
             let _ = self
                 .transform
@@ -539,7 +587,7 @@ impl HardwareEncoder {
         }
 
         let deadline = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(ev) => {
                     let ev_type = unsafe { ev.GetType() }.unwrap_or(0) as i32;
@@ -603,90 +651,225 @@ impl HardwareEncoder {
         Ok(sample.clone())
     }
 
+    fn grow_output_sample_size(&mut self) -> bool {
+        const MAX_OUTPUT_BUFFER_BYTES: u32 = 32 * 1024 * 1024;
+        let current = self.output_sample_size.max(256 * 1024);
+        let reported = unsafe { self.transform.GetOutputStreamInfo(self.output_stream_id) }
+            .map(|info| info.cbSize)
+            .unwrap_or(0);
+        let next = current
+            .saturating_mul(2)
+            .max(reported)
+            .min(MAX_OUTPUT_BUFFER_BYTES);
+        if next <= self.output_sample_size && self.output_sample_size >= MAX_OUTPUT_BUFFER_BYTES {
+            return false;
+        }
+        log_info!(
+            "Growing MFT output buffer on '{}' from {} to {} bytes",
+            self.name,
+            current,
+            next
+        );
+        self.output_sample_size = next;
+        self.reusable_output = None;
+        true
+    }
+
     fn pull_output<F: FnMut(i64, bool, &[u8])>(&mut self, on_packet: &mut F) -> Result<()> {
-        let provided_sample = if self.mft_provides_samples {
-            None
-        } else {
-            Some(self.acquire_reusable_output_sample()?)
-        };
+        let mut emitted_any = false;
 
-        let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: self.output_stream_id,
-            pSample: ManuallyDrop::new(provided_sample),
-            dwStatus: 0,
-            pEvents: ManuallyDrop::new(None),
-        };
-        let mut status = 0u32;
+        // Bounded retry loop so stream-change renegotiation, buffer-too-small reallocation,
+        // and MFT_OUTPUT_DATA_BUFFER_INCOMPLETE continuation all complete on the same
+        // METransformHaveOutput event without dropping output or looping forever.
+        for _ in 0..8 {
+            let provided_sample = if self.mft_provides_samples {
+                None
+            } else {
+                Some(self.acquire_reusable_output_sample()?)
+            };
 
-        let res = unsafe {
-            self.transform
-                .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status)
-        };
+            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.output_stream_id,
+                pSample: ManuallyDrop::new(provided_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            };
+            let mut status = 0u32;
 
-        // Always reclaim ManuallyDrop fields so COM references never leak.
-        let sample_opt = ManuallyDrop::into_inner(out_buf.pSample);
-        let _events_opt = ManuallyDrop::into_inner(out_buf.pEvents);
+            let res = unsafe {
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status)
+            };
 
-        match res {
-            Ok(()) => {
-                if let Some(sample) = sample_opt {
-                    self.extract_packet(&sample, on_packet)?;
+            // Always reclaim ManuallyDrop fields so COM references never leak.
+            let out_flags = out_buf.dwStatus;
+            let sample_opt = ManuallyDrop::into_inner(out_buf.pSample);
+            let _events_opt = ManuallyDrop::into_inner(out_buf.pEvents);
+
+            match res {
+                Ok(()) => {
+                    if (out_flags & (MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32)) != 0 {
+                        self.handle_stream_change()?;
+                    }
+
+                    let incomplete =
+                        (out_flags & (MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32)) != 0;
+                    let buffer_filled = if incomplete && !self.mft_provides_samples {
+                        self.reusable_output
+                            .as_ref()
+                            .map(|(_, buf)| {
+                                let cur = unsafe { buf.GetCurrentLength() }.unwrap_or(0);
+                                let max = unsafe { buf.GetMaxLength() }.unwrap_or(0);
+                                max > 0 && cur >= max
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    if let Some(sample) = sample_opt {
+                        self.extract_packet(&sample, on_packet)?;
+                        emitted_any = true;
+                    }
+
+                    if incomplete {
+                        if buffer_filled {
+                            let _ = self.grow_output_sample_size();
+                        }
+                        continue;
+                    }
+                    return Ok(());
                 }
-                Ok(())
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.handle_stream_change()?;
+                    continue;
+                }
+                Err(e) if e.code() == MF_E_BUFFERTOOSMALL => {
+                    if !self.mft_provides_samples && self.grow_output_sample_size() {
+                        continue;
+                    }
+                    log_info!(
+                        "MFT ProcessOutput buffer too small on '{}' ({} {}): {e}",
+                        self.name,
+                        self.codec.as_str(),
+                        if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
+                    );
+                    return Err(e);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) => {
+                    log_info!(
+                        "MFT ProcessOutput failed on '{}' ({} {}): {e}",
+                        self.name,
+                        self.codec.as_str(),
+                        if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
+                    );
+                    return Err(e);
+                }
             }
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                self.handle_stream_change();
-                Ok(())
-            }
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(()),
-            Err(e) => {
-                log_info!(
-                    "MFT ProcessOutput failed on '{}' ({} {}): {e}",
-                    self.name,
-                    self.codec.as_str(),
-                    if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
-                );
-                Err(e)
-            }
+        }
+
+        if emitted_any {
+            Ok(())
+        } else {
+            log_info!(
+                "MFT ProcessOutput exceeded retry limit on '{}' ({} {})",
+                self.name,
+                self.codec.as_str(),
+                if self.ten_bit { "10-bit P010" } else { "8-bit NV12" }
+            );
+            Err(Error::from_hresult(E_FAIL))
         }
     }
 
-    fn handle_stream_change(&mut self) {
-        // Re-confirm the output type matching our codec & bit depth (never blindly replace a
-        // 10-bit Main10 output type with index 0 if index 0 defaults to 8-bit).
-        let target_profile = match (self.codec, self.ten_bit) {
+    fn handle_stream_change(&mut self) -> Result<()> {
+        let want_subtype = match self.codec {
+            VideoCodec::Av1 => MFVideoFormat_AV1,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::H264 => MFVideoFormat_H264,
+        };
+        let want_profile = match (self.codec, self.ten_bit) {
             (VideoCodec::Hevc, true) => Some(eAVEncH265VProfile_Main_420_10.0 as u32),
             (VideoCodec::Av1, true) => Some(eAVEncAV1VProfile_Main_420_10.0 as u32),
-            _ => None,
+            (VideoCodec::Hevc, false) => Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+            (VideoCodec::H264, _) => Some(eAVEncH264VProfile_High.0 as u32),
+            (VideoCodec::Av1, false) => None,
         };
-        let mut chosen: Option<IMFMediaType> = None;
-        for idx in 0..8u32 {
+
+        // Re-confirm the output type matching our codec subtype, profile, bitrate, and fps.
+        let mut first_any: Option<IMFMediaType> = None;
+        let mut best_subtype: Option<IMFMediaType> = None;
+        let mut best_exact: Option<IMFMediaType> = None;
+
+        for idx in 0..32u32 {
             let Ok(cand) = (unsafe {
                 self.transform
                     .GetOutputAvailableType(self.output_stream_id, idx)
             }) else {
                 break;
             };
-            if chosen.is_none() {
-                chosen = Some(cand.clone());
+            if first_any.is_none() {
+                first_any = Some(cand.clone());
             }
-            if let Some(want_prof) = target_profile {
-                let p1 = unsafe { cand.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
-                let p2 = unsafe { cand.GetUINT32(&MF_MT_VIDEO_PROFILE) }.ok();
-                if p1 == Some(want_prof) || p2 == Some(want_prof) {
-                    chosen = Some(cand);
+            if unsafe { cand.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(want_subtype) {
+                if best_subtype.is_none() {
+                    best_subtype = Some(cand.clone());
+                }
+                if let Some(prof) = want_profile {
+                    let p1 = unsafe { cand.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
+                    let p2 = unsafe { cand.GetUINT32(&MF_MT_VIDEO_PROFILE) }.ok();
+                    if p1 == Some(prof) || p2 == Some(prof) {
+                        best_exact = Some(cand);
+                        break;
+                    }
+                } else {
+                    best_exact = Some(cand);
                     break;
                 }
-            } else {
-                break;
             }
         }
-        if let Some(new_type) = chosen {
-            let _ = unsafe {
+
+        let selected = best_exact.or(best_subtype).or(first_any);
+        let set_res = if let Some(new_type) = selected {
+            if unsafe { new_type.GetUINT32(&MF_MT_AVG_BITRATE) }.unwrap_or(0) == 0 {
+                let _ = unsafe {
+                    new_type.SetUINT32(&MF_MT_AVG_BITRATE, self.params.bitrate_bps.max(500_000))
+                };
+            }
+            if unsafe { new_type.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0) == 0 {
+                let _ = unsafe {
+                    new_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(self.params.fps.max(1), 1))
+                };
+            }
+            unsafe {
                 self.transform
                     .SetOutputType(self.output_stream_id, &new_type, 0)
-            };
+            }
+        } else {
+            Err(Error::from_hresult(E_FAIL))
+        };
+
+        if let Err(first_err) = set_res {
+            let use_profile = !matches!(self.codec, VideoCodec::Av1) || self.ten_bit;
+            let rebuilt = build_output_media_type(
+                &self.params,
+                self.codec,
+                want_subtype,
+                use_profile,
+                self.ten_bit,
+            )?;
+            if let Err(second_err) = unsafe {
+                self.transform
+                    .SetOutputType(self.output_stream_id, &rebuilt, 0)
+            } {
+                log_info!(
+                    "MFT stream-change SetOutputType failed on '{}': negotiated={first_err}, rebuilt={second_err}",
+                    self.name
+                );
+                return Err(second_err);
+            }
         }
+
         if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(self.output_stream_id) } {
             let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)
                 | (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32);
@@ -698,14 +881,33 @@ impl HardwareEncoder {
         if !seq.is_empty() {
             self.extradata = seq;
         }
+        Ok(())
     }
 
     fn extract_packet<F: FnMut(i64, bool, &[u8])>(
-        &self,
+        &mut self,
         sample: &IMFSample,
         on_packet: &mut F,
     ) -> Result<()> {
-        let pts = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+        let pts = match unsafe { sample.GetSampleTime() } {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(fallback) = self.last_submitted_pts.or(self.last_output_pts) {
+                    let mono = self
+                        .last_output_pts
+                        .map_or(fallback, |prev| fallback.max(prev));
+                    log_info!(
+                        "MFT sample.GetSampleTime() failed on '{}' ({e}); using monotonic PTS {mono}",
+                        self.name
+                    );
+                    mono
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        self.last_output_pts = Some(self.last_output_pts.map_or(pts, |prev| prev.max(pts)));
+
         let clean_point =
             unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
 

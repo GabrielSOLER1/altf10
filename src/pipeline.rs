@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use crate::audio;
 use crate::capture;
 use crate::config::Config;
+use crate::log_info;
 use crate::ring::RingBuffer;
 use crate::types::PipelineStatus;
 
@@ -37,12 +38,19 @@ impl Pipeline {
         {
             let ring = Arc::clone(&ring);
             let stop = Arc::clone(&stop);
-            let status = Arc::clone(&status);
-            if let Ok(handle) = thread::Builder::new()
+            let status_for_thread = Arc::clone(&status);
+            match thread::Builder::new()
                 .name("altf10-video".to_string())
-                .spawn(move || capture::run(video_cfg, ring, stop, status))
+                .spawn(move || capture::run(video_cfg, ring, stop, status_for_thread))
             {
-                threads.push(handle);
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    log_info!("Failed to spawn altf10-video thread: {e}");
+                    if let Ok(mut guard) = status.lock() {
+                        guard.active = false;
+                        guard.message = format!("Video thread failed to start: {e}");
+                    }
+                }
             }
         }
 
@@ -51,11 +59,14 @@ impl Pipeline {
             let stop = Arc::clone(&stop);
             let mic_muted = Arc::clone(&mic_muted);
             let mic_level = Arc::clone(&mic_level);
-            if let Ok(handle) = thread::Builder::new()
+            match thread::Builder::new()
                 .name("altf10-audio".to_string())
                 .spawn(move || audio::run(audio_cfg, ring, stop, mic_muted, mic_level))
             {
-                threads.push(handle);
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    log_info!("Failed to spawn altf10-audio thread: {e}");
+                }
             }
         }
 

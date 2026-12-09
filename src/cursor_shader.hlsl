@@ -2,12 +2,14 @@ cbuffer CursorParams : register(b0) {
     float2 screen_size;
     float2 cursor_pos;
     float2 cursor_size;
+    float2 patch_origin;
+    float2 patch_size;
     uint   mode;
     uint   _pad;
 };
 
-Texture2D<float4> cursor_tex  : register(t0);
-Texture2D<float4> desktop_tex : register(t1);
+Texture2D<float4> cursor_tex : register(t0);
+Texture2D<float4> bg_tex     : register(t1);
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -28,10 +30,12 @@ VsOut vs_main(uint vid : SV_VertexID) {
 }
 
 float4 ps_main(VsOut inp) : SV_Target {
-    int2 ccoord = int2(inp.uv * cursor_size);
-    int2 scoord = int2(inp.pos.xy);
+    int2 max_cur = max(int2(cursor_size) - int2(1, 1), int2(0, 0));
+    int2 ccoord = clamp(int2(inp.uv * cursor_size), int2(0, 0), max_cur);
+    int2 max_bg = max(int2(patch_size) - int2(1, 1), int2(0, 0));
+    int2 bg_coord = clamp(int2(inp.pos.xy) - int2(patch_origin), int2(0, 0), max_bg);
     float4 cur = cursor_tex.Load(int3(ccoord, 0));
-    float4 bg  = desktop_tex.Load(int3(scoord, 0));
+    float4 bg  = bg_tex.Load(int3(bg_coord, 0));
 
     if (mode == 0u) {
         // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR (straight alpha BGRA)
