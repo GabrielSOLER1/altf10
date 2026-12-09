@@ -288,11 +288,20 @@ impl Config {
     }
 
     pub fn load_or_default() -> (Self, bool) {
-        let p = Self::path();
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            (Self::from_toml(&text), false)
-        } else {
-            (Self::default(), true)
+        Self::load_or_default_from(&Self::path())
+    }
+
+    pub fn load_or_default_from(path: &Path) -> (Self, bool) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => (Self::from_toml(&text), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), true),
+            Err(e) => {
+                crate::log_info!(
+                    "Failed to read {} ({e}); using defaults without overwriting existing config",
+                    path.display()
+                );
+                (Self::default(), false)
+            }
         }
     }
 
@@ -326,7 +335,24 @@ impl Config {
             return Err(err);
         }
 
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
+        // Retry atomic rename briefly to ride out transient Windows Defender / search indexer locks.
+        const RENAME_RETRIES: usize = 5;
+        let mut last_err = None;
+        for attempt in 0..RENAME_RETRIES {
+            match std::fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < RENAME_RETRIES {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -370,8 +396,9 @@ impl Config {
     /// Estimated peak RAM for the replay buffer in MiB (worst-case active gameplay).
     /// Under VBR + idle frame skip, actual desktop/menu usage is typically much lower.
     pub fn estimate_ram_mb(&self) -> u32 {
-        let secs = self.replay_seconds as u64 + self.gop_seconds as u64;
-        let video_bytes = (self.bitrate_mbps as u64 * 1_000_000 / 8) * secs;
+        let secs = self.replay_seconds.clamp(10, 1200) as u64 + self.gop_seconds.clamp(1, 5) as u64;
+        let bitrate_mbps = self.bitrate_mbps.clamp(1, 100) as u64;
+        let video_bytes = (bitrate_mbps * 1_000_000 / 8) * secs;
         let audio_tracks = self.audio_config().track_names().len() as u64;
         let audio_bytes = audio_tracks * (crate::types::AUDIO_BITRATE as u64 / 8) * secs;
         let total_mb = (video_bytes + audio_bytes) / (1024 * 1024);
@@ -445,11 +472,13 @@ impl Config {
                 }
                 "hotkey_mods" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.hotkey_mods = n;
+                        cfg.hotkey_mods = n & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
                     }
                 }
                 "hotkey_vk" => {
-                    if let Ok(n) = val.parse::<u32>() {
+                    if let Ok(n) = val.parse::<u32>()
+                        && (1..=0xFE).contains(&n)
+                    {
                         cfg.hotkey_vk = n;
                     }
                 }
@@ -460,12 +489,12 @@ impl Config {
                 }
                 "monitor" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.monitor = n;
+                        cfg.monitor = n.min(31);
                     }
                 }
                 "resolution" => {
                     if let Ok(n) = val.parse::<u32>() {
-                        cfg.resolution = n;
+                        cfg.resolution = if n == 0 { 0 } else { n.clamp(360, 4320) };
                     }
                 }
                 "fps" => {
@@ -629,26 +658,32 @@ fn unquote_toml(s: &str) -> String {
             }
         }
         out
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        // TOML literal string: no escape processing.
+        s[1..s.len() - 1].to_string()
     } else {
         s.to_string()
     }
 }
 
 fn strip_inline_comment(s: &str) -> &str {
-    let mut in_quotes = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
-        if ch == '\\' && in_quotes {
+        if ch == '\\' && in_double {
             escaped = true;
             continue;
         }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == '#' && !in_quotes {
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
             return s[..idx].trim();
         }
     }
@@ -753,6 +788,82 @@ mod tests {
         assert!(!tmp_path.exists());
         let read_second = std::fs::read_to_string(&cfg_path).unwrap();
         assert_eq!(Config::from_toml(&read_second), second);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_strings_and_clamping_in_from_toml() {
+        let toml = r#"
+output_dir = 'D:\Clips\My #1 Folder' # trailing comment
+system_audio_device = 'Speakers\Literal'
+hotkey_mods = 65535
+hotkey_vk = 0
+monitor = 999
+resolution = 10
+"#;
+        let cfg = Config::from_toml(toml);
+        assert_eq!(cfg.output_dir, r"D:\Clips\My #1 Folder");
+        assert_eq!(cfg.system_audio_device, r"Speakers\Literal");
+        assert_eq!(cfg.hotkey_mods, MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+        assert_eq!(cfg.hotkey_vk, VK_F10);
+        assert_eq!(cfg.monitor, 31);
+        assert_eq!(cfg.resolution, 360);
+
+        let native = Config::from_toml("resolution = 0\n");
+        assert_eq!(native.resolution, 0);
+
+        let huge = Config::from_toml("resolution = 99999\nhotkey_vk = 999\n");
+        assert_eq!(huge.resolution, 4320);
+        assert_eq!(huge.hotkey_vk, VK_F10);
+    }
+
+    #[test]
+    fn estimate_ram_mb_clamps_extreme_bitrate() {
+        let max_cfg = Config {
+            bitrate_mbps: u32::MAX,
+            ..Config::default()
+        };
+        let clamped_max = Config {
+            bitrate_mbps: 100,
+            ..Config::default()
+        };
+        assert_eq!(max_cfg.estimate_ram_mb(), clamped_max.estimate_ram_mb());
+
+        let min_cfg = Config {
+            bitrate_mbps: 0,
+            ..Config::default()
+        };
+        let clamped_min = Config {
+            bitrate_mbps: 1,
+            ..Config::default()
+        };
+        assert_eq!(min_cfg.estimate_ram_mb(), clamped_min.estimate_ram_mb());
+    }
+
+    #[test]
+    fn load_or_default_distinguishes_not_found_from_io_error() {
+        let unique = format!(
+            "altf10_load_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file => returns (default, true) so initial file can be created.
+        let missing = dir.join("missing.toml");
+        let (cfg, should_create) = Config::load_or_default_from(&missing);
+        assert_eq!(cfg, Config::default());
+        assert!(should_create);
+
+        // Passing a directory path causes a non-NotFound I/O error => must return (default, false).
+        let (cfg_err, should_create_err) = Config::load_or_default_from(&dir);
+        assert_eq!(cfg_err, Config::default());
+        assert!(!should_create_err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

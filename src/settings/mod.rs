@@ -10,7 +10,7 @@ pub use trim_ui::open_trim_dialog;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -309,9 +309,22 @@ const BOLD_CTRL_IDS: &[i32] = &[
 ];
 
 static ACTIVE_SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_SETTINGS_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_SETTINGS_GEN: AtomicU64 = AtomicU64::new(1);
 static CLASSES_REGISTERED: OnceLock<()> = OnceLock::new();
 
+struct SettingsUpdateResultPayload {
+    generation: u64,
+    outcome: UpdateCheckResult,
+}
+
+struct SettingsUpdateDownloadPayload {
+    generation: u64,
+    outcome: Result<PathBuf, String>,
+}
+
 struct SettingsState {
+    generation: u64,
     owner: HWND,
     base_cfg: Config,
     live_status: String,
@@ -374,7 +387,8 @@ fn active_settings_hwnd() -> Option<HWND> {
     if unsafe { IsWindow(Some(hwnd)).as_bool() } {
         Some(hwnd)
     } else {
-        ACTIVE_SETTINGS_HWND.store(0, Ordering::Relaxed);
+        ACTIVE_SETTINGS_GEN.store(0, Ordering::Release);
+        ACTIVE_SETTINGS_HWND.store(0, Ordering::Release);
         None
     }
 }
@@ -610,7 +624,9 @@ pub fn open_or_focus(
         let lang = current.language;
         util::apply_window_theme(hwnd, current.theme);
 
+        let generation = NEXT_SETTINGS_GEN.fetch_add(1, Ordering::Relaxed);
         let mut state = Box::new(SettingsState {
+            generation,
             owner,
             hotkey_mods: current.hotkey_mods,
             hotkey_vk: current.hotkey_vk,
@@ -651,7 +667,8 @@ pub fn open_or_focus(
 
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        ACTIVE_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        ACTIVE_SETTINGS_HWND.store(hwnd.0 as isize, Ordering::Release);
+        ACTIVE_SETTINGS_GEN.store(generation, Ordering::Release);
 
         if let Some(st) = ptr.as_mut() {
             sync_audio_enabled(hwnd);
@@ -1878,21 +1895,30 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             WM_SETTINGS_UPDATE_RESULT => {
-                let res_ptr = lparam.0 as *mut UpdateCheckResult;
+                let res_ptr = lparam.0 as *mut SettingsUpdateResultPayload;
                 if !res_ptr.is_null() {
-                    let outcome = Box::from_raw(res_ptr);
-                    if let Some(st) = ptr.as_mut() {
-                        handle_settings_update_result(hwnd, st, *outcome);
+                    let payload = Box::from_raw(res_ptr);
+                    if let Some(st) = ptr.as_mut()
+                        && st.generation == payload.generation
+                    {
+                        handle_settings_update_result(hwnd, st, payload.outcome);
                     }
                 }
                 return LRESULT(0);
             }
             WM_SETTINGS_UPDATE_DOWNLOAD_DONE => {
-                let res_ptr = lparam.0 as *mut Result<PathBuf, String>;
+                let res_ptr = lparam.0 as *mut SettingsUpdateDownloadPayload;
                 if !res_ptr.is_null() {
-                    let outcome = Box::from_raw(res_ptr);
-                    if let Some(st) = ptr.as_mut() {
-                        handle_settings_update_download_done(hwnd, st, *outcome);
+                    let payload = Box::from_raw(res_ptr);
+                    let should_destroy = if let Some(st) = ptr.as_mut()
+                        && st.generation == payload.generation
+                    {
+                        handle_settings_update_download_done(hwnd, st, payload.outcome)
+                    } else {
+                        false
+                    };
+                    if should_destroy {
+                        let _ = DestroyWindow(hwnd);
                     }
                 }
                 return LRESULT(0);
@@ -1900,6 +1926,52 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+
+                // Handle modal folder picker without holding a live `&mut SettingsState` across
+                // `IFileOpenDialog::Show`'s nested message loop.
+                if id == IDC_BROWSE && code == BN_CLICKED {
+                    let lang = ptr.as_ref().map(|st| st.lang);
+                    if let Some(lang) = lang
+                        && let Some(picked) = browse_folder(hwnd, lang)
+                        && IsWindow(Some(hwnd)).as_bool()
+                    {
+                        let fresh_ptr =
+                            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+                        if !fresh_ptr.is_null() {
+                            set_text_id(hwnd, IDC_OUTPUT_DIR, &picked);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+
+                // Handle Save / Cancel so `DestroyWindow(hwnd)` runs outside any live
+                // `&mut SettingsState` borrow (since `WM_NCDESTROY` synchronously frees `state`).
+                if matches!(
+                    (id, code),
+                    (IDC_SAVE, BN_CLICKED)
+                        | (IDOK_CMD, BN_CLICKED)
+                        | (IDC_CANCEL, BN_CLICKED)
+                        | (IDCANCEL_CMD, BN_CLICKED)
+                ) {
+                    let should_destroy = if let Some(st) = ptr.as_mut() {
+                        if st.capturing_hotkey {
+                            false
+                        } else {
+                            if matches!(id, IDC_SAVE | IDOK_CMD) {
+                                let new_cfg = collect_config(hwnd, st);
+                                (st.on_apply)(new_cfg);
+                            }
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if should_destroy {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+
                 if let Some(st) = ptr.as_mut() {
                     match (id, code) {
                         (IDC_TAB_VIDEO, BN_CLICKED) => {
@@ -1936,12 +2008,6 @@ unsafe extern "system" fn settings_wnd_proc(
                                     ));
                                     let _ = SetWindowTextW(btn, PCWSTR(txt.as_ptr()));
                                 }
-                            }
-                            return LRESULT(0);
-                        }
-                        (IDC_BROWSE, BN_CLICKED) => {
-                            if let Some(picked) = browse_folder(hwnd, st.lang) {
-                                set_text_id(hwnd, IDC_OUTPUT_DIR, &picked);
                             }
                             return LRESULT(0);
                         }
@@ -2007,20 +2073,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             update_ram_estimate(hwnd, st);
                             return LRESULT(0);
                         }
-                        (IDC_SAVE, BN_CLICKED) | (IDOK_CMD, BN_CLICKED) => {
-                            if !st.capturing_hotkey {
-                                let new_cfg = collect_config(hwnd, st);
-                                (st.on_apply)(new_cfg);
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            return LRESULT(0);
-                        }
-                        (IDC_CANCEL, BN_CLICKED) | (IDCANCEL_CMD, BN_CLICKED) => {
-                            if !st.capturing_hotkey {
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            return LRESULT(0);
-                        }
                         _ => {}
                     }
                 }
@@ -2039,7 +2091,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
-                ACTIVE_SETTINGS_HWND.store(0, Ordering::Relaxed);
+                ACTIVE_SETTINGS_GEN.store(0, Ordering::Release);
+                ACTIVE_SETTINGS_HWND.store(0, Ordering::Release);
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ptr));
@@ -2113,14 +2166,21 @@ unsafe fn start_settings_update_check(hwnd: HWND, st: &mut SettingsState) {
     }
 
     let hwnd_raw = hwnd.0 as usize;
+    let generation = st.generation;
     let res = thread::Builder::new()
         .name("altf10-settings-update".to_string())
         .spawn(move || {
             let outcome = util::check_for_updates();
             let target = HWND(hwnd_raw as *mut c_void);
             unsafe {
-                if IsWindow(Some(target)).as_bool() {
-                    let raw = Box::into_raw(Box::new(outcome));
+                if ACTIVE_SETTINGS_GEN.load(Ordering::Acquire) == generation
+                    && ACTIVE_SETTINGS_HWND.load(Ordering::Acquire) == hwnd_raw as isize
+                    && IsWindow(Some(target)).as_bool()
+                {
+                    let raw = Box::into_raw(Box::new(SettingsUpdateResultPayload {
+                        generation,
+                        outcome,
+                    }));
                     if PostMessageW(
                         Some(target),
                         WM_SETTINGS_UPDATE_RESULT,
@@ -2261,14 +2321,21 @@ unsafe fn start_settings_update_download(hwnd: HWND, st: &mut SettingsState) {
     }
 
     let hwnd_raw = hwnd.0 as usize;
+    let generation = st.generation;
     let res = thread::Builder::new()
         .name("altf10-settings-dl".to_string())
         .spawn(move || {
             let outcome = util::download_update_binary();
             let target = HWND(hwnd_raw as *mut c_void);
             unsafe {
-                if IsWindow(Some(target)).as_bool() {
-                    let raw = Box::into_raw(Box::new(outcome));
+                if ACTIVE_SETTINGS_GEN.load(Ordering::Acquire) == generation
+                    && ACTIVE_SETTINGS_HWND.load(Ordering::Acquire) == hwnd_raw as isize
+                    && IsWindow(Some(target)).as_bool()
+                {
+                    let raw = Box::into_raw(Box::new(SettingsUpdateDownloadPayload {
+                        generation,
+                        outcome,
+                    }));
                     if PostMessageW(
                         Some(target),
                         WM_SETTINGS_UPDATE_DOWNLOAD_DONE,
@@ -2305,11 +2372,12 @@ unsafe fn start_settings_update_download(hwnd: HWND, st: &mut SettingsState) {
     }
 }
 
+/// Returns `true` when the Settings window should be destroyed after releasing the `&mut SettingsState` borrow.
 unsafe fn handle_settings_update_download_done(
     hwnd: HWND,
     st: &mut SettingsState,
     outcome: Result<PathBuf, String>,
-) {
+) -> bool {
     st.installing_update = false;
     let fr = st.lang == LanguagePref::Fr;
     unsafe {
@@ -2324,7 +2392,7 @@ unsafe fn handle_settings_update_download_done(
                         WPARAM(0),
                         LPARAM(0),
                     );
-                    let _ = DestroyWindow(hwnd);
+                    true
                 }
                 Err(err) => {
                     if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_INSTALL_UPDATE) {
@@ -2348,6 +2416,7 @@ unsafe fn handle_settings_update_download_done(
                         format!("Install failed: {err}")
                     };
                     set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+                    false
                 }
             },
             Err(err) => {
@@ -2372,6 +2441,7 @@ unsafe fn handle_settings_update_download_done(
                     format!("Download failed: {err}")
                 };
                 set_text_id(hwnd, IDC_UPDATE_STATUS, &msg);
+                false
             }
         }
     }

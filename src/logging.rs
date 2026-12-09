@@ -7,10 +7,16 @@ use std::sync::{Mutex, OnceLock};
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
+/// When rotation fails (e.g. `altf10.log.old` is open in an editor), keep appending to the active
+/// log and only retry rotation after this many further bytes, so we never truncate live history.
+const ROTATE_RETRY_BYTES: u64 = 64 * 1024;
+
 struct Logger {
     path: PathBuf,
     file: Option<File>,
     written: u64,
+    /// Byte count at which the next rotation attempt happens (normally `MAX_LOG_BYTES`).
+    rotate_at: u64,
 }
 
 impl Logger {
@@ -21,35 +27,24 @@ impl Logger {
             let _ = std::fs::create_dir_all(parent);
         }
         let existing_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let rotate = existing_len >= MAX_LOG_BYTES;
-        if rotate {
-            rotate_to_old(path);
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(!rotate)
-            .truncate(rotate)
-            .open(path)
-            .ok();
+        let rotated = existing_len >= MAX_LOG_BYTES && rotate_to_old(path);
+        let (file, written) = open_log(path, rotated, existing_len);
         Self {
             path: path.to_path_buf(),
             file,
-            written: if rotate { 0 } else { existing_len },
+            written,
+            rotate_at: next_rotate_at(written, rotated || existing_len < MAX_LOG_BYTES),
         }
     }
 
     fn write_formatted_line(&mut self, line: &str) {
-        if self.written + line.len() as u64 > MAX_LOG_BYTES {
+        if self.written + line.len() as u64 > self.rotate_at {
             self.file = None;
-            rotate_to_old(&self.path);
-            self.file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-                .ok();
-            self.written = 0;
+            let rotated = rotate_to_old(&self.path);
+            let (file, written) = open_log(&self.path, rotated, self.written);
+            self.file = file;
+            self.written = written;
+            self.rotate_at = next_rotate_at(written, rotated);
         }
         if let Some(f) = self.file.as_mut()
             && f.write_all(line.as_bytes()).is_ok()
@@ -60,10 +55,45 @@ impl Logger {
     }
 }
 
-fn rotate_to_old(path: &Path) {
+/// Moves the active log to `.log.old`. Returns `true` only when the active log no longer exists
+/// at `path` (so it is safe to start a fresh, empty file there).
+fn rotate_to_old(path: &Path) -> bool {
     let old_path = path.with_extension("log.old");
     let _ = std::fs::remove_file(&old_path);
-    let _ = std::fs::rename(path, &old_path);
+    match std::fs::rename(path, &old_path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Opens the active log. After a successful rotation the file is created fresh; otherwise it is
+/// opened in append mode so existing content is never truncated.
+fn open_log(path: &Path, rotated: bool, previous_len: u64) -> (Option<File>, u64) {
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if rotated {
+        opts.write(true).truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let file = opts.open(path).ok();
+    let written = if rotated {
+        0
+    } else {
+        file.as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(previous_len)
+    };
+    (file, written)
+}
+
+fn next_rotate_at(written: u64, rotation_ok: bool) -> u64 {
+    if rotation_ok {
+        MAX_LOG_BYTES
+    } else {
+        written.max(MAX_LOG_BYTES) + ROTATE_RETRY_BYTES
+    }
 }
 
 #[cfg(windows)]
@@ -152,6 +182,40 @@ mod tests {
         assert_eq!(std::fs::metadata(&old_path).unwrap().len(), big_line.len() as u64);
         assert_eq!(std::fs::read_to_string(&log_path).unwrap(), trigger_line);
         assert_eq!(logger.written, trigger_line.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_does_not_truncate_active_log() {
+        let unique = format!(
+            "altf10_log_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("altf10.log");
+        let old_path = dir.join("altf10.log.old");
+
+        // Block rotation by putting a non-empty directory at altf10.log.old.
+        std::fs::create_dir_all(&old_path).unwrap();
+        std::fs::write(old_path.join("lock"), b"held").unwrap();
+
+        let oversized = vec![b'X'; MAX_LOG_BYTES as usize];
+        std::fs::write(&log_path, &oversized).unwrap();
+
+        let mut logger = Logger::open(&log_path);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), MAX_LOG_BYTES);
+        assert_eq!(logger.written, MAX_LOG_BYTES);
+
+        let extra = "[00:00:00] still here\n";
+        logger.write_formatted_line(extra);
+        let after_len = std::fs::metadata(&log_path).unwrap().len();
+        assert_eq!(after_len, MAX_LOG_BYTES + extra.len() as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

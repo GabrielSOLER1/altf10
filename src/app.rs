@@ -90,6 +90,14 @@ enum SaveResult {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+enum BalloonAction {
+    None,
+    RevealClip(PathBuf),
+    OpenReleasePage,
+    OpenSettings,
+}
+
 struct OwnedMenu(HMENU);
 
 impl Drop for OwnedMenu {
@@ -126,6 +134,10 @@ struct AppState {
     last_icon_state: TrayIconState,
     last_tooltip: String,
     last_saved_path: Option<PathBuf>,
+    last_balloon_action: BalloonAction,
+    /// `cfg.mic_muted` captured when the Settings window was opened, so a tray mute toggle while
+    /// Settings is open is preserved if Settings did not explicitly change `mic_muted`.
+    settings_opened_mic_muted: Option<bool>,
 }
 
 impl AppState {
@@ -207,7 +219,7 @@ pub fn run(first_run: bool) {
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
         let (cfg, loaded_default) = Config::load_or_default();
-        if (first_run || loaded_default)
+        if loaded_default
             && let Err(e) = cfg.save()
         {
             crate::log_info!("Failed to write initial config.toml: {e}");
@@ -261,6 +273,8 @@ pub fn run(first_run: bool) {
             last_icon_state: TrayIconState::Active,
             last_tooltip: String::new(),
             last_saved_path: None,
+            last_balloon_action: BalloonAction::None,
+            settings_opened_mic_muted: None,
         });
 
         add_tray_icon(&mut state);
@@ -272,21 +286,23 @@ pub fn run(first_run: bool) {
             let dur = util::format_duration_short(state.cfg.replay_seconds);
             if state.is_fr() {
                 show_balloon(
-                    hwnd,
+                    &mut state,
                     "altf10 est actif",
                     &format!(
                         "Appuyez sur {hk} pour enregistrer les dernières {dur}. Clic droit sur l'icône pour les Paramètres."
                     ),
                     NIIF_INFO,
+                    BalloonAction::OpenSettings,
                 );
             } else {
                 show_balloon(
-                    hwnd,
+                    &mut state,
                     "altf10 is running",
                     &format!(
                         "Press {hk} anytime to save the last {dur}. Right-click the tray icon for Settings."
                     ),
                     NIIF_INFO,
+                    BalloonAction::OpenSettings,
                 );
             }
         }
@@ -388,11 +404,18 @@ unsafe extern "system" fn tray_wnd_proc(
                     match event {
                         WM_RBUTTONUP => show_context_menu(st),
                         WM_LBUTTONDBLCLK => open_settings(st),
-                        NIN_BALLOONUSERCLICK => {
-                            if let Some(path) = st.last_saved_path.clone() {
+                        NIN_BALLOONUSERCLICK => match st.last_balloon_action.clone() {
+                            BalloonAction::None => {}
+                            BalloonAction::RevealClip(path) => {
                                 util::reveal_file_in_explorer(&path);
                             }
-                        }
+                            BalloonAction::OpenReleasePage => {
+                                util::open_url(util::RELEASE_PAGE_URL);
+                            }
+                            BalloonAction::OpenSettings => {
+                                open_settings(st);
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -416,6 +439,10 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
+                if id == IDM_QUIT {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
                 if let Some(st) = ptr.as_mut() {
                     match id {
                         IDM_SAVE => trigger_save(st),
@@ -446,9 +473,6 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                         IDM_SETTINGS => open_settings(st),
                         IDM_CHECK_UPDATES => trigger_update_check(st),
-                        IDM_QUIT => {
-                            let _ = DestroyWindow(hwnd);
-                        }
                         _ => {}
                     }
                 }
@@ -514,8 +538,25 @@ unsafe extern "system" fn tray_wnd_proc(
                 let res_ptr = lparam.0 as *mut UpdateCheckResult;
                 if !res_ptr.is_null() {
                     let result = Box::from_raw(res_ptr);
-                    if let Some(st) = ptr.as_mut() {
-                        handle_update_result(st, *result);
+                    // Handle modal prompt without holding a live `&mut AppState` across `MessageBoxW`.
+                    let modal_prompt = if let Some(st) = ptr.as_mut() {
+                        handle_update_result(st, *result)
+                    } else {
+                        None
+                    };
+                    if let Some((title, prompt)) = modal_prompt {
+                        let choice = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(prompt.as_ptr()),
+                            PCWSTR(title.as_ptr()),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        );
+                        if choice == IDYES && IsWindow(Some(hwnd)).as_bool() {
+                            let fresh_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+                            if let Some(st) = fresh_ptr.as_mut() {
+                                start_tray_update_download(st);
+                            }
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -524,8 +565,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 let res_ptr = lparam.0 as *mut Result<PathBuf, String>;
                 if !res_ptr.is_null() {
                     let outcome = Box::from_raw(res_ptr);
-                    if let Some(st) = ptr.as_mut() {
-                        handle_update_download_done(st, *outcome);
+                    let should_destroy = if let Some(st) = ptr.as_mut() {
+                        handle_update_download_done(st, *outcome)
+                    } else {
+                        false
+                    };
+                    if should_destroy {
+                        let _ = DestroyWindow(hwnd);
                     }
                 }
                 return LRESULT(0);
@@ -674,14 +720,16 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 }
 
 unsafe fn show_balloon(
-    hwnd: HWND,
+    st: &mut AppState,
     title: &str,
     body: &str,
     flags: NOTIFY_ICON_INFOTIP_FLAGS,
+    action: BalloonAction,
 ) {
+    st.last_balloon_action = action;
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
+        hWnd: st.hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_INFO,
         dwInfoFlags: flags,
@@ -715,21 +763,23 @@ unsafe fn register_hotkey(st: &mut AppState, notify_on_failure: bool) {
                 if notify_on_failure && st.cfg.show_notification {
                     if st.is_fr() {
                         show_balloon(
-                            st.hwnd,
+                            st,
                             "Raccourci indisponible",
                             &format!(
                                 "Impossible d'enregistrer {hk} (utilisé par une autre application). Modifiez-le dans les Paramètres."
                             ),
                             NIIF_ERROR,
+                            BalloonAction::OpenSettings,
                         );
                     } else {
                         show_balloon(
-                            st.hwnd,
+                            st,
                             "Hotkey unavailable",
                             &format!(
                                 "Could not register {hk} (another app may use it). Change it in Settings."
                             ),
                             NIIF_ERROR,
+                            BalloonAction::OpenSettings,
                         );
                     }
                 }
@@ -774,45 +824,50 @@ unsafe fn toggle_mic_mute(st: &mut AppState) {
     }
 }
 
-unsafe fn copy_last_clip(st: &AppState) {
-    let Some(ref path) = st.last_saved_path else {
+unsafe fn copy_last_clip(st: &mut AppState) {
+    let Some(path) = st.last_saved_path.clone() else {
         return;
     };
-    let ok = util::copy_file_to_clipboard(path);
+    let ok = util::copy_file_to_clipboard(&path, Some(st.hwnd));
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("clip.mp4");
+        .unwrap_or("clip.mp4")
+        .to_string();
     unsafe {
         if ok {
             if st.is_fr() {
                 show_balloon(
-                    st.hwnd,
+                    st,
                     "Clip copié",
                     &format!("{fname} prêt à coller (Ctrl+V)"),
                     NIIF_INFO | NIIF_NOSOUND,
+                    BalloonAction::None,
                 );
             } else {
                 show_balloon(
-                    st.hwnd,
+                    st,
                     "Clip copied",
                     &format!("{fname} ready to paste (Ctrl+V)"),
                     NIIF_INFO | NIIF_NOSOUND,
+                    BalloonAction::None,
                 );
             }
         } else if st.is_fr() {
             show_balloon(
-                st.hwnd,
+                st,
                 "Échec de la copie",
                 "Impossible de copier le fichier dans le presse-papiers.",
                 NIIF_ERROR,
+                BalloonAction::None,
             );
         } else {
             show_balloon(
-                st.hwnd,
+                st,
                 "Copy failed",
                 "Could not copy clip file to the Windows clipboard.",
                 NIIF_ERROR,
+                BalloonAction::None,
             );
         }
     }
@@ -853,7 +908,12 @@ unsafe fn trigger_update_check(st: &mut AppState) {
     }
 }
 
-unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
+/// Returns `Some((title, prompt))` when a modal confirmation dialog should be shown after
+/// releasing the `&mut AppState` borrow in `tray_wnd_proc`.
+unsafe fn handle_update_result(
+    st: &mut AppState,
+    result: UpdateCheckResult,
+) -> Option<(Vec<u16>, Vec<u16>)> {
     st.checking_updates = false;
     unsafe {
         match result {
@@ -861,19 +921,22 @@ unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
                 crate::log_info!("Update check: up to date ({current_sha})");
                 if st.is_fr() {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "altf10 est à jour",
                         &format!("Vous utilisez déjà la dernière version ({current_sha})."),
                         NIIF_INFO | NIIF_NOSOUND,
+                        BalloonAction::None,
                     );
                 } else {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "altf10 is up to date",
                         &format!("You are already running the latest build ({current_sha})."),
                         NIIF_INFO | NIIF_NOSOUND,
+                        BalloonAction::None,
                     );
                 }
+                None
             }
             UpdateCheckResult::UpdateAvailable { latest_sha, url } => {
                 crate::log_info!("Update check: newer build {latest_sha} available at {url}");
@@ -896,33 +959,28 @@ unsafe fn handle_update_result(st: &mut AppState, result: UpdateCheckResult) {
                          (altf10 will restart automatically after installation.)"
                     ))
                 };
-                let choice = MessageBoxW(
-                    Some(st.hwnd),
-                    PCWSTR(prompt.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    MB_YESNO | MB_ICONINFORMATION,
-                );
-                if choice == IDYES {
-                    start_tray_update_download(st);
-                }
+                Some((title, prompt))
             }
             UpdateCheckResult::Error(err) => {
                 crate::log_info!("Update check failed: {err}");
                 if st.is_fr() {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "Vérification impossible",
                         &format!("Impossible de vérifier les mises à jour : {err}"),
                         NIIF_ERROR,
+                        BalloonAction::OpenReleasePage,
                     );
                 } else {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "Update check failed",
                         &format!("Could not check for updates: {err}"),
                         NIIF_ERROR,
+                        BalloonAction::OpenReleasePage,
                     );
                 }
+                None
             }
         }
     }
@@ -936,17 +994,19 @@ unsafe fn start_tray_update_download(st: &mut AppState) {
     unsafe {
         if st.is_fr() {
             show_balloon(
-                st.hwnd,
+                st,
                 "Téléchargement en cours",
                 "Téléchargement de la nouvelle version d'altf10...",
                 NIIF_INFO | NIIF_NOSOUND,
+                BalloonAction::None,
             );
         } else {
             show_balloon(
-                st.hwnd,
+                st,
                 "Downloading update",
                 "Downloading the latest altf10 build...",
                 NIIF_INFO | NIIF_NOSOUND,
+                BalloonAction::None,
             );
         }
     }
@@ -978,7 +1038,8 @@ unsafe fn start_tray_update_download(st: &mut AppState) {
     }
 }
 
-unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf, String>) {
+/// Returns `true` when the tray window should be destroyed after releasing the `&mut AppState` borrow.
+unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf, String>) -> bool {
     st.downloading_update = false;
     let fr = st.is_fr();
     unsafe {
@@ -986,7 +1047,7 @@ unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf
             Ok(new_exe) => match util::launch_self_update_script(&new_exe) {
                 Ok(()) => {
                     crate::log_info!("Self-update script launched; closing altf10 for swap");
-                    let _ = DestroyWindow(st.hwnd);
+                    true
                 }
                 Err(err) => {
                     crate::log_info!("Failed to launch self-update script: {err}");
@@ -995,7 +1056,8 @@ unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf
                     } else {
                         "Update failed"
                     };
-                    show_balloon(st.hwnd, title, &err, NIIF_ERROR);
+                    show_balloon(st, title, &err, NIIF_ERROR, BalloonAction::OpenReleasePage);
+                    false
                 }
             },
             Err(err) => {
@@ -1005,7 +1067,8 @@ unsafe fn handle_update_download_done(st: &mut AppState, outcome: Result<PathBuf
                 } else {
                     "Download failed"
                 };
-                show_balloon(st.hwnd, title, &err, NIIF_ERROR);
+                show_balloon(st, title, &err, NIIF_ERROR, BalloonAction::OpenReleasePage);
+                false
             }
         }
     }
@@ -1279,7 +1342,10 @@ fn live_status_text(st: &AppState) -> String {
     }
 }
 
-unsafe fn open_settings(st: &AppState) {
+unsafe fn open_settings(st: &mut AppState) {
+    if !settings::is_open() {
+        st.settings_opened_mic_muted = Some(st.cfg.mic_muted);
+    }
     let hwnd_raw = st.hwnd.0 as usize;
     let current = st.cfg.clone();
     let live_status = live_status_text(st);
@@ -1442,32 +1508,36 @@ unsafe fn trigger_save(st: &mut AppState) {
             if st.games_only_paused {
                 if fr {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "Pause auto (mode Jeux)",
                         "Le replay buffer est en pause sur le bureau et reprend automatiquement en jeu plein écran.",
                         NIIF_INFO | NIIF_NOSOUND,
+                        BalloonAction::None,
                     );
                 } else {
                     show_balloon(
-                        st.hwnd,
+                        st,
                         "Auto-paused (Games Only)",
                         "Replay buffer is paused on desktop and resumes automatically in fullscreen games.",
                         NIIF_INFO | NIIF_NOSOUND,
+                        BalloonAction::None,
                     );
                 }
             } else if fr {
                 show_balloon(
-                    st.hwnd,
+                    st,
                     "Replay buffer en pause",
                     "Le replay buffer est en pause — reprenez-le depuis l'icône système pour enregistrer.",
                     NIIF_INFO | NIIF_NOSOUND,
+                    BalloonAction::None,
                 );
             } else {
                 show_balloon(
-                    st.hwnd,
+                    st,
                     "Replay buffer paused",
                     "Replay buffer is paused — resume from the tray icon to save clips.",
                     NIIF_INFO | NIIF_NOSOUND,
+                    BalloonAction::None,
                 );
             }
         }
@@ -1502,6 +1572,7 @@ unsafe fn trigger_save(st: &mut AppState) {
                         (Some(first), Some(last)) if last.pts > first.pts => {
                             ((last.pts - first.pts) / SECOND).max(1) as u32
                         }
+                        (Some(_), Some(_)) => 1,
                         _ => 0,
                     };
                     match crate::mux::write_clip_mp4(&clip, &path) {
@@ -1577,7 +1648,7 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
             };
 
             let copied = if st.cfg.copy_to_clipboard {
-                util::copy_file_to_clipboard(&path)
+                util::copy_file_to_clipboard(&path, Some(st.hwnd))
             } else {
                 false
             };
@@ -1593,7 +1664,7 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
                     free / (1024 * 1024)
                 );
             }
-            st.last_saved_path = Some(path);
+            st.last_saved_path = Some(path.clone());
 
             if st.cfg.play_sound {
                 util::play_save_chime();
@@ -1628,7 +1699,7 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
 
                 let title = if fr { "Clip enregistré" } else { "Clip saved" };
                 unsafe {
-                    show_balloon(st.hwnd, title, &body, flags);
+                    show_balloon(st, title, &body, flags, BalloonAction::RevealClip(path));
                 }
             }
             // Keep emerald flash briefly so the user gets visual feedback on the tray icon.
@@ -1643,17 +1714,19 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
                 unsafe {
                     if fr {
                         show_balloon(
-                            st.hwnd,
+                            st,
                             "Rien à enregistrer",
                             "Le replay buffer est encore en cours d'initialisation.",
                             NIIF_INFO,
+                            BalloonAction::None,
                         );
                     } else {
                         show_balloon(
-                            st.hwnd,
+                            st,
                             "Nothing to save yet",
                             "Replay buffer is still warming up.",
                             NIIF_INFO,
+                            BalloonAction::None,
                         );
                     }
                 }
@@ -1672,7 +1745,7 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
                     "Failed to save clip"
                 };
                 unsafe {
-                    show_balloon(st.hwnd, title, &err, NIIF_ERROR);
+                    show_balloon(st, title, &err, NIIF_ERROR, BalloonAction::None);
                 }
             }
             unsafe {
@@ -1682,7 +1755,15 @@ unsafe fn handle_save_done(st: &mut AppState, result: SaveResult) {
     }
 }
 
-unsafe fn apply_new_config(st: &mut AppState, new_cfg: Config) {
+unsafe fn apply_new_config(st: &mut AppState, mut new_cfg: Config) {
+    if let Some(opened_muted) = st.settings_opened_mic_muted.take()
+        && new_cfg.mic_muted == opened_muted
+        && st.cfg.mic_muted != opened_muted
+    {
+        // Preserve live tray mic mute toggle made while Settings was open.
+        new_cfg.mic_muted = st.cfg.mic_muted;
+    }
+
     let old_cfg = st.cfg.clone();
     if let Err(e) = new_cfg.save() {
         crate::log_info!("Failed to save config.toml: {e}");

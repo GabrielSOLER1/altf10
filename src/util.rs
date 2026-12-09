@@ -23,10 +23,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -223,18 +223,24 @@ pub fn free_disk_space_bytes(dir: &Path) -> Option<u64> {
     Some(free_avail)
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) so shell tools
+/// such as `explorer.exe /select,...`, clipboard `CF_HDROP`, and batch scripts accept the path.
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// Copy a file path to the Windows clipboard as `CF_HDROP` so the user can press `Ctrl+V`
 /// directly into Discord, File Explorer, Slack, etc.
-pub fn copy_file_to_clipboard(path: &Path) -> bool {
+pub fn copy_file_to_clipboard(path: &Path, owner: Option<HWND>) -> bool {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw_str = abs.to_string_lossy();
-    let clean_str = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(stripped) = raw_str.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        raw_str.into_owned()
-    };
+    let clean_str = strip_verbatim_prefix(&abs);
 
     // Double-null-terminated UTF-16 string list required by `DROPFILES`.
     let wide_list: Vec<u16> = clean_str
@@ -270,7 +276,19 @@ pub fn copy_file_to_clipboard(path: &Path) -> bool {
         );
         let _ = GlobalUnlock(hglobal);
 
-        if OpenClipboard(None).is_err() {
+        // Retry briefly when another process momentarily holds the clipboard open.
+        const OPEN_RETRIES: usize = 5;
+        let mut opened = false;
+        for attempt in 0..OPEN_RETRIES {
+            if OpenClipboard(owner).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < OPEN_RETRIES {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !opened {
             let _ = GlobalFree(Some(hglobal));
             return false;
         }
@@ -789,10 +807,52 @@ pub fn build_clip_path(output_dir: &str, sort_by_game_folder: bool) -> PathBuf {
     first
 }
 
-/// Check GitHub Releases (`latest` tag) over native WinHTTP (zero external crates).
-/// Safe to invoke from a background thread; enforces 5-second timeouts and a 64 KiB read cap.
-pub fn check_for_updates() -> UpdateCheckResult {
-    const MAX_BODY_BYTES: usize = 64 * 1024;
+const RELEASE_API_URL: &str = "https://api.github.com/repos/gabbackx/altf10/releases/tags/latest";
+
+/// Parse an `https://host/path` URL into `(host, path_with_leading_slash)`.
+fn parse_https_url(url: &str) -> Result<(&str, String), String> {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Only HTTPS URLs are permitted".to_string())?;
+    let (host, rel_path) = match without_scheme.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (without_scheme, "/".to_string()),
+    };
+    if host.is_empty() || host.contains(['\\', '@', ' ', '\r', '\n']) {
+        return Err("Malformed HTTPS host".to_string());
+    }
+    Ok((host, rel_path))
+}
+
+/// Apply `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP` to a WinHTTP request handle
+/// so HTTPS redirects (e.g. GitHub -> `objects.githubusercontent.com`) are followed without ever
+/// allowing a downgrade to plaintext HTTP.
+unsafe fn disallow_https_to_http_redirects(req: *mut c_void) {
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    unsafe {
+        let policy_bytes = std::slice::from_raw_parts(
+            &redirect_policy as *const u32 as *const u8,
+            std::mem::size_of::<u32>(),
+        );
+        let _ = WinHttpSetOption(
+            Some(req),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(policy_bytes),
+        );
+    }
+}
+
+/// Fetch a small HTTPS resource over native WinHTTP with a strict byte cap and
+/// `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`.
+fn winhttp_get_bytes(
+    url: &str,
+    accept_header: Option<&str>,
+    max_bytes: usize,
+    timeout_ms: i32,
+) -> Result<Vec<u8>, String> {
+    let (host, rel_path) = parse_https_url(url)?;
+    let host_w = wide(host);
+    let path_w = wide(&rel_path);
 
     unsafe {
         let session = OwnedWinHttp(WinHttpOpen(
@@ -803,45 +863,39 @@ pub fn check_for_updates() -> UpdateCheckResult {
             0,
         ));
         if session.0.is_null() {
-            return UpdateCheckResult::Error("WinHttpOpen failed".to_string());
+            return Err("WinHttpOpen failed".to_string());
         }
 
-        let _ = WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000);
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
-        let conn = OwnedWinHttp(WinHttpConnect(session.0, w!("api.github.com"), 443, 0));
+        let conn = OwnedWinHttp(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0));
         if conn.0.is_null() {
-            return UpdateCheckResult::Error("WinHttpConnect failed".to_string());
+            return Err("WinHttpConnect failed".to_string());
         }
 
         let req = OwnedWinHttp(WinHttpOpenRequest(
             conn.0,
             w!("GET"),
-            w!("/repos/gabbackx/altf10/releases/tags/latest"),
+            PCWSTR(path_w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         ));
         if req.0.is_null() {
-            return UpdateCheckResult::Error("WinHttpOpenRequest failed".to_string());
+            return Err("WinHttpOpenRequest failed".to_string());
         }
 
-        let headers = wide("Accept: application/vnd.github+json\r\n");
-        if WinHttpSendRequest(
-            req.0,
-            Some(&headers[..headers.len() - 1]),
-            None,
-            0,
-            0,
-            0,
-        )
-        .is_err()
-        {
-            return UpdateCheckResult::Error("Network request failed".to_string());
+        disallow_https_to_http_redirects(req.0);
+
+        let headers_w = accept_header.map(wide);
+        let headers_slice = headers_w.as_ref().map(|h| &h[..h.len() - 1]);
+        if WinHttpSendRequest(req.0, headers_slice, None, 0, 0, 0).is_err() {
+            return Err("Network request failed".to_string());
         }
 
         if WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
-            return UpdateCheckResult::Error("No response from GitHub".to_string());
+            return Err("No response from GitHub".to_string());
         }
 
         let mut status_code = 0u32;
@@ -854,21 +908,23 @@ pub fn check_for_updates() -> UpdateCheckResult {
             &mut status_len,
             std::ptr::null_mut(),
         )
-        .is_ok()
-            && status_code != 200
+        .is_err()
         {
-            return UpdateCheckResult::Error(format!("GitHub HTTP {status_code}"));
+            return Err("Failed to query HTTP status".to_string());
+        }
+        if status_code != 200 {
+            return Err(format!("GitHub HTTP {status_code}"));
         }
 
-        let mut body = Vec::with_capacity(8192);
+        let mut body = Vec::with_capacity(max_bytes.min(8192));
         let mut chunk = [0u8; 4096];
-        while body.len() < MAX_BODY_BYTES {
+        while body.len() < max_bytes {
             let mut read = 0u32;
-            let to_read = (MAX_BODY_BYTES - body.len()).min(chunk.len()) as u32;
+            let to_read = (max_bytes - body.len()).min(chunk.len()) as u32;
             if WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, to_read, &mut read)
                 .is_err()
             {
-                return UpdateCheckResult::Error("Failed to read response".to_string());
+                return Err("Failed to read response".to_string());
             }
             if read == 0 {
                 break;
@@ -876,22 +932,40 @@ pub fn check_for_updates() -> UpdateCheckResult {
             body.extend_from_slice(&chunk[..read as usize]);
         }
 
-        let text = String::from_utf8_lossy(&body);
-        let Some(latest_sha) = extract_release_commit_sha(&text) else {
-            return UpdateCheckResult::Error("Release commit hash not found".to_string());
-        };
-        let url = extract_json_string(&text, "html_url")
-            .filter(|u| u.starts_with("https://"))
-            .unwrap_or_else(|| RELEASE_PAGE_URL.to_string());
+        Ok(body)
+    }
+}
 
-        if BUILD_GIT_SHA.eq_ignore_ascii_case("dev")
-            || !latest_sha.eq_ignore_ascii_case(BUILD_GIT_SHA)
-        {
-            UpdateCheckResult::UpdateAvailable { latest_sha, url }
-        } else {
-            UpdateCheckResult::UpToDate {
-                current_sha: BUILD_GIT_SHA.to_string(),
-            }
+/// Check GitHub Releases (`latest` tag) over native WinHTTP (zero external crates).
+/// Safe to invoke from a background thread; enforces 5-second timeouts and a 64 KiB read cap.
+pub fn check_for_updates() -> UpdateCheckResult {
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+
+    let body = match winhttp_get_bytes(
+        RELEASE_API_URL,
+        Some("Accept: application/vnd.github+json\r\n"),
+        MAX_BODY_BYTES,
+        5_000,
+    ) {
+        Ok(b) => b,
+        Err(e) => return UpdateCheckResult::Error(e),
+    };
+
+    let text = String::from_utf8_lossy(&body);
+    let Some(latest_sha) = extract_release_commit_sha(&text) else {
+        return UpdateCheckResult::Error("Release commit hash not found".to_string());
+    };
+    let url = extract_json_string(&text, "html_url")
+        .filter(|u| u.starts_with("https://"))
+        .unwrap_or_else(|| RELEASE_PAGE_URL.to_string());
+
+    if BUILD_GIT_SHA.eq_ignore_ascii_case("dev")
+        || !latest_sha.eq_ignore_ascii_case(BUILD_GIT_SHA)
+    {
+        UpdateCheckResult::UpdateAvailable { latest_sha, url }
+    } else {
+        UpdateCheckResult::UpToDate {
+            current_sha: BUILD_GIT_SHA.to_string(),
         }
     }
 }
@@ -924,64 +998,640 @@ fn extract_release_commit_sha(json: &str) -> Option<String> {
     None
 }
 
-/// Minimal, zero-dependency JSON string field extractor for top-level GitHub API strings.
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = json[search_from..].find(&needle) {
-        let after_key = search_from + rel + needle.len();
-        let rest = json[after_key..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let val_rest = after_colon.trim_start();
-            if let Some(after_quote) = val_rest.strip_prefix('"') {
-                let mut out = String::new();
-                let mut chars = after_quote.chars();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => return Some(out),
-                        '\\' => match chars.next() {
-                            Some('"') => out.push('"'),
-                            Some('\\') => out.push('\\'),
-                            Some('/') => out.push('/'),
-                            Some('n') => out.push('\n'),
-                            Some('r') => out.push('\r'),
-                            Some('t') => out.push('\t'),
-                            Some(other) => out.push(other),
-                            None => break,
-                        },
-                        other => out.push(other),
+/// Minimal, zero-dependency RFC 8259 JSON scanner for GitHub Release payloads.
+struct JsonScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.src.get(self.pos..self.pos + 4)?;
+        let val = u16::from_str_radix(slice, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    /// Parse a JSON string literal starting at the opening `"`.
+    /// Properly decodes standard escapes and `\uXXXX` (including UTF-16 surrogate pairs).
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                // High surrogate: consume paired low surrogate `\uDC00..=\uDFFF` if present.
+                                if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                    let saved = self.pos;
+                                    self.pos += 2;
+                                    if let Some(u2) = self.parse_hex4()
+                                        && (0xDC00..=0xDFFF).contains(&u2)
+                                    {
+                                        let cp = 0x10000
+                                            + (((u1 as u32 - 0xD800) << 10)
+                                                | (u2 as u32 - 0xDC00));
+                                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                    } else {
+                                        self.pos = saved;
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                out.push('\u{FFFD}');
+                            } else {
+                                out.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return None,
+                    }
+                    chunk_start = self.pos;
+                }
+                b if b < 0x20 => return None,
+                _ => self.pos += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    return true;
+                }
+                b'\\' => {
+                    self.pos += 2;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn skip_value(&mut self, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => self.skip_string(),
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return true;
+                }
+                loop {
+                    self.skip_ws();
+                    if !self.skip_string() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return false;
+                    }
+                    self.pos += 1;
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        _ => return false,
                     }
                 }
             }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return true;
+                }
+                loop {
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b't') if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") => {
+                self.pos += 4;
+                true
+            }
+            Some(b'f') if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") => {
+                self.pos += 5;
+                true
+            }
+            Some(b'n') if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") => {
+                self.pos += 4;
+                true
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                true
+            }
+            _ => false,
         }
-        search_from = after_key;
     }
-    None
 }
 
-/// Download the latest `altf10.exe` release asset via native WinHTTP (following GitHub's 302
-/// redirect to `objects.githubusercontent.com`) into `<exe_dir>\altf10.exe.new`.
-/// Verifies HTTP 200, size > 100 KiB, and PE `MZ` header before returning the staging path.
+/// Extract a top-level JSON string field by exact object key (never matching substrings inside
+/// string values like `"body"` or nested objects like `"author"`).
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let mut sc = JsonScanner::new(json);
+    sc.skip_ws();
+    if sc.peek() != Some(b'{') {
+        return None;
+    }
+    sc.pos += 1;
+    sc.skip_ws();
+    if sc.peek() == Some(b'}') {
+        return None;
+    }
+    loop {
+        sc.skip_ws();
+        let field = sc.parse_string()?;
+        sc.skip_ws();
+        if sc.peek() != Some(b':') {
+            return None;
+        }
+        sc.pos += 1;
+        sc.skip_ws();
+        if field == key {
+            if sc.peek() == Some(b'"') {
+                return sc.parse_string();
+            }
+            if !sc.skip_value(0) {
+                return None;
+            }
+        } else if !sc.skip_value(0) {
+            return None;
+        }
+        sc.skip_ws();
+        match sc.peek() {
+            Some(b',') => sc.pos += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// Inspect the top-level `"assets"` array of a GitHub Release JSON payload for an
+/// `altf10.exe.sha256` (preferred) or `sha256sums.txt` (fallback) HTTPS download URL.
+fn extract_release_checksum_asset_url(json: &str) -> Option<(String, String)> {
+    let mut sc = JsonScanner::new(json);
+    sc.skip_ws();
+    if sc.peek() != Some(b'{') {
+        return None;
+    }
+    sc.pos += 1;
+    sc.skip_ws();
+    if sc.peek() == Some(b'}') {
+        return None;
+    }
+    loop {
+        sc.skip_ws();
+        let field = sc.parse_string()?;
+        sc.skip_ws();
+        if sc.peek() != Some(b':') {
+            return None;
+        }
+        sc.pos += 1;
+        sc.skip_ws();
+        if field == "assets" && sc.peek() == Some(b'[') {
+            sc.pos += 1;
+            sc.skip_ws();
+            if sc.peek() == Some(b']') {
+                return None;
+            }
+            let mut fallback: Option<(String, String)> = None;
+            loop {
+                sc.skip_ws();
+                if sc.peek() == Some(b'{') {
+                    let mut name: Option<String> = None;
+                    let mut dl_url: Option<String> = None;
+                    sc.pos += 1;
+                    sc.skip_ws();
+                    if sc.peek() != Some(b'}') {
+                        loop {
+                            sc.skip_ws();
+                            let k = sc.parse_string()?;
+                            sc.skip_ws();
+                            if sc.peek() != Some(b':') {
+                                return None;
+                            }
+                            sc.pos += 1;
+                            sc.skip_ws();
+                            if k == "name" && sc.peek() == Some(b'"') {
+                                name = sc.parse_string();
+                            } else if k == "browser_download_url" && sc.peek() == Some(b'"') {
+                                dl_url = sc.parse_string();
+                            } else if !sc.skip_value(0) {
+                                return None;
+                            }
+                            sc.skip_ws();
+                            match sc.peek() {
+                                Some(b',') => sc.pos += 1,
+                                Some(b'}') => {
+                                    sc.pos += 1;
+                                    break;
+                                }
+                                _ => return None,
+                            }
+                        }
+                    } else {
+                        sc.pos += 1;
+                    }
+                    if let (Some(n), Some(u)) = (name, dl_url)
+                        && u.starts_with("https://")
+                    {
+                        if n.eq_ignore_ascii_case("altf10.exe.sha256") {
+                            return Some((n, u));
+                        }
+                        if n.eq_ignore_ascii_case("sha256sums.txt") && fallback.is_none() {
+                            fallback = Some((n, u));
+                        }
+                    }
+                } else if !sc.skip_value(0) {
+                    return None;
+                }
+                sc.skip_ws();
+                match sc.peek() {
+                    Some(b',') => sc.pos += 1,
+                    Some(b']') => return fallback,
+                    _ => return fallback,
+                }
+            }
+        } else if !sc.skip_value(0) {
+            return None;
+        }
+        sc.skip_ws();
+        match sc.peek() {
+            Some(b',') => sc.pos += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse an expected 64-char lowercase SHA-256 hex digest for `altf10.exe` from either a single
+/// checksum file (`altf10.exe.sha256`) or a multi-entry `sha256sums.txt` manifest.
+fn parse_expected_sha256(text: &str, asset_name: &str) -> Option<String> {
+    let single_target = asset_name.eq_ignore_ascii_case("altf10.exe.sha256");
+    let mut bare_hash: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{FEFF}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        // BSD format: `SHA256 (altf10.exe) = <hex>`
+        if let Some(rest) = line
+            .strip_prefix("SHA256")
+            .or_else(|| line.strip_prefix("sha256"))
+            && let Some((lhs, rhs)) = rest.split_once('=')
+        {
+            let hash = rhs.trim();
+            let fname = lhs.trim().trim_start_matches('(').trim_end_matches(')').trim();
+            let fname = fname.trim_start_matches("./").trim_start_matches(".\\");
+            if is_sha256_hex(hash) && fname.eq_ignore_ascii_case("altf10.exe") {
+                return Some(hash.to_ascii_lowercase());
+            }
+            continue;
+        }
+
+        // Standard `sha256sum` format: `<hex>  altf10.exe`, `<hex> *altf10.exe`, or bare `<hex>`.
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if !is_sha256_hex(first) {
+            continue;
+        }
+        if let Some(file_token) = parts.next() {
+            let clean = file_token
+                .trim_start_matches('*')
+                .trim_start_matches("./")
+                .trim_start_matches(".\\");
+            let base = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            if base.eq_ignore_ascii_case("altf10.exe") {
+                return Some(first.to_ascii_lowercase());
+            }
+        } else if single_target && bare_hash.is_none() {
+            bare_hash = Some(first.to_ascii_lowercase());
+        }
+    }
+
+    bare_hash
+}
+
+/// Zero-dependency pure-Rust streaming SHA-256 implementation (FIPS 180-4).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn finalize_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.finalize();
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0F) as usize] as char);
+        }
+        s
+    }
+}
+
+/// Download the latest `altf10.exe` release asset via native WinHTTP (following GitHub's HTTPS
+/// redirect to `objects.githubusercontent.com`, never downgrading to HTTP) into
+/// `<exe_dir>\altf10.exe.new`.
+/// Checks directory writeability first, verifies HTTP 200, size > 100 KiB, PE `MZ` header, and
+/// SHA-256 checksum (whenever `altf10.exe.sha256` or `sha256sums.txt` is published on the release)
+/// before staging `altf10.exe.new`.
 pub fn download_update_binary() -> Result<PathBuf, String> {
     const MIN_EXE_BYTES: u64 = 100 * 1024;
     const MAX_EXE_BYTES: u64 = 50 * 1024 * 1024;
+    const MAX_META_BYTES: usize = 64 * 1024;
 
     let cur_exe =
         std::env::current_exe().map_err(|e| format!("Failed to resolve current exe: {e}"))?;
     let exe_dir = cur_exe
         .parent()
         .ok_or_else(|| "Failed to resolve executable directory".to_string())?;
+
+    // Check writeability of the install directory before spending bandwidth downloading the binary.
+    let probe_path = exe_dir.join(format!(".altf10_write_probe_{}.tmp", std::process::id()));
+    match std::fs::File::create(&probe_path) {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe_path);
+        }
+        Err(e) => {
+            return Err(format!(
+                "Install folder is not writable ({}): {e}",
+                exe_dir.display()
+            ));
+        }
+    }
+
+    // Look for a published SHA-256 checksum asset on the release (`altf10.exe.sha256` or
+    // `sha256sums.txt`). If present, enforce strict SHA-256 verification before staging.
+    let expected_sha256: Option<String> = match winhttp_get_bytes(
+        RELEASE_API_URL,
+        Some("Accept: application/vnd.github+json\r\n"),
+        MAX_META_BYTES,
+        5_000,
+    ) {
+        Ok(meta_bytes) => {
+            let meta_text = String::from_utf8_lossy(&meta_bytes);
+            if let Some((asset_name, checksum_url)) = extract_release_checksum_asset_url(&meta_text)
+            {
+                let sum_bytes = winhttp_get_bytes(&checksum_url, None, MAX_META_BYTES, 10_000)
+                    .map_err(|e| format!("Failed to download {asset_name}: {e}"))?;
+                let sum_text = String::from_utf8_lossy(&sum_bytes);
+                let expected = parse_expected_sha256(&sum_text, &asset_name)
+                    .ok_or_else(|| format!("Invalid SHA-256 checksum in {asset_name}"))?;
+                Some(expected)
+            } else {
+                crate::log_info!(
+                    "Self-update: no SHA-256 checksum asset on release; proceeding with MZ/size checks"
+                );
+                None
+            }
+        }
+        Err(e) => {
+            crate::log_info!(
+                "Self-update: could not fetch release metadata for SHA-256 check ({e}); proceeding with MZ/size checks"
+            );
+            None
+        }
+    };
+
+    let part_exe = exe_dir.join("altf10.exe.part");
     let new_exe = exe_dir.join("altf10.exe.new");
+    let _ = std::fs::remove_file(&part_exe);
     let _ = std::fs::remove_file(&new_exe);
 
-    let without_scheme = RELEASE_EXE_URL
-        .strip_prefix("https://")
-        .ok_or_else(|| "Invalid release download URL".to_string())?;
-    let (host, rel_path) = without_scheme
-        .split_once('/')
-        .ok_or_else(|| "Malformed release download URL".to_string())?;
+    let (host, rel_path) = parse_https_url(RELEASE_EXE_URL)?;
     let host_w = wide(host);
-    let path_w = wide(&format!("/{rel_path}"));
+    let path_w = wide(&rel_path);
 
     unsafe {
         let session = OwnedWinHttp(WinHttpOpen(
@@ -1015,17 +1665,9 @@ pub fn download_update_binary() -> Result<PathBuf, String> {
             return Err("WinHttpOpenRequest failed".to_string());
         }
 
-        // Follow GitHub's 302 redirect to `objects.githubusercontent.com` automatically.
-        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        let policy_bytes = std::slice::from_raw_parts(
-            &redirect_policy as *const u32 as *const u8,
-            std::mem::size_of::<u32>(),
-        );
-        let _ = WinHttpSetOption(
-            Some(req.0),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(policy_bytes),
-        );
+        // Follow GitHub's HTTPS 302 redirect to `objects.githubusercontent.com` without allowing
+        // any HTTPS -> HTTP downgrade.
+        disallow_https_to_http_redirects(req.0);
 
         if WinHttpSendRequest(req.0, None, None, 0, 0, 0).is_err() {
             return Err("Network request failed".to_string());
@@ -1053,12 +1695,13 @@ pub fn download_update_binary() -> Result<PathBuf, String> {
             return Err(format!("GitHub HTTP {status_code}"));
         }
 
-        let mut file = std::fs::File::create(&new_exe)
+        let mut file = std::fs::File::create(&part_exe)
             .map_err(|e| format!("Failed to create staging binary: {e}"))?;
         let mut chunk = vec![0u8; 32 * 1024];
         let mut total_bytes = 0u64;
         let mut magic = [0u8; 2];
         let mut magic_filled = 0usize;
+        let mut hasher = Sha256::new();
 
         loop {
             let mut read = 0u32;
@@ -1071,7 +1714,7 @@ pub fn download_update_binary() -> Result<PathBuf, String> {
             .is_err()
             {
                 drop(file);
-                let _ = std::fs::remove_file(&new_exe);
+                let _ = std::fs::remove_file(&part_exe);
                 return Err("Failed while downloading binary".to_string());
             }
             if read == 0 {
@@ -1086,28 +1729,46 @@ pub fn download_update_binary() -> Result<PathBuf, String> {
             total_bytes = total_bytes.saturating_add(slice.len() as u64);
             if total_bytes > MAX_EXE_BYTES {
                 drop(file);
-                let _ = std::fs::remove_file(&new_exe);
+                let _ = std::fs::remove_file(&part_exe);
                 return Err("Downloaded binary exceeds safety limit".to_string());
             }
+            hasher.update(slice);
             if let Err(e) = file.write_all(slice) {
                 drop(file);
-                let _ = std::fs::remove_file(&new_exe);
+                let _ = std::fs::remove_file(&part_exe);
                 return Err(format!("Failed writing staging binary: {e}"));
             }
         }
 
         if let Err(e) = file.flush() {
             drop(file);
-            let _ = std::fs::remove_file(&new_exe);
+            let _ = std::fs::remove_file(&part_exe);
             return Err(format!("Failed flushing staging binary: {e}"));
         }
         drop(file);
 
         if total_bytes <= MIN_EXE_BYTES || &magic != b"MZ" {
-            let _ = std::fs::remove_file(&new_exe);
+            let _ = std::fs::remove_file(&part_exe);
             return Err(format!(
                 "Invalid downloaded executable ({total_bytes} bytes)"
             ));
+        }
+
+        if let Some(expected) = expected_sha256 {
+            let actual = hasher.finalize_hex();
+            if actual != expected {
+                let _ = std::fs::remove_file(&part_exe);
+                crate::log_info!(
+                    "Self-update SHA-256 mismatch: expected {expected}, got {actual}"
+                );
+                return Err("Downloaded executable failed SHA-256 verification".to_string());
+            }
+            crate::log_info!("Self-update SHA-256 verified ({actual})");
+        }
+
+        if let Err(e) = std::fs::rename(&part_exe, &new_exe) {
+            let _ = std::fs::remove_file(&part_exe);
+            return Err(format!("Failed to stage downloaded binary: {e}"));
         }
 
         Ok(new_exe)
@@ -1115,24 +1776,22 @@ pub fn download_update_binary() -> Result<PathBuf, String> {
 }
 
 fn clean_batch_path(path: &Path) -> Result<String, String> {
-    let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-    if stripped.is_empty() || stripped.contains(['"', '\r', '\n']) {
+    let stripped = strip_verbatim_prefix(path);
+    if stripped.is_empty()
+        || stripped.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '"' | '^' | '!' | '&' | '|' | '<' | '>')
+        })
+    {
         return Err("Unsupported characters in executable path".to_string());
     }
-    // Escape `%` for batch `set "VAR=..."` expansion safety.
+    // Escape `%` for batch `set "VAR=..."` expansion safety (delayed expansion is disabled).
     Ok(stripped.replace('%', "%%"))
 }
 
 /// Spawn a detached, windowless `.cmd` helper that waits for the current PID to exit,
-/// atomically swaps `new_exe` over the running executable (with retries), relaunches it,
-/// and deletes itself.
+/// atomically swaps `new_exe` over the running executable (with retries), relaunches it
+/// (falling back to relaunching the existing executable if the swap fails), and deletes itself.
 pub fn launch_self_update_script(new_exe: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -1146,7 +1805,7 @@ pub fn launch_self_update_script(new_exe: &Path) -> Result<(), String> {
     let script_path = std::env::temp_dir().join(format!("altf10_update_{pid}.cmd"));
     let script = format!(
         "@echo off\r\n\
-         setlocal\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          set \"PID={pid}\"\r\n\
          set \"NEW_EXE={new_str}\"\r\n\
          set \"CUR_EXE={cur_str}\"\r\n\
@@ -1165,9 +1824,11 @@ pub fn launch_self_update_script(new_exe: &Path) -> Result<(), String> {
          move /Y \"%NEW_EXE%\" \"%CUR_EXE%\" >NUL 2>&1\r\n\
          if %ERRORLEVEL%==0 goto launch_new\r\n\
          set /a SWAPS+=1\r\n\
-         if %SWAPS% GEQ 5 goto cleanup\r\n\
+         if %SWAPS% GEQ 5 goto swap_failed\r\n\
          ping -n 2 127.0.0.1 >NUL\r\n\
          goto retry_swap\r\n\
+         :swap_failed\r\n\
+         del /F /Q \"%NEW_EXE%\" >NUL 2>&1\r\n\
          :launch_new\r\n\
          start \"\" \"%CUR_EXE%\"\r\n\
          :cleanup\r\n\
@@ -1703,7 +2364,8 @@ pub fn open_folder(path: &Path) {
 
 /// Open Windows File Explorer and highlight a saved clip file (`/select,"<path>"`).
 pub fn reveal_file_in_explorer(path: &Path) {
-    let args = format!("/select,\"{}\"", path.to_string_lossy());
+    let clean = strip_verbatim_prefix(path);
+    let args = format!("/select,\"{clean}\"");
     let args_w = wide(&args);
     unsafe {
         let _ = ShellExecuteW(
@@ -1784,5 +2446,113 @@ pub fn enable_background_save_thread_qos() {
             &throttling as *const THREAD_POWER_THROTTLING_STATE as *const c_void,
             std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha256_hex(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finalize_hex()
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // Multi-chunk streaming check across block boundaries.
+        let mut h = Sha256::new();
+        let payload = vec![b'a'; 1000];
+        for chunk in payload.chunks(17) {
+            h.update(chunk);
+        }
+        assert_eq!(
+            h.finalize_hex(),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn extract_json_string_ignores_nested_and_body_substrings_and_decodes_unicode() {
+        let json = r#"{
+            "author": { "html_url": "https://github.com/wrong" },
+            "body": "Notes: \"html_url\": \"https://evil.example\" and \u00e9 \uD83D\uDE80 commit `1234abc`",
+            "html_url": "https://github.com/gabbackx/altf10/releases/tag/latest",
+            "target_commitish": "deadbee"
+        }"#;
+
+        assert_eq!(
+            extract_json_string(json, "html_url").as_deref(),
+            Some("https://github.com/gabbackx/altf10/releases/tag/latest")
+        );
+        let body = extract_json_string(json, "body").unwrap();
+        assert!(body.contains("é"));
+        assert!(body.contains("🚀"));
+        assert_eq!(extract_release_commit_sha(json).as_deref(), Some("1234abc"));
+    }
+
+    #[test]
+    fn extract_checksum_asset_and_parse_formats() {
+        let json = r#"{
+            "assets": [
+                { "name": "altf10.exe", "browser_download_url": "https://example.com/altf10.exe" },
+                { "name": "sha256sums.txt", "browser_download_url": "https://example.com/sha256sums.txt" },
+                { "name": "altf10.exe.sha256", "browser_download_url": "https://example.com/altf10.exe.sha256" }
+            ]
+        }"#;
+        assert_eq!(
+            extract_release_checksum_asset_url(json),
+            Some((
+                "altf10.exe.sha256".to_string(),
+                "https://example.com/altf10.exe.sha256".to_string()
+            ))
+        );
+
+        let digest = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert_eq!(
+            parse_expected_sha256(digest, "altf10.exe.sha256").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let sums = format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.exe\n\
+             {digest} *altf10.exe\n"
+        );
+        assert_eq!(
+            parse_expected_sha256(&sums, "sha256sums.txt").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
+    fn clean_batch_path_and_strip_verbatim() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Clips\clip.mp4")),
+            r"C:\Clips\clip.mp4"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\clip.mp4")),
+            r"\\server\share\clip.mp4"
+        );
+        assert_eq!(
+            clean_batch_path(Path::new(r"C:\Program Files (x86)\altf10\altf10.exe")).unwrap(),
+            r"C:\Program Files (x86)\altf10\altf10.exe"
+        );
+        assert!(clean_batch_path(Path::new(r"C:\bad^path\altf10.exe")).is_err());
+        assert!(clean_batch_path(Path::new(r"C:\bad!path\altf10.exe")).is_err());
+        assert!(clean_batch_path(Path::new(r"C:\bad&path\altf10.exe")).is_err());
     }
 }

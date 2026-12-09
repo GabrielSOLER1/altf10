@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::thread;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -144,6 +144,8 @@ const TRIM_EXPORT_LOCK_IDS: &[i32] = &[
 ];
 
 static ACTIVE_TRIM_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_TRIM_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_TRIM_GEN: AtomicU64 = AtomicU64::new(1);
 static TRIM_CLASSES_REGISTERED: OnceLock<()> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,11 +163,13 @@ enum DiscordBadgeState {
 }
 
 struct TrimExportOutcome {
+    generation: u64,
     result: std::io::Result<TrimResult>,
     copy_to_clipboard: bool,
 }
 
 struct TrimState {
+    generation: u64,
     clip_path: PathBuf,
     info: Mp4Info,
     theme_pref: ThemePref,
@@ -210,7 +214,8 @@ pub(crate) fn active_trim_hwnd() -> Option<HWND> {
     if unsafe { IsWindow(Some(hwnd)).as_bool() } {
         Some(hwnd)
     } else {
-        ACTIVE_TRIM_HWND.store(0, Ordering::Relaxed);
+        ACTIVE_TRIM_GEN.store(0, Ordering::Release);
+        ACTIVE_TRIM_HWND.store(0, Ordering::Release);
         None
     }
 }
@@ -230,7 +235,7 @@ pub unsafe fn open_trim_dialog(
     let fr = language == LanguagePref::Fr;
 
     unsafe {
-        let existing = ACTIVE_TRIM_HWND.load(Ordering::Relaxed);
+        let existing = ACTIVE_TRIM_HWND.load(Ordering::Acquire);
         if existing != 0 {
             let hwnd = HWND(existing as *mut c_void);
             if IsWindow(Some(hwnd)).as_bool() {
@@ -244,7 +249,8 @@ pub unsafe fn open_trim_dialog(
                 }
                 let _ = DestroyWindow(hwnd);
             }
-            ACTIVE_TRIM_HWND.store(0, Ordering::Relaxed);
+            ACTIVE_TRIM_GEN.store(0, Ordering::Release);
+            ACTIVE_TRIM_HWND.store(0, Ordering::Release);
         }
 
         let info = match trim::probe_mp4(&clip_path) {
@@ -611,8 +617,10 @@ pub unsafe fn open_trim_dialog(
 
         theme::apply_dark_theme_to_controls(hwnd, &[], TRIM_EXPLORER_IDS, dark);
 
+        let generation = NEXT_TRIM_GEN.fetch_add(1, Ordering::Relaxed);
         let initial_end = info.duration_secs.max(0.0);
         let state = Box::new(TrimState {
+            generation,
             clip_path,
             info,
             theme_pref,
@@ -632,7 +640,8 @@ pub unsafe fn open_trim_dialog(
         });
         let ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        ACTIVE_TRIM_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        ACTIVE_TRIM_HWND.store(hwnd.0 as isize, Ordering::Release);
+        ACTIVE_TRIM_GEN.store(generation, Ordering::Release);
 
         if let Some(st) = ptr.as_mut() {
             update_trim_estimate(hwnd, st);
@@ -770,8 +779,15 @@ unsafe extern "system" fn trim_wnd_proc(
                 let res_ptr = lparam.0 as *mut TrimExportOutcome;
                 if !res_ptr.is_null() {
                     let outcome = Box::from_raw(res_ptr);
-                    if let Some(st) = ptr.as_mut() {
+                    if let Some(st) = ptr.as_mut()
+                        && st.generation == outcome.generation
+                    {
                         handle_trim_export_done(hwnd, st, *outcome);
+                    } else if let Ok(res) = outcome.result {
+                        crate::log_info!(
+                            "Trimmed clip finished after dialog closed: {}",
+                            res.output_path.display()
+                        );
                     }
                 }
                 return LRESULT(0);
@@ -779,6 +795,51 @@ unsafe extern "system" fn trim_wnd_proc(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+
+                // Handle modal file picker & probe error dialog without holding a live
+                // `&mut TrimState` across nested modal message loops.
+                if id == IDC_TRIM_BROWSE && code == BN_CLICKED {
+                    let browse_args = ptr.as_ref().and_then(|st| {
+                        if st.exporting {
+                            None
+                        } else {
+                            Some((st.clip_path.clone(), st.lang))
+                        }
+                    });
+                    if let Some((clip_path, lang)) = browse_args
+                        && let Some(picked) = browse_mp4_clip(hwnd, &clip_path, lang)
+                    {
+                        match trim::probe_mp4(&picked) {
+                            Ok(info) => {
+                                if IsWindow(Some(hwnd)).as_bool() {
+                                    let fresh_ptr =
+                                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimState;
+                                    if let Some(st) = fresh_ptr.as_mut()
+                                        && !st.exporting
+                                    {
+                                        apply_loaded_clip(hwnd, st, picked, info);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if IsWindow(Some(hwnd)).as_bool() {
+                                    show_probe_error_dialog(hwnd, lang == LanguagePref::Fr, &e);
+                                }
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+
+                // Destroy outside any live `&mut TrimState` borrow (`WM_NCDESTROY` frees `state`).
+                if matches!(
+                    (id, code),
+                    (IDC_TRIM_CANCEL, BN_CLICKED) | (IDCANCEL_CMD, BN_CLICKED)
+                ) {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+
                 if let Some(st) = ptr.as_mut() {
                     match (id, code) {
                         (IDC_TRIM_START, EN_CHANGE) | (IDC_TRIM_END, EN_CHANGE) => {
@@ -789,14 +850,6 @@ unsafe extern "system" fn trim_wnd_proc(
                                     invalidate_timeline(hwnd);
                                 }
                                 update_trim_estimate(hwnd, st);
-                            }
-                            return LRESULT(0);
-                        }
-                        (IDC_TRIM_BROWSE, BN_CLICKED) => {
-                            if !st.exporting
-                                && let Some(picked) = browse_mp4_clip(hwnd, &st.clip_path, st.lang)
-                            {
-                                load_new_clip(hwnd, st, picked);
                             }
                             return LRESULT(0);
                         }
@@ -828,10 +881,6 @@ unsafe extern "system" fn trim_wnd_proc(
                             }
                             return LRESULT(0);
                         }
-                        (IDC_TRIM_CANCEL, BN_CLICKED) | (IDCANCEL_CMD, BN_CLICKED) => {
-                            let _ = DestroyWindow(hwnd);
-                            return LRESULT(0);
-                        }
                         _ => {}
                     }
                 }
@@ -841,7 +890,8 @@ unsafe extern "system" fn trim_wnd_proc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
-                ACTIVE_TRIM_HWND.store(0, Ordering::Relaxed);
+                ACTIVE_TRIM_GEN.store(0, Ordering::Release);
+                ACTIVE_TRIM_HWND.store(0, Ordering::Release);
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ptr));
@@ -1298,17 +1348,8 @@ unsafe fn browse_mp4_clip(owner: HWND, current_clip: &Path, lang: LanguagePref) 
     }
 }
 
-unsafe fn load_new_clip(hwnd: HWND, st: &mut TrimState, new_path: PathBuf) {
+unsafe fn apply_loaded_clip(hwnd: HWND, st: &mut TrimState, new_path: PathBuf, info: Mp4Info) {
     let fr = st.lang == LanguagePref::Fr;
-    let info = match trim::probe_mp4(&new_path) {
-        Ok(info) => info,
-        Err(e) => {
-            unsafe {
-                show_probe_error_dialog(hwnd, fr, &e);
-            }
-            return;
-        }
-    };
 
     st.clip_path = new_path;
     st.info = info;
@@ -1576,14 +1617,19 @@ unsafe fn start_trim_export(hwnd: HWND, st: &mut TrimState) {
         let out_path = trim::default_trim_output_path(&st.clip_path);
         let copy_to_clipboard = get_check(hwnd, IDC_TRIM_CLIPBOARD);
         let hwnd_raw = hwnd.0 as usize;
+        let generation = st.generation;
 
         let spawn_res = thread::Builder::new()
             .name("altf10-trim-export".to_string())
             .spawn(move || {
                 let result = trim::trim_mp4(&clip_path, &out_path, start, end);
                 let target = HWND(hwnd_raw as *mut c_void);
-                if IsWindow(Some(target)).as_bool() {
+                if ACTIVE_TRIM_GEN.load(Ordering::Acquire) == generation
+                    && ACTIVE_TRIM_HWND.load(Ordering::Acquire) == hwnd_raw as isize
+                    && IsWindow(Some(target)).as_bool()
+                {
                     let raw = Box::into_raw(Box::new(TrimExportOutcome {
+                        generation,
                         result,
                         copy_to_clipboard,
                     }));
@@ -1630,7 +1676,7 @@ unsafe fn handle_trim_export_done(hwnd: HWND, st: &mut TrimState, outcome: TrimE
         match outcome.result {
             Ok(res) => {
                 let copied = if outcome.copy_to_clipboard {
-                    util::copy_file_to_clipboard(&res.output_path)
+                    util::copy_file_to_clipboard(&res.output_path, Some(hwnd))
                 } else {
                     false
                 };
