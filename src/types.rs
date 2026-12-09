@@ -176,26 +176,27 @@ pub struct AudioCaptureConfig {
     pub mic_noise_gate_db: i32,
     /// Enable 80 Hz biquad high-pass filter on the microphone input.
     pub mic_highpass: bool,
-    /// When true, track 0 = full mix, track 1 = system audio, track 2 = mic (as enabled).
+    /// When true and both system and mic are enabled, track 0 = full mix, track 1 = system, track 2 = mic.
     pub separate_tracks: bool,
 }
 
 impl AudioCaptureConfig {
     /// Names of the MP4 audio tracks that will be emitted for this configuration.
+    ///
+    /// When only one source (system OR microphone) is enabled, emits a single track
+    /// regardless of `separate_tracks` so we never duplicate identical audio.
     pub fn track_names(&self) -> Vec<String> {
-        if !self.record_system && !self.record_mic {
-            return Vec::new();
+        match (self.record_system, self.record_mic, self.separate_tracks) {
+            (false, false, _) => Vec::new(),
+            (true, false, _) => vec!["System".to_string()],
+            (false, true, _) => vec!["Microphone".to_string()],
+            (true, true, false) => vec!["Mix".to_string()],
+            (true, true, true) => vec![
+                "Mix".to_string(),
+                "System".to_string(),
+                "Microphone".to_string(),
+            ],
         }
-        let mut names = vec!["Mix".to_string()];
-        if self.separate_tracks {
-            if self.record_system {
-                names.push("System".to_string());
-            }
-            if self.record_mic {
-                names.push("Microphone".to_string());
-            }
-        }
-        names
     }
 }
 
@@ -242,5 +243,47 @@ impl Default for PipelineStatus {
             actual_fps: 0,
             message: "Starting...".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio_cfg(record_system: bool, record_mic: bool, separate_tracks: bool) -> AudioCaptureConfig {
+        AudioCaptureConfig {
+            record_system,
+            system_device_id: String::new(),
+            record_mic,
+            mic_device_id: String::new(),
+            mic_volume: 100,
+            mic_noise_gate_db: -60,
+            mic_highpass: false,
+            separate_tracks,
+        }
+    }
+
+    #[test]
+    fn track_names_avoids_duplicate_track_for_single_source() {
+        assert!(audio_cfg(false, false, false).track_names().is_empty());
+        assert!(audio_cfg(false, false, true).track_names().is_empty());
+
+        assert_eq!(audio_cfg(true, false, false).track_names(), vec!["System"]);
+        assert_eq!(audio_cfg(true, false, true).track_names(), vec!["System"]);
+
+        assert_eq!(
+            audio_cfg(false, true, false).track_names(),
+            vec!["Microphone"]
+        );
+        assert_eq!(
+            audio_cfg(false, true, true).track_names(),
+            vec!["Microphone"]
+        );
+
+        assert_eq!(audio_cfg(true, true, false).track_names(), vec!["Mix"]);
+        assert_eq!(
+            audio_cfg(true, true, true).track_names(),
+            vec!["Mix", "System", "Microphone"]
+        );
     }
 }

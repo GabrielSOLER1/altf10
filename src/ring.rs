@@ -135,7 +135,11 @@ impl ChunkedSlab {
         if live == 0 {
             if idx == 0 {
                 self.reclaim_front();
-            } else if idx + 1 < self.chunks.len() {
+            } else if idx + 1 == self.chunks.len() {
+                // Tail chunk became empty (including oversized or snapshot-sealed chunks):
+                // pop empty tail chunks so their backing Arcs are reclaimed immediately.
+                self.reclaim_back();
+            } else {
                 // Sealed interior chunk became empty before an older pinned chunk:
                 // release its backing Arc immediately so RSS does not wait.
                 let is_oversized = self.chunks[idx].is_oversized;
@@ -150,6 +154,17 @@ impl ChunkedSlab {
         while self.chunks.front().is_some_and(|c| c.live_count == 0) {
             let chunk = self.chunks.pop_front().unwrap();
             self.base_id += 1;
+            if let Some(arc) = chunk.buf {
+                self.recycle_or_drop(arc, chunk.is_oversized);
+            }
+        }
+    }
+
+    fn reclaim_back(&mut self) {
+        while self.chunks.back().is_some_and(|c| c.live_count == 0) {
+            let chunk = self.chunks.pop_back().unwrap();
+            debug_assert_eq!(chunk.id + 1, self.next_id);
+            self.next_id -= 1;
             if let Some(arc) = chunk.buf {
                 self.recycle_or_drop(arc, chunk.is_oversized);
             }
@@ -329,10 +344,15 @@ impl RingBuffer {
         });
         self.bytes_used += len as usize;
 
-        self.trim_audio();
-        // If audio pushed total bytes over `max_bytes`, drop oldest video GOPs too.
-        if self.max_bytes > 0 && self.bytes_used > self.max_bytes {
-            self.trim_video();
+        if self.video.front().is_some() {
+            self.trim_audio_to_video_front();
+            // If audio pushed total bytes over `max_bytes`, drop oldest video GOPs first,
+            // then evict oldest audio if only 1 video GOP remains and budget is still exceeded.
+            if self.max_bytes > 0 && self.bytes_used > self.max_bytes {
+                self.trim_video();
+                self.trim_audio();
+            }
+        } else {
             self.trim_audio();
         }
     }
@@ -420,16 +440,23 @@ impl RingBuffer {
             video.push(map_packet(sp));
         }
 
+        // Keep tail audio past `newest` during VFR `idle_frame_skip`, bounded at
+        // `newest + 2 * SECOND` (matching `mux.rs` using `max(video_dur, audio_dur)`).
+        let audio_end = newest.saturating_add(2 * SECOND);
         let mut audio = Vec::with_capacity(self.audio.len());
         let mut audio_names = Vec::with_capacity(self.audio.len());
         for (i, track) in self.audio.iter().enumerate() {
-            let first = track.partition_point(|p| p.pts < t0);
+            let at_or_after = track.partition_point(|p| p.pts < t0);
             let mut pkts = Vec::new();
-            for &sp in track.range(first..) {
-                if sp.pts > newest {
-                    break;
+            if at_or_after < track.len() && track[at_or_after].pts <= audio_end {
+                // Retain 1 audio packet strictly before `t0` (when available) for AAC MDCT priming.
+                let first = at_or_after.saturating_sub(1);
+                for &sp in track.range(first..) {
+                    if sp.pts > audio_end {
+                        break;
+                    }
+                    pkts.push(map_packet(sp));
                 }
-                pkts.push(map_packet(sp));
             }
             audio.push(pkts);
 
@@ -567,7 +594,8 @@ impl RingBuffer {
         };
         let cutoff = first_video.pts;
         for track in &mut self.audio {
-            while track.front().is_some_and(|p| p.pts < cutoff) {
+            // Retain up to 1 audio packet strictly before `cutoff` for AAC MDCT priming.
+            while track.get(1).is_some_and(|p| p.pts < cutoff) {
                 let pkt = track.pop_front().unwrap();
                 self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
                 self.slab.release(pkt);
@@ -578,38 +606,42 @@ impl RingBuffer {
     fn trim_audio(&mut self) {
         if self.video.front().is_some() {
             self.trim_audio_to_video_front();
+        } else {
+            // No video packets yet: trim each audio track against its own newest timestamp.
+            let keep_ticks = i64::from(self.keep_seconds) * SECOND;
+            for track in &mut self.audio {
+                let Some(newest) = track.back().map(|p| p.pts) else {
+                    continue;
+                };
+                let cutoff = newest.saturating_sub(keep_ticks);
+                while track.front().is_some_and(|p| p.pts < cutoff) {
+                    let pkt = track.pop_front().unwrap();
+                    self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                    self.slab.release(pkt);
+                }
+            }
+        }
+
+        // Enforce `max_bytes` even when video is empty or only 1 video GOP remains.
+        self.evict_audio_to_budget();
+    }
+
+    fn evict_audio_to_budget(&mut self) {
+        if self.max_bytes == 0 {
             return;
         }
-
-        // No video packets yet: trim each audio track against its own newest timestamp.
-        let keep_ticks = i64::from(self.keep_seconds) * SECOND;
-        for track in &mut self.audio {
-            let Some(newest) = track.back().map(|p| p.pts) else {
-                continue;
-            };
-            let cutoff = newest.saturating_sub(keep_ticks);
-            while track.front().is_some_and(|p| p.pts < cutoff) {
-                let pkt = track.pop_front().unwrap();
-                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
-                self.slab.release(pkt);
-            }
-        }
-
-        // Also respect `max_bytes` when only audio is present.
-        if self.max_bytes > 0 {
-            while self.bytes_used > self.max_bytes {
-                let oldest_track = self
-                    .audio
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| t.front().map(|p| (i, p.pts)))
-                    .min_by_key(|&(_, pts)| pts)
-                    .map(|(i, _)| i);
-                let Some(idx) = oldest_track else { break };
-                let pkt = self.audio[idx].pop_front().unwrap();
-                self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
-                self.slab.release(pkt);
-            }
+        while self.bytes_used > self.max_bytes {
+            let oldest_track = self
+                .audio
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.front().map(|p| (i, p.pts)))
+                .min_by_key(|&(_, pts)| pts)
+                .map(|(i, _)| i);
+            let Some(idx) = oldest_track else { break };
+            let pkt = self.audio[idx].pop_front().unwrap();
+            self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+            self.slab.release(pkt);
         }
     }
 }
@@ -782,8 +814,10 @@ mod tests {
                 ring.push_audio(track, make_pkt(sec * 1000 + 20, true, 256, (track + 10) as u8));
             }
         }
-        // Push an audio packet slightly AFTER newest video to verify `[t0..=newest]` upper bound.
-        ring.push_audio(0, make_pkt(9500, true, 256, 0xFF));
+        // Push audio packets after newest video (9s): 9.5s is within `newest + 2s` (kept for VFR
+        // idle_frame_skip tail audio), while 11.5s exceeds `newest + 2s` (excluded).
+        ring.push_audio(0, make_pkt(9_500, true, 256, 0xFE));
+        ring.push_audio(0, make_pkt(11_500, true, 256, 0xFF));
 
         let clip = ring.snapshot(5).expect("snapshot should succeed");
         // Newest video is 9s, target is 4s -> starts at KF 4s (the oversized packet!).
@@ -794,13 +828,23 @@ mod tests {
 
         let t0 = clip.video[0].pts;
         let newest = clip.video.last().unwrap().pts;
+        let audio_end = newest + 2 * SECOND;
         for (t_idx, track) in clip.audio.iter().enumerate() {
             assert!(!track.is_empty(), "track {t_idx} should have packets");
+            // First packet is the single AAC MDCT priming packet strictly before `t0` (sec 3 = 3020ms).
+            assert_eq!(track[0].pts, 3_020 * (SECOND / 1000));
+            assert!(track[1].pts >= t0);
             for pkt in track {
-                assert!(pkt.pts >= t0 && pkt.pts <= newest);
-                assert_eq!(clip.slice(pkt)[0], (t_idx + 10) as u8);
+                assert!(pkt.pts <= audio_end);
+                if t_idx == 0 && pkt.pts == 9_500 * (SECOND / 1000) {
+                    assert_eq!(clip.slice(pkt)[0], 0xFE);
+                } else {
+                    assert_eq!(clip.slice(pkt)[0], (t_idx + 10) as u8);
+                }
             }
         }
+        // Track 0 kept the 9.5s tail packet and excluded the 11.5s packet (> newest + 2s).
+        assert_eq!(clip.audio[0].last().unwrap().pts, 9_500 * (SECOND / 1000));
     }
 
     #[test]
@@ -922,5 +966,192 @@ mod tests {
 
         ring.clear();
         assert_eq!(ring.average_bitrate_mbps(), 0.0);
+    }
+
+    #[test]
+    fn snapshot_retains_vfr_idle_tail_audio_up_to_two_second_bound() {
+        let mut ring = RingBuffer::new(30, 64 * 1024 * 1024);
+        ring.reconfigure(30, 64 * 1024 * 1024, vec!["Mix".into(), "Mic".into()]);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40]));
+
+        // Video runs 0s..2s, then VFR idle_frame_skip produces no more video frames.
+        ring.push_video(make_pkt(0, true, 4096, 1));
+        ring.push_video(make_pkt(2_000, false, 4096, 2));
+
+        // Audio keeps arriving past newest video (2.0s) through 5.0s.
+        for ms in [0, 1_000, 2_000, 2_500, 3_999, 4_000, 4_001, 5_000] {
+            ring.push_audio(0, make_pkt(ms, true, 256, 0xA0));
+        }
+        ring.push_audio(1, make_pkt(2_000, true, 256, 0xB0));
+        ring.push_audio(1, make_pkt(3_500, true, 256, 0xB0));
+
+        let clip = ring.snapshot(30).expect("snapshot should succeed");
+        let mix_pts_ms: Vec<i64> = clip.audio[0]
+            .iter()
+            .map(|p| p.pts / (SECOND / 1000))
+            .collect();
+        // Kept up to newest_video_pts + 2 * SECOND (4000ms), excluding 4001ms and 5000ms.
+        assert_eq!(mix_pts_ms, vec![0, 1_000, 2_000, 2_500, 3_999, 4_000]);
+
+        let mic_pts_ms: Vec<i64> = clip.audio[1]
+            .iter()
+            .map(|p| p.pts / (SECOND / 1000))
+            .collect();
+        assert_eq!(mic_pts_ms, vec![2_000, 3_500]);
+    }
+
+    #[test]
+    fn audio_priming_packet_retained_across_trim_and_snapshot() {
+        let mut ring = RingBuffer::new(4, 64 * 1024 * 1024);
+        ring.reconfigure(
+            4,
+            64 * 1024 * 1024,
+            vec!["Mix".into(), "Mic".into(), "Stale".into()],
+        );
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67]));
+
+        // Stale track only has one old packet at 0ms and never gets audio >= t0.
+        ring.push_audio(2, make_pkt(0, true, 128, 0xCC));
+
+        // Push 10 seconds of 2s GOPs + audio every 100ms on tracks 0 and 1.
+        for sec in 0..10 {
+            let is_kf = sec % 2 == 0;
+            ring.push_video(make_pkt(sec * 1_000, is_kf, 2_048, sec as u8));
+            for sub in 0..10 {
+                let pts_ms = sec * 1_000 + sub * 100;
+                ring.push_audio(0, make_pkt(pts_ms, true, 128, 0xAA));
+                ring.push_audio(1, make_pkt(pts_ms + 20, true, 128, 0xBB));
+            }
+        }
+
+        // Newest video is 9s, keep_seconds = 4 -> cutoff = 5s -> video.front() trimmed to KF at 4s.
+        let full = ring.snapshot(30).expect("full snapshot");
+        assert_eq!(full.video[0].pts, 4 * SECOND);
+        // `trim_audio_to_video_front` kept exactly 1 priming packet before 4s on each active track.
+        assert_eq!(full.audio[0][0].pts, 3_900 * (SECOND / 1000));
+        assert_eq!(full.audio[0][1].pts, 4_000 * (SECOND / 1000));
+        assert_eq!(full.audio[1][0].pts, 3_920 * (SECOND / 1000));
+        assert_eq!(full.audio[1][1].pts, 4_020 * (SECOND / 1000));
+        // Stale track has no packets >= t0 so snapshot emits empty track (no stray priming packet).
+        assert!(full.audio[2].is_empty());
+
+        // Shorter snapshot starting at interior KF 6s also retains exactly 1 priming packet < 6s.
+        let short = ring.snapshot(3).expect("short snapshot");
+        assert_eq!(short.video[0].pts, 6 * SECOND);
+        assert_eq!(short.audio[0][0].pts, 5_900 * (SECOND / 1000));
+        assert_eq!(short.audio[0][1].pts, 6_000 * (SECOND / 1000));
+        assert_eq!(short.audio[1][0].pts, 5_920 * (SECOND / 1000));
+        assert_eq!(short.audio[1][1].pts, 6_020 * (SECOND / 1000));
+    }
+
+    #[test]
+    fn max_bytes_enforced_with_single_video_gop_and_continuous_audio() {
+        let max_bytes = 20_000;
+        let mut ring = RingBuffer::new(150, max_bytes);
+        ring.reconfigure(150, max_bytes, vec!["Mix".into(), "Mic".into()]);
+        ring.set_format(sample_format(VideoCodec::H264, vec![0x67]));
+
+        // Single video GOP (8,000 bytes) remains while audio arrives continuously.
+        ring.push_video(make_pkt(0, true, 8_000, 1));
+        for i in 0..100 {
+            let pts_ms = i * 20;
+            ring.push_audio(0, make_pkt(pts_ms, true, 500, 0x10));
+            ring.push_audio(1, make_pkt(pts_ms, true, 500, 0x20));
+            assert!(
+                ring.bytes_used() <= max_bytes,
+                "bytes_used {} exceeded max_bytes {} at iter {}",
+                ring.bytes_used(),
+                max_bytes,
+                i
+            );
+        }
+
+        // The single video GOP is preserved and newest audio fits within budget.
+        let clip = ring.snapshot(150).expect("single GOP must remain");
+        assert_eq!(clip.video.len(), 1);
+        assert_eq!(clip.video[0].pts, 0);
+        assert!(!clip.audio[0].is_empty());
+        assert!(!clip.audio[1].is_empty());
+        assert_eq!(clip.audio[0].last().unwrap().pts, 99 * 20 * (SECOND / 1000));
+
+        // When 2 GOPs exist and audio pushes over budget, oldest video GOP is dropped first.
+        let mut ring2 = RingBuffer::new(150, 20_000);
+        ring2.reconfigure(150, 20_000, vec!["Mix".into()]);
+        ring2.set_format(sample_format(VideoCodec::H264, vec![0x67]));
+        ring2.push_video(make_pkt(0, true, 9_000, 1));
+        ring2.push_video(make_pkt(2_000, true, 9_000, 2));
+        ring2.push_audio(0, make_pkt(2_000, true, 3_000, 0x33));
+        assert!(ring2.bytes_used() <= 20_000);
+        let clip2 = ring2.snapshot(150).expect("second GOP must remain");
+        assert_eq!(clip2.video.len(), 1);
+        assert_eq!(clip2.video[0].pts, 2 * SECOND);
+        assert_eq!(clip2.audio[0].len(), 1);
+
+        // When a single huge video GOP alone exceeds max_bytes, incoming audio is evicted cleanly
+        // without panicking and does not accumulate unboundedly.
+        ring2.push_video(make_pkt(4_000, true, 30_000, 3));
+        for i in 0..20 {
+            ring2.push_audio(0, make_pkt(4_000 + i * 20, true, 1_000, 0x44));
+        }
+        assert_eq!(ring2.bytes_used(), 30_000);
+        let clip3 = ring2.snapshot(150).expect("huge single GOP must remain");
+        assert_eq!(clip3.video.len(), 1);
+        assert!(clip3.audio[0].is_empty());
+    }
+
+    #[test]
+    fn chunked_slab_reclaims_empty_sealed_tail_chunks() {
+        // 1. Oversized tail chunk becomes empty while an older chunk is still pinned.
+        let mut ring = RingBuffer::new(150, 64 * 1024 * 1024);
+        ring.reconfigure(150, 64 * 1024 * 1024, vec!["Mix".into()]);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x40]));
+
+        // Pin chunk 0 with a small video keyframe.
+        ring.push_video(make_pkt(0, true, 4_096, 1));
+        let base_alloc = ring.allocated_bytes();
+        assert_eq!(base_alloc, CHUNK_SIZE);
+
+        // Allocate an oversized tail chunk (> CHUNK_SIZE) via audio, then lower max_bytes so
+        // only the oversized audio packet is evicted while chunk 0 remains pinned.
+        let oversized_len = CHUNK_SIZE + 65_536;
+        ring.push_audio(0, make_pkt(100, true, oversized_len, 0xAA));
+        assert_eq!(ring.allocated_bytes(), CHUNK_SIZE + oversized_len);
+
+        ring.reconfigure(150, CHUNK_SIZE, vec!["Mix".into()]);
+        assert_eq!(ring.bytes_used(), 4_096);
+        assert_eq!(
+            ring.allocated_bytes(),
+            CHUNK_SIZE,
+            "empty oversized tail chunk must be reclaimed immediately"
+        );
+
+        // 2. Snapshot-sealed tail chunk becomes empty while chunk 0 stays pinned and snapshot lives.
+        ring.reconfigure(150, 64 * 1024 * 1024, vec!["Mix".into()]);
+        let snap0 = ring.snapshot(150).expect("snap0 pins chunk 0");
+        // Push audio into a brand-new chunk 1 (because chunk 0 is shared with snap0).
+        ring.push_audio(0, make_pkt(200, true, 16_384, 0xBB));
+        let snap1 = ring.snapshot(150).expect("snap1 seals tail chunk 1");
+        assert_eq!(ring.allocated_bytes(), 2 * CHUNK_SIZE);
+
+        // Evict the audio packet in sealed tail chunk 1 while snap1 still holds an Arc to it.
+        ring.reconfigure(150, 8_192, vec!["Mix".into()]);
+        assert_eq!(ring.bytes_used(), 4_096);
+        assert_eq!(
+            ring.allocated_bytes(),
+            CHUNK_SIZE,
+            "empty snapshot-sealed tail chunk must be dropped from slab immediately"
+        );
+        // Live snapshots remain completely valid and unmodified.
+        assert_eq!(snap0.slice(&snap0.video[0]), vec![1u8; 4_096].as_slice());
+        assert_eq!(snap1.slice(&snap1.audio[0][0]), vec![0xBBu8; 16_384].as_slice());
+
+        // Subsequent pushes after tail reclamation keep chunk IDs consecutive and snapshots intact.
+        ring.reconfigure(150, 64 * 1024 * 1024, vec!["Mix".into()]);
+        ring.push_video(make_pkt(1_000, false, 8_192, 2));
+        ring.push_audio(0, make_pkt(1_000, true, 1_024, 0xCC));
+        let snap2 = ring.snapshot(150).expect("snap2 after tail reclamation");
+        assert_eq!(snap2.video.len(), 2);
+        assert_eq!(snap2.slice(&snap2.video[1]), vec![2u8; 8_192].as_slice());
+        assert_eq!(snap2.slice(&snap2.audio[0][0]), vec![0xCCu8; 1_024].as_slice());
     }
 }

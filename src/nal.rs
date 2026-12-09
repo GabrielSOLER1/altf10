@@ -197,34 +197,45 @@ impl<'a> Iterator for AnnexBIter<'a> {
 
 /// Split an Annex-B byte stream into individual NAL units (without start codes).
 ///
-/// Accurately handles both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes
-/// without leaking the leading `0x00` of a 4-byte start code into the previous NAL.
+/// Accurately handles 3-byte (`00 00 01`), 4-byte (`00 00 00 01`), and longer zero-padded
+/// (`00 00 00 00+ 01`) start codes without leaking leading `0x00` bytes into the previous NAL.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     AnnexBIter::new(data).collect()
 }
 
-/// Find the next 4-byte (`00 00 00 01`) or 3-byte (`00 00 01`) start code at or after `from`.
+/// Find the next Annex-B start code (`00 00 01` with any number of preceding `00` bytes)
+/// at or after `from`.
 ///
 /// Returns `(start_code_offset, first_byte_after_start_code)`.
-/// Checks 4-byte start codes before 3-byte start codes at each position so that
-/// `[0, 0, 0, 1]` is never misread as a trailing `0x00` byte followed by `[0, 0, 1]`.
+/// Walks back across all contiguous `0x00` bytes immediately preceding `00 00 01` (4-byte
+/// start codes and Annex-B §B.1.2 zero-byte runs of >=5 zeros) so leading `0x00` bytes never
+/// leak into the previous NAL/SPS/PPS. Uses a 3-byte skip whenever `data[i + 2] > 1`.
 #[inline]
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let len = data.len();
-    if from + 3 > len {
+    if len.saturating_sub(from) < 3 {
         return None;
     }
     let mut i = from;
     while i + 2 < len {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if i + 3 < len && data[i + 2] == 0 && data[i + 3] == 1 {
-                return Some((i, i + 4));
+        let b2 = data[i + 2];
+        if b2 > 1 {
+            // `data[i + 2]` cannot be part of any start code covering `i..=i+2`.
+            i += 3;
+        } else if b2 == 1 {
+            if data[i] == 0 && data[i + 1] == 0 {
+                let mut sc_start = i;
+                while sc_start > from && data[sc_start - 1] == 0 {
+                    sc_start -= 1;
+                }
+                return Some((sc_start, i + 3));
             }
-            if data[i + 2] == 1 {
-                return Some((i, i + 3));
-            }
+            // `data[i + 2] == 1` cannot be a leading `0x00` of a subsequent start code.
+            i += 3;
+        } else {
+            // `data[i + 2] == 0`: advance by 1 if `data[i + 1] == 0`, else 2.
+            i += if data[i + 1] == 0 { 1 } else { 2 };
         }
-        i += 1;
     }
     None
 }
@@ -742,7 +753,7 @@ fn parse_av1_sequence_header(payload: &[u8], raw_obu: &[u8]) -> Av1Config {
 }
 
 /// Strip RBSP emulation-prevention bytes (`00 00 03` -> `00 00`) per ITU-T H.264/H.265 §7.3.1.
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+pub(crate) fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zero_count = 0u32;
 
@@ -917,24 +928,24 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
 }
 
 /// MSB-first bitstream reader for RBSP and AV1 OBU parsing.
-struct BitReader<'a> {
+pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn remaining_bits(&self) -> usize {
+    pub(crate) fn remaining_bits(&self) -> usize {
         self.data
             .len()
             .saturating_mul(8)
             .saturating_sub(self.bit_pos)
     }
 
-    fn skip_bits(&mut self, n: usize) -> bool {
+    pub(crate) fn skip_bits(&mut self, n: usize) -> bool {
         if n > self.remaining_bits() {
             return false;
         }
@@ -942,7 +953,7 @@ impl<'a> BitReader<'a> {
         true
     }
 
-    fn read_bits(&mut self, n: usize) -> Option<u64> {
+    pub(crate) fn read_bits(&mut self, n: usize) -> Option<u64> {
         if n == 0 {
             return Some(0);
         }
@@ -960,7 +971,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read an unsigned Exp-Golomb coded integer `ue(v)`.
-    fn read_ue(&mut self) -> Option<u64> {
+    pub(crate) fn read_ue(&mut self) -> Option<u64> {
         let mut leading_zeros = 0usize;
         loop {
             let bit = self.read_bits(1)?;
@@ -980,7 +991,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read an AV1 variable-length unsigned integer `uvlc()` (AV1 spec §4.10.3).
-    fn read_uvlc(&mut self) -> Option<u64> {
+    pub(crate) fn read_uvlc(&mut self) -> Option<u64> {
         let mut leading_zeros = 0usize;
         loop {
             let done = self.read_bits(1)?;
@@ -1370,5 +1381,100 @@ mod tests {
         assert!(cfg.chroma_subsampling_y);
         assert_eq!(cfg.chroma_sample_position, 0);
         assert_eq!(cfg.seq_header_obu, short_seq);
+    }
+
+    #[test]
+    fn split_annex_b_handles_long_zero_runs_without_leaking() {
+        // 5, 6, 8, and 12 zero bytes preceding 0x01 (Annex-B leading/trailing_zero_8bits).
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00; 7]);
+        stream.push(0x01);
+        stream.extend_from_slice(&[0x67, 0x64, 0x00, 0x28]); // SPS
+        stream.extend_from_slice(&[0x00; 5]);
+        stream.push(0x01);
+        stream.extend_from_slice(&[0x68, 0xEE, 0x3C, 0x80]); // PPS
+        stream.extend_from_slice(&[0x00; 6]);
+        stream.push(0x01);
+        stream.extend_from_slice(&[0x00; 8]); // consecutive start code with empty NAL
+        stream.push(0x01);
+        stream.extend_from_slice(&[0x65, 0x88, 0x00, 0x00, 0x03, 0x84]); // IDR with EPB
+        stream.extend_from_slice(&[0x00; 12]);
+        stream.push(0x01);
+        stream.extend_from_slice(&[0x41, 0x9A]); // non-IDR
+
+        let nals = split_annex_b(&stream);
+        assert_eq!(nals.len(), 4);
+        assert_eq!(nals[0], &[0x67, 0x64, 0x00, 0x28]);
+        assert_eq!(nals[1], &[0x68, 0xEE, 0x3C, 0x80]);
+        assert_eq!(nals[2], &[0x65, 0x88, 0x00, 0x00, 0x03, 0x84]);
+        assert_eq!(nals[3], &[0x41, 0x9A]);
+
+        let cfg = extract_h264_config(&stream).expect("extract_h264_config must succeed");
+        assert_eq!(cfg.sps, vec![0x67, 0x64, 0x00, 0x28]);
+        assert_eq!(cfg.pps, vec![0x68, 0xEE, 0x3C, 0x80]);
+    }
+
+    #[test]
+    fn find_start_code_matches_reference_across_alignments_and_edge_cases() {
+        fn reference_find(data: &[u8], from: usize) -> Option<(usize, usize)> {
+            let len = data.len();
+            if len.saturating_sub(from) < 3 {
+                return None;
+            }
+            for i in from..=len - 3 {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    let mut sc_start = i;
+                    while sc_start > from && data[sc_start - 1] == 0 {
+                        sc_start -= 1;
+                    }
+                    return Some((sc_start, i + 3));
+                }
+            }
+            None
+        }
+
+        // Edge slices: empty, short, all-zeros, start code at exact end.
+        let fixed_cases: &[&[u8]] = &[
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 0, 1],
+            &[0, 0, 0, 1],
+            &[0, 0, 0, 0, 0, 1],
+            &[0, 0, 0, 0, 0, 0],
+            &[1, 0, 0, 1],
+            &[2, 0, 0, 1],
+            &[0, 1, 0, 0, 1],
+            &[0, 0, 2, 0, 0, 1],
+            &[0, 0, 3, 0, 0, 0, 1],
+            &[0xAA, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+            &[0x67, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x68, 0x00, 0x00, 0x01],
+        ];
+        for &case in fixed_cases {
+            for from in 0..=case.len() {
+                assert_eq!(
+                    find_start_code(case, from),
+                    reference_find(case, from),
+                    "mismatch on case {case:?} from={from}"
+                );
+            }
+        }
+
+        // All alignments mod 3 for 2..=7 leading zeros followed by 0x01.
+        for prefix_len in 0..=9 {
+            for zero_count in 2..=7 {
+                let mut buf = vec![0x55u8; prefix_len];
+                buf.extend(std::iter::repeat_n(0x00u8, zero_count));
+                buf.push(0x01);
+                buf.extend_from_slice(&[0x65, 0x88, 0x00, 0x02, 0x00, 0x01]);
+                for from in 0..=buf.len() {
+                    assert_eq!(
+                        find_start_code(&buf, from),
+                        reference_find(&buf, from),
+                        "mismatch prefix={prefix_len} zeros={zero_count} from={from}"
+                    );
+                }
+            }
+        }
     }
 }

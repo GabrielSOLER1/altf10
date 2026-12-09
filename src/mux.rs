@@ -49,7 +49,9 @@ struct PreparedVideoSample {
 }
 
 struct PreparedAudioTrack {
-    orig_index: usize,
+    /// True for Track 0 (Mix) when non-empty, or the first non-empty audio track otherwise
+    /// so clips are never written with all audio tracks disabled.
+    enabled: bool,
     name: String,
     packets: Vec<PacketRef>,
 }
@@ -146,8 +148,9 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
         ));
     }
 
-    // Collect non-empty audio tracks while preserving original track index semantics
-    // (track 0 = enabled Mix, tracks 1..N = disabled alternate tracks).
+    // Collect non-empty audio tracks. Track 0 (Mix) is marked enabled when present;
+    // if Track 0 has 0 packets while track 1+ has packets, mark the first non-empty
+    // audio track enabled (tkhd flags = 3) so clips aren't muted in players.
     let mut audio_tracks = Vec::new();
     for (orig_idx, track) in clip.audio.iter().enumerate() {
         let packets: Vec<PacketRef> = track.iter().copied().filter(|p| p.len > 0).collect();
@@ -166,8 +169,9 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
                     format!("Track {}", orig_idx + 1)
                 }
             });
+        let enabled = audio_tracks.is_empty();
         audio_tracks.push(PreparedAudioTrack {
-            orig_index: orig_idx,
+            enabled,
             name,
             packets,
         });
@@ -256,7 +260,7 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
     }
 
     // 1. Build `ftyp`.
-    let ftyp = build_ftyp(clip.format.codec);
+    let ftyp = build_ftyp(clip.format.codec)?;
 
     // 2. Build `moov` with placeholder `co64` offsets, recording exact byte positions to patch.
     let mut moov = Vec::with_capacity(4096 + video_samples.len() * 4);
@@ -264,7 +268,7 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
 
     let moov_start = begin_box(&mut moov, b"moov");
     let next_track_id = (2 + audio_tracks.len()) as u32;
-    write_mvhd(&mut moov, movie_duration, next_track_id);
+    write_mvhd(&mut moov, movie_duration, next_track_id)?;
 
     // Video track (track_id = 1)
     write_video_trak(
@@ -279,7 +283,7 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
         video_chunk_size,
         &video_rel_offsets,
         &mut co64_patches,
-    );
+    )?;
 
     // Audio tracks (track_id = 2..)
     for (i, track) in audio_tracks.iter().enumerate() {
@@ -293,10 +297,10 @@ pub fn mux_clip_to_writer<W: Write>(clip: &ClipSnapshot, mut writer: W) -> io::R
             elst_entries,
             &audio_rel_offsets[i],
             &mut co64_patches,
-        );
+        )?;
     }
 
-    end_box(&mut moov, moov_start);
+    end_box(&mut moov, moov_start)?;
 
     // 3. Patch all `co64` entries to exact file offsets pointing inside `mdat` payload.
     let mdat_use_64bit_header = mdat_payload_size + 8 > u64::from(u32::MAX);
@@ -520,108 +524,13 @@ fn apply_av1_ten_bit_fallback(mut cfg: Av1Config, ten_bit: bool) -> Av1Config {
     cfg
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
-    }
-
-    fn remaining_bits(&self) -> usize {
-        self.data
-            .len()
-            .saturating_mul(8)
-            .saturating_sub(self.bit_pos)
-    }
-
-    fn skip_bits(&mut self, n: usize) -> bool {
-        if n > self.remaining_bits() {
-            return false;
-        }
-        self.bit_pos += n;
-        true
-    }
-
-    fn read_bits(&mut self, n: usize) -> Option<u64> {
-        if n == 0 {
-            return Some(0);
-        }
-        if n > 64 || n > self.remaining_bits() {
-            return None;
-        }
-        let mut val = 0u64;
-        for _ in 0..n {
-            let byte = self.data[self.bit_pos >> 3];
-            let shift = 7 - (self.bit_pos & 7);
-            val = (val << 1) | u64::from((byte >> shift) & 1);
-            self.bit_pos += 1;
-        }
-        Some(val)
-    }
-
-    fn read_ue(&mut self) -> Option<u64> {
-        let mut leading_zeros = 0usize;
-        loop {
-            let bit = self.read_bits(1)?;
-            if bit == 1 {
-                break;
-            }
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return None;
-            }
-        }
-        if leading_zeros == 0 {
-            return Some(0);
-        }
-        let suffix = self.read_bits(leading_zeros)?;
-        Some(((1u64 << leading_zeros) - 1) + suffix)
-    }
-
-    fn read_uvlc(&mut self) -> Option<u64> {
-        let mut leading_zeros = 0usize;
-        loop {
-            let done = self.read_bits(1)?;
-            if done != 0 {
-                break;
-            }
-            leading_zeros += 1;
-            if leading_zeros >= 32 {
-                return Some((1u64 << 32) - 1);
-            }
-        }
-        if leading_zeros == 0 {
-            return Some(0);
-        }
-        let value = self.read_bits(leading_zeros)?;
-        Some(value + (1u64 << leading_zeros) - 1)
-    }
-}
-
 /// Returns `true` if `sps_nal` contains complete syntax up through `bit_depth_chroma_minus8`.
 fn hevc_sps_has_bit_depth(sps_nal: &[u8]) -> bool {
     if sps_nal.len() <= 2 {
         return false;
     }
-    let mut rbsp = Vec::with_capacity(sps_nal.len() - 2);
-    let mut zeros = 0u32;
-    for &b in &sps_nal[2..] {
-        if zeros >= 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        rbsp.push(b);
-        if b == 0 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-    }
-
-    let mut br = BitReader::new(&rbsp);
+    let rbsp = nal::unescape_rbsp(&sps_nal[2..]);
+    let mut br = nal::BitReader::new(&rbsp);
     if !br.skip_bits(4) {
         return false;
     }
@@ -686,7 +595,7 @@ fn av1_seq_header_has_color_bitdepth(raw_obu: &[u8]) -> bool {
     let Some(obu) = nal::split_av1_obus(raw_obu).next() else {
         return false;
     };
-    let mut br = BitReader::new(obu.payload);
+    let mut br = nal::BitReader::new(obu.payload);
     // seq_profile (3) + still_picture (1)
     if !br.skip_bits(4) {
         return false;
@@ -936,9 +845,9 @@ fn compute_audio_edit_list(
     )
 }
 
-fn write_edts(buf: &mut Vec<u8>, entries: &[ElstEntry]) {
+fn write_edts(buf: &mut Vec<u8>, entries: &[ElstEntry]) -> io::Result<()> {
     if entries.is_empty() {
-        return;
+        return Ok(());
     }
     let edts_start = begin_box(buf, b"edts");
     let elst_start = begin_box(buf, b"elst");
@@ -950,11 +859,11 @@ fn write_edts(buf: &mut Vec<u8>, entries: &[ElstEntry]) {
         buf.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer = 1
         buf.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction = 0
     }
-    end_box(buf, elst_start);
-    end_box(buf, edts_start);
+    end_box(buf, elst_start)?;
+    end_box(buf, edts_start)
 }
 
-fn build_ftyp(codec: VideoCodec) -> Vec<u8> {
+fn build_ftyp(codec: VideoCodec) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(32);
     let start = begin_box(&mut buf, b"ftyp");
     buf.extend_from_slice(b"isom");
@@ -967,11 +876,11 @@ fn build_ftyp(codec: VideoCodec) -> Vec<u8> {
         VideoCodec::Av1 => buf.extend_from_slice(b"av01"),
     }
     buf.extend_from_slice(b"mp41");
-    end_box(&mut buf, start);
-    buf
+    end_box(&mut buf, start)?;
+    Ok(buf)
 }
 
-fn write_mvhd(buf: &mut Vec<u8>, duration: u64, next_track_id: u32) {
+fn write_mvhd(buf: &mut Vec<u8>, duration: u64, next_track_id: u32) -> io::Result<()> {
     let start = begin_box(buf, b"mvhd");
     if duration <= u64::from(u32::MAX) {
         buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
@@ -994,7 +903,7 @@ fn write_mvhd(buf: &mut Vec<u8>, duration: u64, next_track_id: u32) {
     }
     buf.extend_from_slice(&[0u8; 24]); // pre_defined
     buf.extend_from_slice(&next_track_id.to_be_bytes());
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1007,7 +916,7 @@ fn write_tkhd(
     volume: u16,
     width: u32,
     height: u32,
-) {
+) -> io::Result<()> {
     let start = begin_box(buf, b"tkhd");
     let flag_bytes = flags.to_be_bytes();
     if duration <= u64::from(u32::MAX) {
@@ -1037,10 +946,10 @@ fn write_tkhd(
     }
     buf.extend_from_slice(&(width << 16).to_be_bytes());
     buf.extend_from_slice(&(height << 16).to_be_bytes());
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_mdhd(buf: &mut Vec<u8>, timescale: u32, duration: u64) {
+fn write_mdhd(buf: &mut Vec<u8>, timescale: u32, duration: u64) -> io::Result<()> {
     let start = begin_box(buf, b"mdhd");
     if duration <= u64::from(u32::MAX) {
         buf.extend_from_slice(&[0, 0, 0, 0]);
@@ -1057,10 +966,10 @@ fn write_mdhd(buf: &mut Vec<u8>, timescale: u32, duration: u64) {
     }
     buf.extend_from_slice(&LANG_UND.to_be_bytes());
     buf.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_hdlr(buf: &mut Vec<u8>, handler_type: &[u8; 4], name: &str) {
+fn write_hdlr(buf: &mut Vec<u8>, handler_type: &[u8; 4], name: &str) -> io::Result<()> {
     let start = begin_box(buf, b"hdlr");
     buf.extend_from_slice(&[0, 0, 0, 0]); // version + flags
     buf.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
@@ -1068,19 +977,19 @@ fn write_hdlr(buf: &mut Vec<u8>, handler_type: &[u8; 4], name: &str) {
     buf.extend_from_slice(&[0u8; 12]); // reserved
     buf.extend_from_slice(name.as_bytes());
     buf.push(0); // null-terminated UTF-8 string
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_dinf(buf: &mut Vec<u8>) {
+fn write_dinf(buf: &mut Vec<u8>) -> io::Result<()> {
     let dinf_start = begin_box(buf, b"dinf");
     let dref_start = begin_box(buf, b"dref");
     buf.extend_from_slice(&[0, 0, 0, 0]); // version + flags
     buf.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
     let url_start = begin_box(buf, b"url ");
     buf.extend_from_slice(&[0, 0, 0, 1]); // flags = 1 (self-contained in same file)
-    end_box(buf, url_start);
-    end_box(buf, dref_start);
-    end_box(buf, dinf_start);
+    end_box(buf, url_start)?;
+    end_box(buf, dref_start)?;
+    end_box(buf, dinf_start)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1096,13 +1005,13 @@ fn write_video_trak(
     chunk_size: usize,
     rel_offsets: &[u64],
     co64_patches: &mut Vec<(usize, u64)>,
-) {
+) -> io::Result<()> {
     let trak_start = begin_box(buf, b"trak");
-    write_tkhd(buf, 1, 3, video_duration, 0, 0, width, height);
+    write_tkhd(buf, 1, 3, video_duration, 0, 0, width, height)?;
 
     let mdia_start = begin_box(buf, b"mdia");
-    write_mdhd(buf, VIDEO_TIMESCALE, video_duration);
-    write_hdlr(buf, b"vide", "VideoHandler");
+    write_mdhd(buf, VIDEO_TIMESCALE, video_duration)?;
+    write_hdlr(buf, b"vide", "VideoHandler")?;
 
     let minf_start = begin_box(buf, b"minf");
 
@@ -1110,9 +1019,9 @@ fn write_video_trak(
     let vmhd_start = begin_box(buf, b"vmhd");
     buf.extend_from_slice(&[0, 0, 0, 1]);
     buf.extend_from_slice(&[0u8; 8]); // graphicsmode (2) + opcolor (6)
-    end_box(buf, vmhd_start);
+    end_box(buf, vmhd_start)?;
 
-    write_dinf(buf);
+    write_dinf(buf)?;
 
     let stbl_start = begin_box(buf, b"stbl");
 
@@ -1143,34 +1052,78 @@ fn write_video_trak(
     buf.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined = -1
 
     match codec_cfg {
-        VideoCodecConfig::H264(cfg) => write_avcc(buf, cfg),
-        VideoCodecConfig::Hevc(cfg) => write_hvcc(buf, cfg),
-        VideoCodecConfig::Av1(cfg) => write_av1c(buf, cfg),
+        VideoCodecConfig::H264(cfg) => write_avcc(buf, cfg)?,
+        VideoCodecConfig::Hevc(cfg) => write_hvcc(buf, cfg)?,
+        VideoCodecConfig::Av1(cfg) => write_av1c(buf, cfg)?,
     }
-    write_colr_bt709(buf);
-    end_box(buf, entry_start);
-    end_box(buf, stsd_start);
+    write_colr_bt709(buf)?;
+    end_box(buf, entry_start)?;
+    end_box(buf, stsd_start)?;
 
-    write_stts(buf, stts);
+    write_stts(buf, stts)?;
 
     if !sync_samples.is_empty() {
-        write_stss(buf, sync_samples);
+        write_stss(buf, sync_samples)?;
     }
 
-    write_stsc(buf, samples.len(), chunk_size);
-    write_stsz_video(buf, samples);
-    write_co64(buf, rel_offsets, co64_patches);
+    write_stsc(buf, samples.len(), chunk_size)?;
+    write_stsz_video(buf, samples)?;
+    write_co64(buf, rel_offsets, co64_patches)?;
 
-    end_box(buf, stbl_start);
-    end_box(buf, minf_start);
-    end_box(buf, mdia_start);
-    end_box(buf, trak_start);
+    end_box(buf, stbl_start)?;
+    end_box(buf, minf_start)?;
+    end_box(buf, mdia_start)?;
+    end_box(buf, trak_start)
 }
 
-fn write_avcc(buf: &mut Vec<u8>, cfg: &H264Config) {
+/// Returns true if `profile_idc` carries extended chroma/bit-depth fields per
+/// ITU-T H.264 §7.3.2.1.1 and ISO/IEC 14496-15 §5.3.3.1.2.
+#[inline]
+fn is_h264_extended_profile(profile_idc: u8) -> bool {
+    matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    )
+}
+
+/// Parse `(chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8)` from an H.264 SPS
+/// NAL unit (raw NAL bytes without Annex-B start code). Falls back to 4:2:0 8-bit `(1, 0, 0)` if
+/// the SPS is truncated before those syntax elements.
+fn parse_h264_sps_ext_fields(sps_nal: &[u8]) -> (u8, u8, u8) {
+    if sps_nal.len() <= 4 {
+        return (1, 0, 0);
+    }
+    let rbsp = nal::unescape_rbsp(&sps_nal[1..]);
+    let mut br = nal::BitReader::new(&rbsp);
+    // profile_idc (8) + constraint_set_flags/reserved (8) + level_idc (8)
+    if !br.skip_bits(24) {
+        return (1, 0, 0);
+    }
+    // seq_parameter_set_id
+    if br.read_ue().is_none() {
+        return (1, 0, 0);
+    }
+    let Some(chroma_format_idc) = br.read_ue() else {
+        return (1, 0, 0);
+    };
+    if chroma_format_idc == 3 && !br.skip_bits(1) {
+        // separate_colour_plane_flag
+        return (3, 0, 0);
+    }
+    let bit_depth_luma_minus8 = br.read_ue().unwrap_or(0).min(7) as u8;
+    let bit_depth_chroma_minus8 = br.read_ue().unwrap_or(0).min(7) as u8;
+    (
+        chroma_format_idc.min(3) as u8,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+    )
+}
+
+fn write_avcc(buf: &mut Vec<u8>, cfg: &H264Config) -> io::Result<()> {
     let start = begin_box(buf, b"avcC");
+    let profile_idc = cfg.sps.get(1).copied().unwrap_or(100);
     buf.push(1); // configurationVersion
-    buf.push(cfg.sps.get(1).copied().unwrap_or(100)); // AVCProfileIndication
+    buf.push(profile_idc); // AVCProfileIndication
     buf.push(cfg.sps.get(2).copied().unwrap_or(0)); // profile_compatibility
     buf.push(cfg.sps.get(3).copied().unwrap_or(41)); // AVCLevelIndication
     buf.push(0xFF); // 6 reserved '1' bits + lengthSizeMinusOne = 3 (4-byte length)
@@ -1180,11 +1133,20 @@ fn write_avcc(buf: &mut Vec<u8>, cfg: &H264Config) {
     buf.push(1); // numOfPictureParameterSets = 1
     buf.extend_from_slice(&(cfg.pps.len() as u16).to_be_bytes());
     buf.extend_from_slice(&cfg.pps);
-    end_box(buf, start);
+    // ISO/IEC 14496-15 §5.3.3.1.2 extended bytes for High / extended H.264 profiles.
+    if is_h264_extended_profile(profile_idc) {
+        let (chroma_format, bit_depth_luma_minus8, bit_depth_chroma_minus8) =
+            parse_h264_sps_ext_fields(&cfg.sps);
+        buf.push(0xFC | (chroma_format & 0x03)); // 6 reserved '1' bits + chroma_format
+        buf.push(0xF8 | (bit_depth_luma_minus8 & 0x07)); // 5 reserved '1' bits + bit_depth_luma_minus8
+        buf.push(0xF8 | (bit_depth_chroma_minus8 & 0x07)); // 5 reserved '1' bits + bit_depth_chroma_minus8
+        buf.push(0x00); // numOfSequenceParameterSetExt = 0
+    }
+    end_box(buf, start)
 }
 
 /// Write an ISO/IEC 14496-15 §8.3.3.1.2 `hvcC` box (23-byte header + 3 NAL arrays: VPS/SPS/PPS).
-fn write_hvcc(buf: &mut Vec<u8>, cfg: &HevcConfig) {
+fn write_hvcc(buf: &mut Vec<u8>, cfg: &HevcConfig) -> io::Result<()> {
     let start = begin_box(buf, b"hvcC");
     // Byte 0: configurationVersion = 1
     buf.push(1);
@@ -1224,7 +1186,7 @@ fn write_hvcc(buf: &mut Vec<u8>, cfg: &HevcConfig) {
     // Array 2: PPS (type 34), array_completeness = 1
     write_hvcc_nal_array(buf, 34, &cfg.pps);
 
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 fn write_hvcc_nal_array(buf: &mut Vec<u8>, nal_type: u8, nalu: &[u8]) {
@@ -1235,7 +1197,7 @@ fn write_hvcc_nal_array(buf: &mut Vec<u8>, nal_type: u8, nalu: &[u8]) {
 }
 
 /// Write an AV1 ISO BMFF §2.3.3 `av1C` box (4-byte configuration header + Sequence Header OBU).
-fn write_av1c(buf: &mut Vec<u8>, cfg: &Av1Config) {
+fn write_av1c(buf: &mut Vec<u8>, cfg: &Av1Config) -> io::Result<()> {
     let start = begin_box(buf, b"av1C");
     // Byte 0: marker (1) = 1 | version (7) = 1
     buf.push(0x81);
@@ -1255,19 +1217,19 @@ fn write_av1c(buf: &mut Vec<u8>, cfg: &Av1Config) {
     buf.push(0x00);
     // configOBUs: Sequence Header OBU
     buf.extend_from_slice(&cfg.seq_header_obu);
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 /// Write an ISO/IEC 14496-12 §12.1.5 `colr` (`nclx`) box signalling BT.709 limited (TV) range
 /// (19 bytes total), matching `ID3D11VideoProcessor`'s BT.709 studio-range output.
-fn write_colr_bt709(buf: &mut Vec<u8>) {
+fn write_colr_bt709(buf: &mut Vec<u8>) -> io::Result<()> {
     let start = begin_box(buf, b"colr");
     buf.extend_from_slice(b"nclx"); // colour_type
     buf.extend_from_slice(&1u16.to_be_bytes()); // colour_primaries = BT.709
     buf.extend_from_slice(&1u16.to_be_bytes()); // transfer_characteristics = BT.709
     buf.extend_from_slice(&1u16.to_be_bytes()); // matrix_coefficients = BT.709
     buf.push(0x00); // full_range_flag = 0 (limited / TV range 16..235)
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 fn write_audio_trak(
@@ -1278,19 +1240,20 @@ fn write_audio_trak(
     elst_entries: &[ElstEntry],
     rel_offsets: &[u64],
     co64_patches: &mut Vec<(usize, u64)>,
-) {
+) -> io::Result<()> {
     let trak_start = begin_box(buf, b"trak");
 
-    // Track 0 (Mix): enabled + in_movie (3). Tracks 1..N: in_movie only (2).
-    // All audio tracks share alternate_group = 1 so players play only Mix while NLEs import all.
-    let flags = if track.orig_index == 0 { 3 } else { 2 };
-    write_tkhd(buf, track_id, flags, tkhd_duration, 1, 0x0100, 0, 0);
-    write_edts(buf, elst_entries);
+    // First non-empty audio track (Track 0 Mix when present, otherwise first non-empty track):
+    // enabled + in_movie (3). Remaining tracks: in_movie only (2).
+    // All audio tracks share alternate_group = 1 so players play only the enabled track while NLEs import all.
+    let flags = if track.enabled { 3 } else { 2 };
+    write_tkhd(buf, track_id, flags, tkhd_duration, 1, 0x0100, 0, 0)?;
+    write_edts(buf, elst_entries)?;
 
     let mdia_start = begin_box(buf, b"mdia");
     let media_duration = track.packets.len() as u64 * u64::from(AAC_FRAME_SAMPLES);
-    write_mdhd(buf, AUDIO_SAMPLE_RATE, media_duration);
-    write_hdlr(buf, b"soun", &track.name);
+    write_mdhd(buf, AUDIO_SAMPLE_RATE, media_duration)?;
+    write_hdlr(buf, b"soun", &track.name)?;
 
     let minf_start = begin_box(buf, b"minf");
 
@@ -1298,9 +1261,9 @@ fn write_audio_trak(
     let smhd_start = begin_box(buf, b"smhd");
     buf.extend_from_slice(&[0, 0, 0, 0]); // version + flags
     buf.extend_from_slice(&[0u8; 4]); // balance (2) + reserved (2)
-    end_box(buf, smhd_start);
+    end_box(buf, smhd_start)?;
 
-    write_dinf(buf);
+    write_dinf(buf)?;
 
     let stbl_start = begin_box(buf, b"stbl");
 
@@ -1317,32 +1280,32 @@ fn write_audio_trak(
     buf.extend_from_slice(&16u16.to_be_bytes()); // samplesize = 16 bits
     buf.extend_from_slice(&[0u8; 4]); // pre_defined + reserved
     buf.extend_from_slice(&(AUDIO_SAMPLE_RATE << 16).to_be_bytes());
-    write_esds(buf, track_id as u16);
-    end_box(buf, mp4a_start);
+    write_esds(buf, track_id as u16)?;
+    end_box(buf, mp4a_start)?;
 
-    end_box(buf, stsd_start);
+    end_box(buf, stsd_start)?;
 
-    write_stts(buf, &[(track.packets.len() as u32, AAC_FRAME_SAMPLES)]);
-    write_stsc(buf, track.packets.len(), AUDIO_CHUNK_SAMPLES);
-    write_stsz_audio(buf, &track.packets);
-    write_co64(buf, rel_offsets, co64_patches);
+    write_stts(buf, &[(track.packets.len() as u32, AAC_FRAME_SAMPLES)])?;
+    write_stsc(buf, track.packets.len(), AUDIO_CHUNK_SAMPLES)?;
+    write_stsz_audio(buf, &track.packets)?;
+    write_co64(buf, rel_offsets, co64_patches)?;
 
-    end_box(buf, stbl_start);
-    end_box(buf, minf_start);
-    end_box(buf, mdia_start);
+    end_box(buf, stbl_start)?;
+    end_box(buf, minf_start)?;
+    end_box(buf, mdia_start)?;
 
     // Track display name in `udta` -> `name` for video editors.
     let udta_start = begin_box(buf, b"udta");
     let name_start = begin_box(buf, b"name");
     buf.extend_from_slice(track.name.as_bytes());
-    end_box(buf, name_start);
-    end_box(buf, udta_start);
+    end_box(buf, name_start)?;
+    end_box(buf, udta_start)?;
 
-    end_box(buf, trak_start);
+    end_box(buf, trak_start)
 }
 
 /// Write `esds` box for 48 kHz stereo AAC-LC (`AudioSpecificConfig = [0x11, 0x90]`).
-fn write_esds(buf: &mut Vec<u8>, es_id: u16) {
+fn write_esds(buf: &mut Vec<u8>, es_id: u16) -> io::Result<()> {
     let start = begin_box(buf, b"esds");
     buf.extend_from_slice(&[0, 0, 0, 0]); // version + flags
 
@@ -1371,10 +1334,10 @@ fn write_esds(buf: &mut Vec<u8>, es_id: u16) {
     buf.push(1);
     buf.push(0x02);
 
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_stts(buf: &mut Vec<u8>, entries: &[(u32, u32)]) {
+fn write_stts(buf: &mut Vec<u8>, entries: &[(u32, u32)]) -> io::Result<()> {
     let start = begin_box(buf, b"stts");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -1382,20 +1345,20 @@ fn write_stts(buf: &mut Vec<u8>, entries: &[(u32, u32)]) {
         buf.extend_from_slice(&count.to_be_bytes());
         buf.extend_from_slice(&delta.to_be_bytes());
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_stss(buf: &mut Vec<u8>, sync_samples: &[u32]) {
+fn write_stss(buf: &mut Vec<u8>, sync_samples: &[u32]) -> io::Result<()> {
     let start = begin_box(buf, b"stss");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(&(sync_samples.len() as u32).to_be_bytes());
     for &idx in sync_samples {
         buf.extend_from_slice(&idx.to_be_bytes());
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_stsc(buf: &mut Vec<u8>, total_samples: usize, chunk_size: usize) {
+fn write_stsc(buf: &mut Vec<u8>, total_samples: usize, chunk_size: usize) -> io::Result<()> {
     let start = begin_box(buf, b"stsc");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     if total_samples == 0 {
@@ -1425,10 +1388,10 @@ fn write_stsc(buf: &mut Vec<u8>, total_samples: usize, chunk_size: usize) {
             buf.extend_from_slice(&1u32.to_be_bytes());
         }
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_stsz_video(buf: &mut Vec<u8>, samples: &[PreparedVideoSample]) {
+fn write_stsz_video(buf: &mut Vec<u8>, samples: &[PreparedVideoSample]) -> io::Result<()> {
     let start = begin_box(buf, b"stsz");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(&0u32.to_be_bytes()); // sample_size = 0 (variable)
@@ -1436,10 +1399,10 @@ fn write_stsz_video(buf: &mut Vec<u8>, samples: &[PreparedVideoSample]) {
     for s in samples {
         buf.extend_from_slice(&s.mp4_len.to_be_bytes());
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
-fn write_stsz_audio(buf: &mut Vec<u8>, packets: &[PacketRef]) {
+fn write_stsz_audio(buf: &mut Vec<u8>, packets: &[PacketRef]) -> io::Result<()> {
     let start = begin_box(buf, b"stsz");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(&0u32.to_be_bytes());
@@ -1447,14 +1410,14 @@ fn write_stsz_audio(buf: &mut Vec<u8>, packets: &[PacketRef]) {
     for pkt in packets {
         buf.extend_from_slice(&pkt.len.to_be_bytes());
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 fn write_co64(
     buf: &mut Vec<u8>,
     rel_offsets: &[u64],
     co64_patches: &mut Vec<(usize, u64)>,
-) {
+) -> io::Result<()> {
     let start = begin_box(buf, b"co64");
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(&(rel_offsets.len() as u32).to_be_bytes());
@@ -1463,7 +1426,7 @@ fn write_co64(
         buf.extend_from_slice(&0u64.to_be_bytes()); // patched once moov size is finalized
         co64_patches.push((patch_pos, rel_off));
     }
-    end_box(buf, start);
+    end_box(buf, start)
 }
 
 #[inline]
@@ -1475,9 +1438,14 @@ fn begin_box(buf: &mut Vec<u8>, tag: &[u8; 4]) -> usize {
 }
 
 #[inline]
-fn end_box(buf: &mut [u8], start: usize) {
-    let size = (buf.len() - start) as u32;
+fn end_box(buf: &mut [u8], start: usize) -> io::Result<()> {
+    let size = buf
+        .len()
+        .checked_sub(start)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "MP4 box size out of u32 range"))?;
     buf[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2478,5 +2446,244 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].0 >= 1);
         assert_eq!(entries[0].1, (2 * u64::from(AAC_FRAME_SAMPLES) - 1) as i64);
+    }
+
+    /// Helper to encode Exp-Golomb `ue(v)` bits into an MSB-first bit buffer.
+    fn push_ue(bits: &mut Vec<u8>, val: u32) {
+        let code_num = val + 1;
+        let num_bits = 32 - code_num.leading_zeros();
+        for _ in 0..(num_bits - 1) {
+            bits.push(0);
+        }
+        for i in (0..num_bits).rev() {
+            bits.push(((code_num >> i) & 1) as u8);
+        }
+    }
+
+    /// Build a minimal valid H.264 SPS NAL with the given profile and optional extended fields.
+    fn build_h264_sps(
+        profile_idc: u8,
+        chroma_format_idc: Option<u32>,
+        bit_depth_luma_minus8: u32,
+        bit_depth_chroma_minus8: u32,
+    ) -> Vec<u8> {
+        let mut nal = vec![0x67, profile_idc, 0x00, 0x2A];
+        let mut bits = Vec::new();
+        push_ue(&mut bits, 0); // seq_parameter_set_id
+        if let Some(cf) = chroma_format_idc {
+            push_ue(&mut bits, cf);
+            if cf == 3 {
+                bits.push(0); // separate_colour_plane_flag
+            }
+            push_ue(&mut bits, bit_depth_luma_minus8);
+            push_ue(&mut bits, bit_depth_chroma_minus8);
+        }
+        bits.push(1); // rbsp_stop_one_bit
+        while !bits.len().is_multiple_of(8) {
+            bits.push(0);
+        }
+        for chunk in bits.as_chunks::<8>().0 {
+            nal.push(chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b));
+        }
+        nal
+    }
+
+    #[test]
+    fn avcc_emits_extended_bytes_for_high_profiles_and_omits_for_baseline_main() {
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+
+        // 1. High (100), 4:2:0, 8-bit -> [0xFD, 0xF8, 0xF8, 0x00]
+        let sps_high = build_h264_sps(100, Some(1), 0, 0);
+        let mut buf = Vec::new();
+        write_avcc(
+            &mut buf,
+            &H264Config {
+                sps: sps_high.clone(),
+                pps: pps.clone(),
+            },
+        )
+        .unwrap();
+        let boxes = parse_boxes(&buf, 0);
+        let avcc = &boxes[0].payload;
+        let base_len = 11 + sps_high.len() + pps.len();
+        assert_eq!(avcc.len(), base_len + 4);
+        assert_eq!(&avcc[base_len..], &[0xFD, 0xF8, 0xF8, 0x00]);
+
+        // 2. High 10 (110), 4:2:0, 10-bit -> [0xFD, 0xFA, 0xFA, 0x00]
+        let sps_high10 = build_h264_sps(110, Some(1), 2, 2);
+        buf.clear();
+        write_avcc(
+            &mut buf,
+            &H264Config {
+                sps: sps_high10.clone(),
+                pps: pps.clone(),
+            },
+        )
+        .unwrap();
+        let boxes = parse_boxes(&buf, 0);
+        let avcc = &boxes[0].payload;
+        let base_len = 11 + sps_high10.len() + pps.len();
+        assert_eq!(avcc.len(), base_len + 4);
+        assert_eq!(&avcc[base_len..], &[0xFD, 0xFA, 0xFA, 0x00]);
+
+        // 3. High 4:2:2 (122), 4:2:2, 10-bit -> [0xFE, 0xFA, 0xFA, 0x00]
+        let sps_422 = build_h264_sps(122, Some(2), 2, 2);
+        buf.clear();
+        write_avcc(
+            &mut buf,
+            &H264Config {
+                sps: sps_422.clone(),
+                pps: pps.clone(),
+            },
+        )
+        .unwrap();
+        let boxes = parse_boxes(&buf, 0);
+        let avcc = &boxes[0].payload;
+        let base_len = 11 + sps_422.len() + pps.len();
+        assert_eq!(avcc.len(), base_len + 4);
+        assert_eq!(&avcc[base_len..], &[0xFE, 0xFA, 0xFA, 0x00]);
+
+        // 4. High 4:4:4 Predictive (244), 4:4:4, 10-bit luma / 8-bit chroma -> [0xFF, 0xFA, 0xF8, 0x00]
+        let sps_444 = build_h264_sps(244, Some(3), 2, 0);
+        buf.clear();
+        write_avcc(
+            &mut buf,
+            &H264Config {
+                sps: sps_444.clone(),
+                pps: pps.clone(),
+            },
+        )
+        .unwrap();
+        let boxes = parse_boxes(&buf, 0);
+        let avcc = &boxes[0].payload;
+        let base_len = 11 + sps_444.len() + pps.len();
+        assert_eq!(avcc.len(), base_len + 4);
+        assert_eq!(&avcc[base_len..], &[0xFF, 0xFA, 0xF8, 0x00]);
+
+        // 5. All other ISO/IEC 14496-15 extended profiles emit the 4 trailing bytes.
+        for profile in [44u8, 83, 86, 118, 128, 138, 139, 134, 135] {
+            let sps_ext = build_h264_sps(profile, Some(1), 0, 0);
+            buf.clear();
+            write_avcc(
+                &mut buf,
+                &H264Config {
+                    sps: sps_ext.clone(),
+                    pps: pps.clone(),
+                },
+            )
+            .unwrap();
+            let boxes = parse_boxes(&buf, 0);
+            let avcc = &boxes[0].payload;
+            let base_len = 11 + sps_ext.len() + pps.len();
+            assert_eq!(
+                avcc.len(),
+                base_len + 4,
+                "profile {profile} must include 4 extended bytes"
+            );
+            assert_eq!(&avcc[base_len..], &[0xFD, 0xF8, 0xF8, 0x00]);
+        }
+
+        // 6. Baseline (66), Main (77), Extended (88) must NOT emit the 4 extended bytes.
+        for profile in [66u8, 77, 88] {
+            let sps_std = build_h264_sps(profile, None, 0, 0);
+            buf.clear();
+            write_avcc(
+                &mut buf,
+                &H264Config {
+                    sps: sps_std.clone(),
+                    pps: pps.clone(),
+                },
+            )
+            .unwrap();
+            let boxes = parse_boxes(&buf, 0);
+            let avcc = &boxes[0].payload;
+            let base_len = 11 + sps_std.len() + pps.len();
+            assert_eq!(
+                avcc.len(),
+                base_len,
+                "profile {profile} must NOT emit extended avcC bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn end_box_checks_bounds_and_writes_size() {
+        let mut buf = Vec::new();
+        let start = begin_box(&mut buf, b"test");
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        end_box(&mut buf, start).expect("valid box size should succeed");
+        assert_eq!(u32::from_be_bytes(buf[0..4].try_into().unwrap()), 12);
+
+        // Invalid start > buf.len() returns Err instead of panicking or truncating.
+        let oob_start = buf.len() + 1;
+        assert!(end_box(&mut buf, oob_start).is_err());
+    }
+
+    #[test]
+    fn empty_audio_track0_enables_first_non_empty_audio_track() {
+        let sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+        let mut f0 = Vec::new();
+        for nal in [&sps, &pps, &idr] {
+            f0.extend_from_slice(&[0, 0, 0, 1]);
+            f0.extend_from_slice(nal);
+        }
+        let aac_sys = vec![0x21, 0x10, 0x04, 0x11, 0x22, 0x33];
+        let aac_mic = vec![0x21, 0x10, 0x04, 0x44, 0x55, 0x66];
+
+        // Track 0 (Mix) has 0 packets; Track 1 (System) and Track 2 (Microphone) have packets.
+        let clip = ClipSnapshot::from_clip(Clip {
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                ten_bit: false,
+                extradata: Vec::new(),
+            },
+            video: vec![EncodedPacket {
+                pts: 0,
+                is_keyframe: true,
+                data: f0,
+            }],
+            audio: vec![
+                Vec::new(), // Track 0 (Mix) empty!
+                vec![EncodedPacket {
+                    pts: 0,
+                    is_keyframe: true,
+                    data: aac_sys,
+                }],
+                vec![EncodedPacket {
+                    pts: 0,
+                    is_keyframe: true,
+                    data: aac_mic,
+                }],
+            ],
+            audio_names: vec!["Mix".into(), "System".into(), "Microphone".into()],
+        });
+
+        let mut mp4 = Vec::new();
+        mux_clip_to_writer(&clip, &mut mp4).expect("mux with empty Track 0 should succeed");
+
+        let top = parse_boxes(&mp4, 0);
+        let moov_c = parse_boxes(top[1].payload, top[1].file_offset + top[1].header_len);
+        let traks: Vec<&Mp4Box<'_>> = moov_c.iter().filter(|b| &b.tag == b"trak").collect();
+        // 1 video + 2 non-empty audio tracks
+        assert_eq!(traks.len(), 3);
+
+        // First non-empty audio track ("System") must be enabled (tkhd flags = 3).
+        let sys_c = parse_boxes(traks[1].payload, traks[1].file_offset + traks[1].header_len);
+        let sys_tkhd = find_box(&sys_c, b"tkhd");
+        let sys_flags =
+            u32::from_be_bytes([0, sys_tkhd.payload[1], sys_tkhd.payload[2], sys_tkhd.payload[3]]);
+        assert_eq!(sys_flags, 3, "first non-empty audio track must be enabled");
+
+        // Second non-empty audio track ("Microphone") remains alternate (tkhd flags = 2).
+        let mic_c = parse_boxes(traks[2].payload, traks[2].file_offset + traks[2].header_len);
+        let mic_tkhd = find_box(&mic_c, b"tkhd");
+        let mic_flags =
+            u32::from_be_bytes([0, mic_tkhd.payload[1], mic_tkhd.payload[2], mic_tkhd.payload[3]]);
+        assert_eq!(mic_flags, 2, "subsequent audio tracks must stay disabled/alternate");
     }
 }

@@ -13,7 +13,8 @@ use std::time::Duration;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
     EDataFlow, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -53,11 +54,26 @@ use crate::types::{
 /// Mixer runs slightly behind wall-clock QPC so late WASAPI packets arrive in time.
 const MIX_DELAY_TICKS: i64 = 80 * clock::MILLISECOND;
 
-/// Small jitter below this threshold is absorbed smoothly without adjusting the source cursor.
-const RESYNC_THRESHOLD_TICKS: i64 = 15 * clock::MILLISECOND;
+/// Below this drift threshold, smooth PI fractional rate nudging tracks QPC clock drift
+/// click-free without inserting silence or dropping samples. Beyond this safety threshold,
+/// hard resync (silence pad / overlap trim / cursor snap) recovers from real stalls or silence gaps.
+const HARD_RESYNC_THRESHOLD_TICKS: i64 = 150 * clock::MILLISECOND;
+
+/// Immediate alignment threshold when WASAPI explicitly reports `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+const DISCONTINUITY_RESYNC_TICKS: i64 = 15 * clock::MILLISECOND;
 
 /// Gaps larger than this (e.g. system sleep/wake or long silence) snap the cursor rather than padding.
 const MAX_GAP_FILL_TICKS: i64 = 2 * clock::SECOND;
+
+/// Maximum PI adaptive resampling rate nudge (±0.25% = ±2500 ppm, below pitch perception threshold).
+const MAX_RATE_ADJUST: f64 = 0.0025;
+
+/// Low-pass smoothing time constant (seconds) for measured QPC packet drift before the PI loop.
+const DRIFT_ERR_TAU_SECS: f64 = 0.20;
+
+/// Critically/slightly overdamped PI drift controller gains (`zeta = kp / (2*sqrt(ki)) ≈ 1.10`).
+const DRIFT_PI_KP: f64 = 0.12;
+const DRIFT_PI_KI: f64 = 0.003;
 
 /// Hard cap on per-source jitter buffer depth (2 seconds of 48 kHz stereo audio).
 const MAX_SOURCE_BUFFER_FRAMES: usize = AUDIO_SAMPLE_RATE as usize * 2;
@@ -220,8 +236,8 @@ mod device_watcher {
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
-        eCapture, eConsole, eMultimedia, eRender,
+        DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMNotificationClient,
+        IMMNotificationClient_Impl, eCapture, eConsole, eMultimedia, eRender,
     };
     use windows::core::PCWSTR;
 
@@ -235,12 +251,20 @@ mod device_watcher {
         fn OnDeviceStateChanged(
             &self,
             _pwstrdeviceid: &PCWSTR,
-            _dwnewstate: DEVICE_STATE,
+            dwnewstate: DEVICE_STATE,
         ) -> windows::core::Result<()> {
+            // Wake capture threads when an endpoint becomes active again (e.g. USB replug)
+            // so a thread running on a fallback device can recover its preferred `device_id`.
+            if dwnewstate == DEVICE_STATE_ACTIVE {
+                self.render_changed.store(true, Ordering::SeqCst);
+                self.capture_changed.store(true, Ordering::SeqCst);
+            }
             Ok(())
         }
 
         fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+            self.render_changed.store(true, Ordering::SeqCst);
+            self.capture_changed.store(true, Ordering::SeqCst);
             Ok(())
         }
 
@@ -322,6 +346,22 @@ fn default_endpoint_id(is_loopback: bool) -> Option<String> {
     device_id_string(&dev)
 }
 
+fn is_device_active(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
+    }
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return false;
+    };
+    let wide_id = HSTRING::from(device_id);
+    let Ok(dev) = (unsafe { enumerator.GetDevice(&wide_id) }) else {
+        return false;
+    };
+    (unsafe { dev.GetState() }) == Ok(DEVICE_STATE_ACTIVE)
+}
+
 // ---------------------------------------------------------------------------
 // Public Device Enumeration API
 // ---------------------------------------------------------------------------
@@ -380,10 +420,32 @@ fn list_devices(flow: EDataFlow) -> Vec<AudioDeviceInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// Audio Format Decoding & Stateful Linear Resampling
+// Audio Format Decoding (`dwChannelMask` + `wValidBitsPerSample`) &
+// 4-Tap Catmull-Rom Cubic Resampler with Anti-Aliasing Pre-Filter
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+const SPEAKER_FRONT_LEFT: u32 = 0x1;
+const SPEAKER_FRONT_RIGHT: u32 = 0x2;
+const SPEAKER_FRONT_CENTER: u32 = 0x4;
+const SPEAKER_LOW_FREQUENCY: u32 = 0x8;
+const SPEAKER_BACK_LEFT: u32 = 0x10;
+const SPEAKER_BACK_RIGHT: u32 = 0x20;
+const SPEAKER_FRONT_LEFT_OF_CENTER: u32 = 0x40;
+const SPEAKER_FRONT_RIGHT_OF_CENTER: u32 = 0x80;
+const SPEAKER_BACK_CENTER: u32 = 0x100;
+const SPEAKER_SIDE_LEFT: u32 = 0x200;
+const SPEAKER_SIDE_RIGHT: u32 = 0x400;
+const SPEAKER_TOP_CENTER: u32 = 0x800;
+const SPEAKER_TOP_FRONT_LEFT: u32 = 0x1000;
+const SPEAKER_TOP_FRONT_CENTER: u32 = 0x2000;
+const SPEAKER_TOP_FRONT_RIGHT: u32 = 0x4000;
+const SPEAKER_TOP_BACK_LEFT: u32 = 0x8000;
+const SPEAKER_TOP_BACK_CENTER: u32 = 0x1_0000;
+const SPEAKER_TOP_BACK_RIGHT: u32 = 0x2_0000;
+
+const MAX_DOWNMIX_CHANNELS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SampleEncoding {
     F32,
     I16,
@@ -391,11 +453,187 @@ enum SampleEncoding {
     I32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownmixMode {
+    Mono,
+    StereoDirect,
+    Matrix,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WaveFormatInfo {
     sample_rate: u32,
     channels: u16,
     encoding: SampleEncoding,
+    valid_bits: u16,
+    #[allow(dead_code)]
+    channel_mask: u32,
+    downmix_mode: DownmixMode,
+    downmix_count: usize,
+    downmix_weights: [[f32; 2]; MAX_DOWNMIX_CHANNELS],
+}
+
+fn speaker_bit_weights(bit: u32) -> [f32; 2] {
+    use std::f32::consts::FRAC_1_SQRT_2;
+    match bit {
+        SPEAKER_FRONT_LEFT => [1.0, 0.0],
+        SPEAKER_FRONT_RIGHT => [0.0, 1.0],
+        SPEAKER_FRONT_CENTER => [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+        // Exclude LFE from stereo downmix per ITU-R BS.775 to avoid low-end muddiness/clipping.
+        SPEAKER_LOW_FREQUENCY => [0.0, 0.0],
+        SPEAKER_BACK_LEFT | SPEAKER_SIDE_LEFT => [0.5, 0.0],
+        SPEAKER_BACK_RIGHT | SPEAKER_SIDE_RIGHT => [0.0, 0.5],
+        SPEAKER_FRONT_LEFT_OF_CENTER => [0.85, 0.35],
+        SPEAKER_FRONT_RIGHT_OF_CENTER => [0.35, 0.85],
+        SPEAKER_BACK_CENTER
+        | SPEAKER_TOP_CENTER
+        | SPEAKER_TOP_FRONT_CENTER
+        | SPEAKER_TOP_BACK_CENTER => [0.5, 0.5],
+        SPEAKER_TOP_FRONT_LEFT | SPEAKER_TOP_BACK_LEFT => [0.5, 0.0],
+        SPEAKER_TOP_FRONT_RIGHT | SPEAKER_TOP_BACK_RIGHT => [0.0, 0.5],
+        _ => [0.0, 0.0],
+    }
+}
+
+fn build_downmix_table(
+    channels: u16,
+    channel_mask: u32,
+) -> (DownmixMode, usize, [[f32; 2]; MAX_DOWNMIX_CHANNELS]) {
+    let mut weights = [[0.0f32; 2]; MAX_DOWNMIX_CHANNELS];
+    let ch = channels as usize;
+    if ch == 1 {
+        weights[0] = [1.0, 1.0];
+        return (DownmixMode::Mono, 1, weights);
+    }
+    if ch == 2
+        && (channel_mask == 0 || channel_mask == (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT))
+    {
+        weights[0] = [1.0, 0.0];
+        weights[1] = [0.0, 1.0];
+        return (DownmixMode::StereoDirect, 2, weights);
+    }
+
+    let limit = ch.min(MAX_DOWNMIX_CHANNELS);
+    let mut mapped_any = false;
+
+    if channel_mask != 0 {
+        // Per Microsoft WAVEFORMATEXTENSIBLE spec, channels appear in order of set bits from LSB to MSB.
+        let mut mask = channel_mask;
+        let mut idx = 0usize;
+        while mask != 0 && idx < limit {
+            let bit = 1u32 << mask.trailing_zeros();
+            mask &= !bit;
+            let w = speaker_bit_weights(bit);
+            weights[idx] = w;
+            if w[0] > 0.0 || w[1] > 0.0 {
+                mapped_any = true;
+            }
+            idx += 1;
+        }
+    }
+
+    if !mapped_any {
+        // Fallback when `dwChannelMask == 0` or contains no audible speaker bits.
+        match ch {
+            4 => {
+                // Quad: FL, FR, BL, BR
+                weights[0] = [1.0, 0.0];
+                weights[1] = [0.0, 1.0];
+                weights[2] = [0.7, 0.0];
+                weights[3] = [0.0, 0.7];
+            }
+            6 => {
+                // 5.1 Windows default order: FL, FR, FC, LFE, BL, BR
+                weights[0] = [1.0, 0.0];
+                weights[1] = [0.0, 1.0];
+                weights[2] = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+                weights[3] = [0.0, 0.0];
+                weights[4] = [0.5, 0.0];
+                weights[5] = [0.0, 0.5];
+            }
+            8 => {
+                // 7.1 Windows default order: FL, FR, FC, LFE, BL, BR, SL, SR
+                weights[0] = [1.0, 0.0];
+                weights[1] = [0.0, 1.0];
+                weights[2] = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+                weights[3] = [0.0, 0.0];
+                weights[4] = [0.4, 0.0];
+                weights[5] = [0.0, 0.4];
+                weights[6] = [0.4, 0.0];
+                weights[7] = [0.0, 0.4];
+            }
+            _ => {
+                weights[0] = [1.0, 0.0];
+                weights[1] = [0.0, 1.0];
+            }
+        }
+    }
+
+    // RMS-normalize left and right downmix energy so multichannel mixes stay consistent in loudness
+    // without blowing out headroom (further protected by downstream `soft_clip`).
+    let mut energy_l = 0.0f32;
+    let mut energy_r = 0.0f32;
+    for w in &weights[..limit] {
+        energy_l += w[0] * w[0];
+        energy_r += w[1] * w[1];
+    }
+    let norm = energy_l.max(energy_r).sqrt();
+    if norm > 1.0 {
+        let inv = 1.0 / norm;
+        for w in &mut weights[..limit] {
+            w[0] *= inv;
+            w[1] *= inv;
+        }
+    }
+
+    (DownmixMode::Matrix, limit, weights)
+}
+
+impl WaveFormatInfo {
+    fn new(
+        sample_rate: u32,
+        channels: u16,
+        encoding: SampleEncoding,
+        raw_valid_bits: u16,
+        channel_mask: u32,
+    ) -> Self {
+        let container_bits = match encoding {
+            SampleEncoding::I16 => 16,
+            SampleEncoding::I24 => 24,
+            SampleEncoding::I32 | SampleEncoding::F32 => 32,
+        };
+        let valid_bits = if raw_valid_bits == 0 || raw_valid_bits > container_bits {
+            container_bits
+        } else {
+            raw_valid_bits
+        };
+        let (downmix_mode, downmix_count, downmix_weights) =
+            build_downmix_table(channels, channel_mask);
+        Self {
+            sample_rate,
+            channels,
+            encoding,
+            valid_bits,
+            channel_mask,
+            downmix_mode,
+            downmix_count,
+            downmix_weights,
+        }
+    }
+
+    #[inline]
+    fn bytes_per_sample(&self) -> usize {
+        match self.encoding {
+            SampleEncoding::I16 => 2,
+            SampleEncoding::I24 => 3,
+            SampleEncoding::F32 | SampleEncoding::I32 => 4,
+        }
+    }
+
+    #[inline]
+    fn frame_bytes(&self) -> usize {
+        self.channels as usize * self.bytes_per_sample()
+    }
 }
 
 fn parse_wave_format(raw: *const WAVEFORMATEX) -> Option<WaveFormatInfo> {
@@ -412,19 +650,22 @@ fn parse_wave_format(raw: *const WAVEFORMATEX) -> Option<WaveFormatInfo> {
         return None;
     }
 
-    let encoding = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
-        SampleEncoding::F32
+    let (encoding, valid_bits, channel_mask) = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
+        (SampleEncoding::F32, 32, 0)
     } else if tag == WAVE_FORMAT_PCM {
-        match bits {
+        let enc = match bits {
             16 => SampleEncoding::I16,
             24 => SampleEncoding::I24,
             32 => SampleEncoding::I32,
             _ => return None,
-        }
+        };
+        (enc, bits, 0)
     } else if tag == WAVE_FORMAT_EXTENSIBLE && base.cbSize >= 22 {
         let ext = unsafe { ptr::read_unaligned(raw as *const WAVEFORMATEXTENSIBLE) };
         let sub = ext.SubFormat;
-        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+        let valid = unsafe { ext.Samples.wValidBitsPerSample };
+        let mask = ext.dwChannelMask;
+        let enc = if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
             SampleEncoding::F32
         } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
             match bits {
@@ -435,36 +676,23 @@ fn parse_wave_format(raw: *const WAVEFORMATEX) -> Option<WaveFormatInfo> {
             }
         } else {
             return None;
-        }
+        };
+        (enc, valid, mask)
     } else {
         return None;
     };
 
-    Some(WaveFormatInfo {
+    Some(WaveFormatInfo::new(
         sample_rate,
         channels,
         encoding,
-    })
-}
-
-impl WaveFormatInfo {
-    #[inline]
-    fn bytes_per_sample(&self) -> usize {
-        match self.encoding {
-            SampleEncoding::I16 => 2,
-            SampleEncoding::I24 => 3,
-            SampleEncoding::F32 | SampleEncoding::I32 => 4,
-        }
-    }
-
-    #[inline]
-    fn frame_bytes(&self) -> usize {
-        self.channels as usize * self.bytes_per_sample()
-    }
+        valid_bits,
+        channel_mask,
+    ))
 }
 
 #[inline]
-fn read_sample_f32(frame: &[u8], ch: usize, enc: SampleEncoding) -> f32 {
+fn read_sample_f32(frame: &[u8], ch: usize, enc: SampleEncoding, valid_bits: u16) -> f32 {
     match enc {
         SampleEncoding::F32 => {
             let off = ch * 4;
@@ -473,7 +701,11 @@ fn read_sample_f32(frame: &[u8], ch: usize, enc: SampleEncoding) -> f32 {
         }
         SampleEncoding::I16 => {
             let off = ch * 2;
-            let v = i16::from_le_bytes([frame[off], frame[off + 1]]);
+            let mut v = i16::from_le_bytes([frame[off], frame[off + 1]]);
+            if valid_bits < 16 {
+                let shift = 16 - valid_bits.max(1);
+                v = (v >> shift) << shift;
+            }
             v as f32 / 32768.0
         }
         SampleEncoding::I24 => {
@@ -481,13 +713,22 @@ fn read_sample_f32(frame: &[u8], ch: usize, enc: SampleEncoding) -> f32 {
             let raw = (frame[off] as i32)
                 | ((frame[off + 1] as i32) << 8)
                 | ((frame[off + 2] as i32) << 16);
-            // Sign-extend 24-bit integer to 32-bit.
-            let signed = (raw << 8) >> 8;
+            // Sign-extend 24-bit integer to 32-bit, masking any invalid LSB padding.
+            let mut signed = (raw << 8) >> 8;
+            if valid_bits < 24 {
+                let shift = 24 - valid_bits.max(1);
+                signed = (signed >> shift) << shift;
+            }
             signed as f32 / 8_388_608.0
         }
         SampleEncoding::I32 => {
             let off = ch * 4;
-            let v = i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]);
+            let mut v = i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]);
+            if valid_bits < 32 {
+                // Valid PCM bits in WAVEFORMATEXTENSIBLE are MSB-aligned; mask off unused LSBs.
+                let shift = 32 - valid_bits.max(1);
+                v = (v >> shift) << shift;
+            }
             v as f32 / 2_147_483_648.0
         }
     }
@@ -503,80 +744,204 @@ fn decode_to_stereo_f32(
     out.clear();
     out.reserve(num_frames * 2);
 
-    let ch = fmt.channels as usize;
     let stride = fmt.frame_bytes();
     let enc = fmt.encoding;
+    let valid_bits = fmt.valid_bits;
 
-    for frame in bytes.chunks_exact(stride).take(num_frames) {
-        let (l, r) = match ch {
-            1 => {
-                let s = read_sample_f32(frame, 0, enc);
-                (s, s)
+    match fmt.downmix_mode {
+        DownmixMode::Mono => {
+            for frame in bytes.chunks_exact(stride).take(num_frames) {
+                let s = read_sample_f32(frame, 0, enc, valid_bits);
+                out.push(s);
+                out.push(s);
             }
-            2 => (
-                read_sample_f32(frame, 0, enc),
-                read_sample_f32(frame, 1, enc),
-            ),
-            4 => {
-                let fl = read_sample_f32(frame, 0, enc);
-                let fr = read_sample_f32(frame, 1, enc);
-                let bl = read_sample_f32(frame, 2, enc);
-                let br = read_sample_f32(frame, 3, enc);
-                ((fl + 0.7 * bl) * 0.7, (fr + 0.7 * br) * 0.7)
+        }
+        DownmixMode::StereoDirect => {
+            for frame in bytes.chunks_exact(stride).take(num_frames) {
+                out.push(read_sample_f32(frame, 0, enc, valid_bits));
+                out.push(read_sample_f32(frame, 1, enc, valid_bits));
             }
-            6 => {
-                // 5.1 Windows channel order: FL, FR, FC, LFE, BL, BR
-                let fl = read_sample_f32(frame, 0, enc);
-                let fr = read_sample_f32(frame, 1, enc);
-                let fc = read_sample_f32(frame, 2, enc);
-                let bl = read_sample_f32(frame, 4, enc);
-                let br = read_sample_f32(frame, 5, enc);
-                (
-                    (fl + 0.707 * fc + 0.5 * bl) * 0.7,
-                    (fr + 0.707 * fc + 0.5 * br) * 0.7,
-                )
+        }
+        DownmixMode::Matrix => {
+            let count = fmt.downmix_count;
+            let weights = &fmt.downmix_weights[..count];
+            for frame in bytes.chunks_exact(stride).take(num_frames) {
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                for (c, w) in weights.iter().enumerate() {
+                    if w[0] != 0.0 || w[1] != 0.0 {
+                        let s = read_sample_f32(frame, c, enc, valid_bits);
+                        l += s * w[0];
+                        r += s * w[1];
+                    }
+                }
+                out.push(l);
+                out.push(r);
             }
-            8 => {
-                // 7.1 Windows channel order: FL, FR, FC, LFE, BL, BR, SL, SR
-                let fl = read_sample_f32(frame, 0, enc);
-                let fr = read_sample_f32(frame, 1, enc);
-                let fc = read_sample_f32(frame, 2, enc);
-                let bl = read_sample_f32(frame, 4, enc);
-                let br = read_sample_f32(frame, 5, enc);
-                let sl = read_sample_f32(frame, 6, enc);
-                let sr = read_sample_f32(frame, 7, enc);
-                (
-                    (fl + 0.707 * fc + 0.4 * bl + 0.4 * sl) * 0.7,
-                    (fr + 0.707 * fc + 0.4 * br + 0.4 * sr) * 0.7,
-                )
-            }
-            _ => (
-                read_sample_f32(frame, 0, enc),
-                read_sample_f32(frame, 1, enc),
-            ),
-        };
-        out.push(l);
-        out.push(r);
+        }
     }
 }
 
-/// Click-free stateful linear resampler from `src_rate` Hz to `AUDIO_SAMPLE_RATE` (48,000 Hz).
-struct LinearResampler {
-    src_rate: u32,
-    step: f64,
-    pos: f64,
-    prev: [f32; 2],
-    initialized: bool,
+/// 2nd-order RBJ low-pass biquad section (Direct Form II Transposed) with stereo state.
+struct LowPassBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    state: [[f32; 2]; 2],
 }
 
-impl LinearResampler {
+impl LowPassBiquad {
+    fn new(cutoff_hz: f64, sample_rate: f64, q: f64) -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let a0 = 1.0 + alpha;
+        let b0 = (((1.0 - cos_w0) * 0.5) / a0) as f32;
+        let b1 = ((1.0 - cos_w0) / a0) as f32;
+        let b2 = b0;
+        let a1 = ((-2.0 * cos_w0) / a0) as f32;
+        let a2 = ((1.0 - alpha) / a0) as f32;
+
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            state: [[0.0; 2]; 2],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.state = [[0.0; 2]; 2];
+    }
+
+    #[inline]
+    fn process_channel(&mut self, ch: usize, x: f32) -> f32 {
+        let [z1, z2] = self.state[ch];
+        let y = self.b0 * x + z1;
+        let new_z1 = self.b1 * x - self.a1 * y + z2;
+        let new_z2 = self.b2 * x - self.a2 * y;
+        self.state[ch] = if new_z1.abs() < DENORMAL_FLUSH_THRESHOLD
+            && new_z2.abs() < DENORMAL_FLUSH_THRESHOLD
+        {
+            [0.0, 0.0]
+        } else {
+            [new_z1, new_z2]
+        };
+        flush_denormal(y)
+    }
+}
+
+/// 4th-order Butterworth anti-aliasing low-pass filter (two cascaded biquads)
+/// engaged when downsampling > 1.2x (e.g. 96 kHz / 192 kHz -> 48 kHz).
+struct AntiAliasLowPass {
+    stage1: LowPassBiquad,
+    stage2: LowPassBiquad,
+}
+
+impl AntiAliasLowPass {
     fn new(src_rate: u32) -> Self {
+        // Cutoff at 0.42 * 48 kHz = 20,160 Hz: transparent through 18 kHz, strong attenuation above 24 kHz Nyquist.
+        let cutoff = 0.42 * AUDIO_SAMPLE_RATE as f64;
+        let fs = src_rate as f64;
+        // Exact 4th-order Butterworth section Q factors: 1/(2*cos(pi/8)) and 1/(2*cos(3*pi/8)).
+        const Q1: f64 = 0.541_196_100_146_197;
+        const Q2: f64 = 1.306_562_964_876_376_6;
+        Self {
+            stage1: LowPassBiquad::new(cutoff, fs, Q1),
+            stage2: LowPassBiquad::new(cutoff, fs, Q2),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stage1.reset();
+        self.stage2.reset();
+    }
+
+    fn filter_stereo(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        output.clear();
+        output.reserve(input.len());
+        for frame in input.as_chunks::<2>().0 {
+            let l0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let r0 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+            let l1 = self.stage1.process_channel(0, l0);
+            let r1 = self.stage1.process_channel(1, r0);
+            output.push(self.stage2.process_channel(0, l1));
+            output.push(self.stage2.process_channel(1, r1));
+        }
+    }
+}
+
+#[inline]
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+    let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let a2 = -0.5 * y0 + 0.5 * y2;
+    ((a0 * t + a1) * t + a2) * t + y1
+}
+
+/// Click-free stateful 4-tap Catmull-Rom / cubic Hermite resampler from `src_rate` Hz
+/// to `AUDIO_SAMPLE_RATE` (48,000 Hz) with optional anti-aliasing LPF (> 1.2x downsampling)
+/// and smooth PI fractional rate nudging.
+struct CubicResampler {
+    src_rate: u32,
+    base_step: f64,
+    rate_adjust: f64,
+    pos: f64,
+    hist: [[f32; 2]; 3],
+    initialized: bool,
+    anti_alias: Option<AntiAliasLowPass>,
+    filtered_scratch: Vec<f32>,
+}
+
+impl CubicResampler {
+    fn new(src_rate: u32) -> Self {
+        let base_step = src_rate as f64 / AUDIO_SAMPLE_RATE as f64;
+        let anti_alias = if base_step > 1.2 {
+            Some(AntiAliasLowPass::new(src_rate))
+        } else {
+            None
+        };
         Self {
             src_rate,
-            step: src_rate as f64 / AUDIO_SAMPLE_RATE as f64,
+            base_step,
+            rate_adjust: 0.0,
             pos: 1.0,
-            prev: [0.0, 0.0],
+            hist: [[0.0; 2]; 3],
             initialized: false,
+            anti_alias,
+            filtered_scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn set_rate_adjust(&mut self, rate_adjust: f64) {
+        self.rate_adjust = rate_adjust.clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST);
+    }
+
+    /// Clear interpolation history and anti-aliasing filter state (e.g. on WASAPI data discontinuity).
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.pos = 1.0;
+        self.hist = [[0.0; 2]; 3];
+        if let Some(ref mut lpf) = self.anti_alias {
+            lpf.reset();
+        }
+    }
+
+    #[inline]
+    fn sample_at(hist: &[[f32; 2]; 3], src: &[f32], idx: usize) -> [f32; 2] {
+        if idx < 3 {
+            hist[idx]
+        } else {
+            let p = (idx - 3) * 2;
+            [src[p], src[p + 1]]
         }
     }
 
@@ -589,48 +954,78 @@ impl LinearResampler {
             return in_pts;
         }
 
+        let src: &[f32] = if let Some(ref mut lpf) = self.anti_alias {
+            lpf.filter_stereo(input, &mut self.filtered_scratch);
+            &self.filtered_scratch
+        } else {
+            input
+        };
+
         if !self.initialized {
-            self.prev = [input[0], input[1]];
+            let first = [src[0], src[1]];
+            self.hist = [first, first, first];
             self.pos = 1.0;
             self.initialized = true;
         }
 
+        let step = self.base_step * (1.0 + self.rate_adjust);
         let first_pos = self.pos;
-        let expected_out = ((n as f64 / self.step) as usize) + 2;
+        let expected_out = ((n as f64 / step) as usize) + 3;
         output.reserve(expected_out * 2);
 
-        // Conceptual buffer: index 0 is `self.prev` (at in_pts - 1/src_rate),
-        // indices 1..=n are `input[0..n]` (starting at in_pts).
-        let n_f64 = n as f64;
-        while self.pos < n_f64 {
+        // Conceptual buffer `buf[0 .. 3 + n]`:
+        //   indices 0..3     = `self.hist[0..3]` (at `in_pts - 3/src_rate .. in_pts - 1/src_rate`)
+        //   indices 3..3 + n = `src[0..n]`       (starting at `in_pts`)
+        // Invariant: `self.pos >= 1.0`, loop runs while `self.pos < (n + 1) as f64`,
+        // guaranteeing `1 <= idx <= n`, so `idx - 1 >= 0` and `idx + 2 <= n + 2 < 3 + n` even when `n == 1`.
+        let limit = (n + 1) as f64;
+        while self.pos < limit {
             let idx = self.pos.floor() as usize;
             let frac = (self.pos - idx as f64) as f32;
-            let (l0, r0) = if idx == 0 {
-                (self.prev[0], self.prev[1])
-            } else {
-                let p = (idx - 1) * 2;
-                (input[p], input[p + 1])
-            };
-            let q = idx * 2;
-            let l1 = input[q];
-            let r1 = input[q + 1];
+            let y0 = Self::sample_at(&self.hist, src, idx - 1);
+            let y1 = Self::sample_at(&self.hist, src, idx);
+            let y2 = Self::sample_at(&self.hist, src, idx + 1);
+            let y3 = Self::sample_at(&self.hist, src, idx + 2);
 
-            output.push(l0 + (l1 - l0) * frac);
-            output.push(r0 + (r1 - r0) * frac);
-            self.pos += self.step;
+            output.push(catmull_rom(y0[0], y1[0], y2[0], y3[0], frac));
+            output.push(catmull_rom(y0[1], y1[1], y2[1], y3[1], frac));
+            self.pos += step;
         }
 
-        self.pos -= n_f64;
-        self.prev = [input[(n - 1) * 2], input[(n - 1) * 2 + 1]];
+        self.pos -= n as f64;
+
+        // Shift the last 3 frames of the conceptual buffer into `self.hist`.
+        match n {
+            1 => {
+                self.hist = [self.hist[1], self.hist[2], [src[0], src[1]]];
+            }
+            2 => {
+                self.hist = [self.hist[2], [src[0], src[1]], [src[2], src[3]]];
+            }
+            _ => {
+                let p0 = (n - 3) * 2;
+                let p1 = (n - 2) * 2;
+                let p2 = (n - 1) * 2;
+                self.hist = [
+                    [src[p0], src[p0 + 1]],
+                    [src[p1], src[p1 + 1]],
+                    [src[p2], src[p2 + 1]],
+                ];
+            }
+        }
+
+        if output.is_empty() {
+            return in_pts;
+        }
 
         let offset_ticks =
-            ((first_pos - 1.0) * (clock::SECOND as f64 / self.src_rate as f64)).round() as i64;
+            ((first_pos - 3.0) * (clock::SECOND as f64 / self.src_rate as f64)).round() as i64;
         in_pts + offset_ticks
     }
 }
 
 // ---------------------------------------------------------------------------
-// QPC-Synchronized Source Jitter Buffer
+// QPC-Synchronized Source Jitter Buffer & PI Clock Drift Controller
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -643,11 +1038,68 @@ fn ticks_to_samples(ticks: i64) -> i64 {
     ((ticks as i128 * AUDIO_SAMPLE_RATE as i128) / clock::SECOND as i128) as i64
 }
 
+/// Critically-damped PI controller that smoothly nudges resampler rate (`±0.25%`)
+/// to track hardware audio crystal drift against QPC without audible clicks or jumps.
+struct DriftController {
+    filtered_err_secs: f64,
+    integral: f64,
+    rate_adjust: f64,
+}
+
+impl DriftController {
+    fn new() -> Self {
+        Self {
+            filtered_err_secs: 0.0,
+            integral: 0.0,
+            rate_adjust: 0.0,
+        }
+    }
+
+    /// Clear transient phase error (e.g. after a silence gap or discontinuity) while keeping
+    /// the learned crystal frequency offset in `integral`.
+    fn reset_error(&mut self) {
+        self.filtered_err_secs = 0.0;
+        self.rate_adjust = (-self.integral).clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST);
+    }
+
+    /// Clear both phase error and learned integral (e.g. on origin reset / sleep wake).
+    fn reset_all(&mut self) {
+        self.filtered_err_secs = 0.0;
+        self.integral = 0.0;
+        self.rate_adjust = 0.0;
+    }
+
+    /// Update controller from `drift_samples = pkt_idx - expected_idx` over packet duration `dt_secs`.
+    /// Positive `drift_samples` means the hardware clock is slower than QPC (need negative `rate_adjust`
+    /// so the resampler takes smaller steps and produces more output samples per input sample).
+    fn update(&mut self, drift_samples: i64, dt_secs: f64) -> f64 {
+        let dt = dt_secs.clamp(0.0005, 0.25);
+        let err_secs = drift_samples as f64 / AUDIO_SAMPLE_RATE as f64;
+        let alpha = 1.0 - (-dt / DRIFT_ERR_TAU_SECS).exp();
+        self.filtered_err_secs += alpha * (err_secs - self.filtered_err_secs);
+
+        let raw_output = -(DRIFT_PI_KP * self.filtered_err_secs + self.integral);
+        let saturated_high = raw_output >= MAX_RATE_ADJUST && self.filtered_err_secs < 0.0;
+        let saturated_low = raw_output <= -MAX_RATE_ADJUST && self.filtered_err_secs > 0.0;
+
+        // Conditional integration (anti-windup): only integrate when not pushing further into saturation.
+        if !saturated_high && !saturated_low {
+            self.integral = (self.integral + DRIFT_PI_KI * self.filtered_err_secs * dt)
+                .clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST);
+        }
+
+        self.rate_adjust =
+            (-(DRIFT_PI_KP * self.filtered_err_secs + self.integral)).clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST);
+        self.rate_adjust
+    }
+}
+
 struct SourceBuffer {
     origin_pts: i64,
     start_sample: i64,
     initialized: bool,
     samples: VecDeque<f32>,
+    drift_ctrl: DriftController,
 }
 
 impl SourceBuffer {
@@ -657,6 +1109,7 @@ impl SourceBuffer {
             start_sample: 0,
             initialized: false,
             samples: VecDeque::with_capacity(AUDIO_SAMPLE_RATE as usize / 2),
+            drift_ctrl: DriftController::new(),
         }
     }
 
@@ -665,13 +1118,59 @@ impl SourceBuffer {
         self.start_sample = 0;
         self.initialized = false;
         self.samples.clear();
+        self.drift_ctrl.reset_all();
+    }
+
+    fn hard_resync_push(&mut self, pkt_idx: i64, drift_samples: i64, drift_ticks: i64, stereo: &[f32]) {
+        let frames = stereo.len() / 2;
+        if drift_samples > 0 {
+            if drift_ticks <= MAX_GAP_FILL_TICKS {
+                let pad = (drift_samples as usize).min(MAX_SOURCE_BUFFER_FRAMES);
+                self.samples.extend(std::iter::repeat_n(0.0f32, pad * 2));
+                self.samples.extend(stereo.iter().copied());
+                self.drift_ctrl.reset_error();
+            } else {
+                self.samples.clear();
+                self.start_sample = pkt_idx;
+                self.samples.extend(stereo.iter().copied());
+                self.drift_ctrl.reset_all();
+            }
+        } else {
+            let overlap_frames = (-drift_samples) as usize;
+            if drift_ticks > MAX_GAP_FILL_TICKS {
+                self.samples.clear();
+                self.start_sample = pkt_idx;
+                self.samples.extend(stereo.iter().copied());
+                self.drift_ctrl.reset_all();
+            } else {
+                if overlap_frames < frames {
+                    self.samples
+                        .extend(stereo[overlap_frames * 2..].iter().copied());
+                }
+                self.drift_ctrl.reset_error();
+            }
+        }
     }
 
     /// Push interleaved stereo 48 kHz `f32` samples stamped at QPC `pkt_pts`.
-    fn push(&mut self, pkt_pts: i64, stereo: &[f32]) {
+    /// Returns the updated fractional resampler rate adjustment (`±0.25%`).
+    #[allow(dead_code)]
+    fn push(&mut self, pkt_pts: i64, stereo: &[f32]) -> f64 {
+        self.push_with_flags(pkt_pts, stereo, false, false)
+    }
+
+    /// Push interleaved stereo 48 kHz `f32` samples with WASAPI discontinuity and timestamp-error flags.
+    /// Returns the updated fractional resampler rate adjustment (`±0.25%`).
+    fn push_with_flags(
+        &mut self,
+        pkt_pts: i64,
+        stereo: &[f32],
+        discontinuity: bool,
+        timestamp_error: bool,
+    ) -> f64 {
         let frames = stereo.len() / 2;
         if frames == 0 {
-            return;
+            return self.drift_ctrl.rate_adjust;
         }
 
         let pkt_idx = ticks_to_samples(pkt_pts - self.origin_pts);
@@ -681,38 +1180,32 @@ impl SourceBuffer {
             self.initialized = true;
             self.samples.clear();
             self.samples.extend(stereo.iter().copied());
+            self.drift_ctrl.reset_error();
+        } else if timestamp_error {
+            // Unreliable QPC timestamp: append contiguously without shifting cursor or poisoning PI drift.
+            self.samples.extend(stereo.iter().copied());
         } else {
             let buffered_frames = (self.samples.len() / 2) as i64;
             let expected_idx = self.start_sample + buffered_frames;
             let drift_samples = pkt_idx - expected_idx;
             let drift_ticks = samples_to_ticks(drift_samples.abs());
 
-            if drift_ticks <= RESYNC_THRESHOLD_TICKS {
-                // Within jitter tolerance: append seamlessly to avoid clicks/drops.
-                self.samples.extend(stereo.iter().copied());
-            } else if drift_samples > 0 {
-                // Packet is ahead of our cursor (gap during silence or device reopen).
-                if drift_ticks <= MAX_GAP_FILL_TICKS {
-                    let pad = (drift_samples as usize).min(MAX_SOURCE_BUFFER_FRAMES);
-                    self.samples.extend(std::iter::repeat_n(0.0f32, pad * 2));
+            if discontinuity {
+                // Explicit WASAPI discontinuity: do not feed the jump into the PI clock estimator.
+                self.drift_ctrl.reset_error();
+                if drift_ticks <= DISCONTINUITY_RESYNC_TICKS {
                     self.samples.extend(stereo.iter().copied());
                 } else {
-                    self.samples.clear();
-                    self.start_sample = pkt_idx;
-                    self.samples.extend(stereo.iter().copied());
+                    self.hard_resync_push(pkt_idx, drift_samples, drift_ticks, stereo);
                 }
+            } else if drift_ticks <= HARD_RESYNC_THRESHOLD_TICKS {
+                // Within smooth tracking range: append click-free and nudge resampler rate via PI loop.
+                self.samples.extend(stereo.iter().copied());
+                let dt_secs = frames as f64 / AUDIO_SAMPLE_RATE as f64;
+                self.drift_ctrl.update(drift_samples, dt_secs);
             } else {
-                // Packet overlaps already-buffered audio (clock step backwards).
-                let overlap_frames = (-drift_samples) as usize;
-                if drift_ticks > MAX_GAP_FILL_TICKS {
-                    self.samples.clear();
-                    self.start_sample = pkt_idx;
-                    self.samples.extend(stereo.iter().copied());
-                } else if overlap_frames < frames {
-                    self.samples
-                        .extend(stereo[overlap_frames * 2..].iter().copied());
-                }
-                // If the entire packet is already covered, silently discard it.
+                // Large gap / stall / clock jump > 150 ms: fall back to hard resync safety threshold.
+                self.hard_resync_push(pkt_idx, drift_samples, drift_ticks, stereo);
             }
         }
 
@@ -723,6 +1216,8 @@ impl SourceBuffer {
             self.samples.drain(..drop_frames * 2);
             self.start_sample += drop_frames as i64;
         }
+
+        self.drift_ctrl.rate_adjust
     }
 
     /// Extract exactly `AAC_FRAME_SIZE` stereo frames covering `[mix_idx, mix_idx + AAC_FRAME_SIZE)`.
@@ -787,7 +1282,15 @@ fn open_device(
     if !device_id.is_empty() {
         let wide_id = HSTRING::from(device_id);
         match unsafe { enumerator.GetDevice(&wide_id) } {
-            Ok(dev) => return Ok(dev),
+            Ok(dev) => {
+                if unsafe { dev.GetState() } == Ok(DEVICE_STATE_ACTIVE) {
+                    return Ok(dev);
+                }
+                log_info!(
+                    "audio: requested {} device is not active (unplugged/disabled), falling back to default",
+                    if is_loopback { "output" } else { "input" }
+                );
+            }
             Err(e) => {
                 log_info!(
                     "audio: requested {} device not found ({}), falling back to default",
@@ -934,11 +1437,9 @@ fn capture_thread_main(
             }
         };
 
-        let mut resampler = if session.format.sample_rate != AUDIO_SAMPLE_RATE {
-            Some(LinearResampler::new(session.format.sample_rate))
-        } else {
-            None
-        };
+        // Always instantiate `CubicResampler` (even at 48 kHz) so smooth PI fractional rate
+        // nudging tracks crystal clock drift click-free across all hardware sample rates.
+        let mut resampler = CubicResampler::new(session.format.sample_rate);
 
         let mut invalidated = false;
         while !stop.load(Ordering::Relaxed) {
@@ -952,18 +1453,29 @@ fn capture_thread_main(
                 break;
             }
 
-            // Hot default device tracking: only active when user chose "Default device".
-            // Leave the ring buffer untouched and immediately reopen the new default endpoint.
+            // Hot device tracking:
+            // - Default device mode (`device_id.is_empty()`): follow Windows default endpoint switches.
+            // - Specific device mode: if currently running on a fallback endpoint because the preferred
+            //   device was unplugged, immediately switch back once the preferred device becomes active again.
             if let Some(ref changed) = device_changed
                 && changed.swap(false, Ordering::SeqCst)
             {
-                let new_default = default_endpoint_id(is_loopback);
-                let same_device = !session.active_device_id.is_empty()
-                    && new_default.as_deref() == Some(session.active_device_id.as_str());
-                if !same_device {
+                if device_id.is_empty() {
+                    let new_default = default_endpoint_id(is_loopback);
+                    let same_device = !session.active_device_id.is_empty()
+                        && new_default.as_deref() == Some(session.active_device_id.as_str());
+                    if !same_device {
+                        log_info!(
+                            "audio: default {} device changed — switching cleanly",
+                            if is_loopback { "output" } else { "input" }
+                        );
+                        break;
+                    }
+                } else if !session.active_device_id.eq_ignore_ascii_case(&device_id)
+                    && is_device_active(&device_id)
+                {
                     log_info!(
-                        "audio: default {} device changed — switching cleanly",
-                        if is_loopback { "output" } else { "input" }
+                        "audio({label}): preferred device reconnected — switching back cleanly"
                     );
                     break;
                 }
@@ -1011,7 +1523,12 @@ fn capture_thread_main(
                 }
 
                 let frames = num_frames as usize;
-                let pkt_pts = if qpc_pos != 0 {
+                let is_discontinuity =
+                    (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
+                let is_timestamp_error =
+                    (flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)) != 0 || qpc_pos == 0;
+
+                let pkt_pts = if !is_timestamp_error {
                     clock::qpc_to_ticks(qpc_pos as i64)
                 } else {
                     let dur_ticks = ((frames as i128 * clock::SECOND as i128)
@@ -1042,18 +1559,24 @@ fn capture_thread_main(
                 }
 
                 if frames > 0 {
-                    let (final_pts, final_slice): (i64, &[f32]) =
-                        if let Some(ref mut rs) = resampler {
-                            let p = rs.process(&decoded_scratch, pkt_pts, &mut resampled_scratch);
-                            (p, &resampled_scratch)
-                        } else {
-                            (pkt_pts, &decoded_scratch)
-                        };
+                    if is_discontinuity {
+                        // Avoid interpolating or filtering across a capture glitch boundary.
+                        resampler.reset();
+                    }
 
-                    if !final_slice.is_empty()
+                    let final_pts =
+                        resampler.process(&decoded_scratch, pkt_pts, &mut resampled_scratch);
+
+                    if !resampled_scratch.is_empty()
                         && let Ok(mut guard) = source_buf.lock()
                     {
-                        guard.push(final_pts, final_slice);
+                        let rate_adjust = guard.push_with_flags(
+                            final_pts,
+                            &resampled_scratch,
+                            is_discontinuity,
+                            is_timestamp_error,
+                        );
+                        resampler.set_rate_adjust(rate_adjust);
                     }
                 }
             }
@@ -1169,7 +1692,11 @@ impl AacEncoder {
         }
 
         // Drain all available compressed AAC frames from the MFT.
-        loop {
+        const MAX_STREAM_CHANGE_RETRIES: u32 = 4;
+        const MAX_DRAIN_ITERS: u32 = 64;
+        let mut stream_change_retries = 0u32;
+
+        for _ in 0..MAX_DRAIN_ITERS {
             let supplied_sample = if self.mft_provides_samples {
                 None
             } else {
@@ -1206,13 +1733,26 @@ impl AacEncoder {
                     break;
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    stream_change_retries += 1;
+                    if stream_change_retries > MAX_STREAM_CHANGE_RETRIES {
+                        log_info!(
+                            "audio: AAC MFT exceeded stream-change retry limit ({MAX_STREAM_CHANGE_RETRIES}), aborting drain"
+                        );
+                        break;
+                    }
+                    if let Err(err) = renegotiate_aac_output_type(&self.mft) {
+                        log_info!("audio: AAC output type renegotiation failed: {err}");
+                        break;
+                    }
                     if let Ok((provides, buf_size)) = query_output_stream_info(&self.mft) {
                         self.mft_provides_samples = provides;
-                        if !provides
-                            && let (Ok(buf), Ok(sample)) =
-                                (unsafe { MFCreateMemoryBuffer(buf_size) }, unsafe {
-                                    MFCreateSample()
-                                })
+                        if provides {
+                            self.out_buffer = None;
+                            self.out_sample = None;
+                        } else if let (Ok(buf), Ok(sample)) =
+                            (unsafe { MFCreateMemoryBuffer(buf_size) }, unsafe {
+                                MFCreateSample()
+                            })
                             && unsafe { sample.AddBuffer(&buf) }.is_ok()
                         {
                             self.out_buffer = Some(buf);
@@ -1227,6 +1767,50 @@ impl AacEncoder {
             }
         }
     }
+}
+
+/// Renegotiate output media type after `MF_E_TRANSFORM_STREAM_CHANGE` per Media Foundation MFT contract.
+fn renegotiate_aac_output_type(mft: &IMFTransform) -> windows::core::Result<()> {
+    let mut fallback: Option<IMFMediaType> = None;
+    for type_idx in 0..32u32 {
+        let Ok(candidate) = (unsafe { mft.GetOutputAvailableType(0, type_idx) }) else {
+            break;
+        };
+        let subtype_ok = unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) }
+            .is_ok_and(|g| g == MFAudioFormat_AAC);
+        let rate_ok = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
+            .is_ok_and(|r| r == AUDIO_SAMPLE_RATE);
+        let ch_ok = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
+            .is_ok_and(|c| c == AUDIO_CHANNELS as u32);
+        let payload_ok = unsafe { candidate.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE) }
+            .map(|p| p == 0)
+            .unwrap_or(true);
+
+        if subtype_ok && rate_ok && ch_ok && payload_ok {
+            let _ = unsafe {
+                candidate.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)
+            };
+            let _ = unsafe { candidate.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0) };
+            let _ = unsafe {
+                candidate.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, AAC_PROFILE_LEVEL_LC)
+            };
+            if unsafe { mft.SetOutputType(0, &candidate, 0) }.is_ok() {
+                return Ok(());
+            }
+        }
+        if fallback.is_none() && subtype_ok {
+            fallback = Some(candidate);
+        }
+    }
+
+    if let Some(fb) = fallback
+        && unsafe { mft.SetOutputType(0, &fb, 0) }.is_ok()
+    {
+        return Ok(());
+    }
+
+    let fresh = create_aac_output_type()?;
+    unsafe { mft.SetOutputType(0, &fresh, 0) }
 }
 
 impl Drop for AacEncoder {
@@ -1560,6 +2144,224 @@ impl NoiseGate {
     }
 }
 
+/// Default sidechain attenuation when microphone voice is active (`-9 dB` ≈ 0.355x).
+const AUTO_DUCK_DEFAULT_DB: f32 = -9.0;
+
+/// Default sidechain trigger threshold (`-35 dBFS`).
+const AUTO_DUCK_DEFAULT_THRESHOLD_DB: f32 = -35.0;
+
+/// Sidechain peak envelope release time constant (seconds).
+const AUTO_DUCK_ENV_RELEASE_SECS: f32 = 0.020;
+
+/// Fast ducking attack duration (~10 ms to reach 95% of target attenuation).
+const AUTO_DUCK_ATTACK_SECS: f32 = 0.010;
+
+/// Brief hold duration (~80 ms) to bridge short gaps between syllables without pumping.
+const AUTO_DUCK_HOLD_SECS: f32 = 0.080;
+
+/// Smooth ducking release duration (~300 ms to recover 95% back to unity gain).
+const AUTO_DUCK_RELEASE_SECS: f32 = 0.300;
+
+/// Sidechain auto-ducker that smoothly attenuates system audio when microphone speech
+/// exceeds the trigger threshold. Fast attack (~10 ms), brief hold (~80 ms), smooth
+/// exponential release (~300 ms). Zero heap allocations.
+pub(crate) struct AutoDucker {
+    enabled: bool,
+    threshold: f32,
+    duck_gain: f32,
+    env_release_coeff: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    hold_samples: u32,
+    env: f32,
+    hold_remaining: u32,
+    gain: f32,
+}
+
+impl AutoDucker {
+    /// Create a configured sidechain auto-ducker.
+    /// `duck_db` is the target gain reduction in dB (e.g. `-9.0`); values `>= 0.0` or `!enabled` bypass.
+    pub(crate) fn new(enabled: bool, duck_db: f32, threshold_db: f32, sample_rate: f32) -> Self {
+        let clamped_duck_db = duck_db.clamp(-24.0, 0.0);
+        let active = enabled && clamped_duck_db < -0.1;
+        let duck_gain = if active {
+            10.0f32.powf(clamped_duck_db / 20.0)
+        } else {
+            1.0
+        };
+        let threshold = 10.0f32.powf(threshold_db.clamp(-60.0, 0.0) / 20.0);
+        let sr = sample_rate.max(1.0);
+
+        let env_release_coeff = (-1.0 / (AUTO_DUCK_ENV_RELEASE_SECS * sr)).exp();
+        // 3 time constants => 1 - e^-3 ≈ 95% transition in the target attack/release window.
+        let attack_coeff = 1.0 - (-3.0 / (AUTO_DUCK_ATTACK_SECS * sr)).exp();
+        let release_coeff = 1.0 - (-3.0 / (AUTO_DUCK_RELEASE_SECS * sr)).exp();
+        let hold_samples = (AUTO_DUCK_HOLD_SECS * sr).round() as u32;
+
+        Self {
+            enabled: active,
+            threshold,
+            duck_gain,
+            env_release_coeff,
+            attack_coeff,
+            release_coeff,
+            hold_samples,
+            env: 0.0,
+            hold_remaining: 0,
+            gain: 1.0,
+        }
+    }
+
+    /// Create an auto-ducker with standard defaults (`-9 dB` attenuation, `-35 dBFS` trigger).
+    pub(crate) fn with_defaults(enabled: bool, sample_rate: f32) -> Self {
+        Self::new(
+            enabled,
+            AUTO_DUCK_DEFAULT_DB,
+            AUTO_DUCK_DEFAULT_THRESHOLD_DB,
+            sample_rate,
+        )
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn current_gain(&self) -> f32 {
+        self.gain
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.env = 0.0;
+        self.hold_remaining = 0;
+        self.gain = 1.0;
+    }
+
+    #[inline]
+    fn step_gain(&mut self, mic_l: f32, mic_r: f32) -> f32 {
+        let l = if mic_l.is_finite() { mic_l.abs() } else { 0.0 };
+        let r = if mic_r.is_finite() { mic_r.abs() } else { 0.0 };
+        let level = l.max(r);
+
+        if level > self.env {
+            self.env = level;
+        } else {
+            self.env = flush_denormal(level + (self.env - level) * self.env_release_coeff);
+        }
+
+        if self.env >= self.threshold {
+            self.hold_remaining = self.hold_samples;
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        }
+
+        let target = if self.hold_remaining > 0 {
+            self.duck_gain
+        } else {
+            1.0
+        };
+        let coeff = if target < self.gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.gain += (target - self.gain) * coeff;
+        if target >= 1.0 && (1.0 - self.gain) < 1e-5 {
+            self.gain = 1.0;
+        }
+        self.gain
+    }
+
+    /// Attenuate interleaved stereo `sys_stereo` in-place using `mic_sidechain` as the trigger.
+    #[allow(dead_code)]
+    pub(crate) fn process_stereo(&mut self, sys_stereo: &mut [f32], mic_sidechain: &[f32]) {
+        if !self.enabled {
+            return;
+        }
+        for (sys, mic) in sys_stereo
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(mic_sidechain.as_chunks::<2>().0.iter())
+        {
+            let g = self.step_gain(mic[0], mic[1]);
+            sys[0] *= g;
+            sys[1] *= g;
+        }
+    }
+
+    /// Mix `sys_stereo` and `mic_stereo` into `out_mix` with sidechain ducking on system audio
+    /// and smooth `soft_clip`, leaving `sys_stereo` intact for a separate clean `System` track.
+    pub(crate) fn mix_ducked(
+        &mut self,
+        sys_stereo: &[f32],
+        mic_stereo: &[f32],
+        out_mix: &mut [f32],
+    ) {
+        if !self.enabled {
+            for ((dst, &s), &m) in out_mix
+                .iter_mut()
+                .zip(sys_stereo.iter())
+                .zip(mic_stereo.iter())
+            {
+                *dst = soft_clip(s + m);
+            }
+            return;
+        }
+        for ((dst, sys), mic) in out_mix
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(sys_stereo.as_chunks::<2>().0.iter())
+            .zip(mic_stereo.as_chunks::<2>().0.iter())
+        {
+            let g = self.step_gain(mic[0], mic[1]);
+            dst[0] = soft_clip(sys[0] * g + mic[0]);
+            dst[1] = soft_clip(sys[1] * g + mic[1]);
+        }
+    }
+}
+
+/// Apply the microphone DSP chain in clean acoustic order:
+/// 1. Optional 80 Hz high-pass filter (removes DC/rumble/plosives BEFORE gain & soft-clip!)
+/// 2. Linear gain + smooth `soft_clip`
+/// 3. Pre-gate VU meter measurement
+/// 4. Optional smooth hysteresis noise gate
+fn process_mic_dsp(
+    mic_frame: &mut [f32; AAC_FRAME_FLOATS],
+    mic_gain: f32,
+    use_highpass: bool,
+    highpass: &mut HighPass80Hz,
+    noise_gate: &mut NoiseGate,
+    prev_vu: f32,
+) -> f32 {
+    // 1. Optional 80 Hz 2nd-order Butterworth high-pass filter FIRST so DC offset / rumble
+    //    cannot be amplified into the soft clipper and cause intermodulation distortion.
+    if use_highpass {
+        highpass.process_stereo(mic_frame);
+    }
+
+    // 2. Apply microphone linear gain with smooth soft clipping.
+    for s in mic_frame.iter_mut() {
+        *s = soft_clip(*s * mic_gain);
+    }
+
+    // 3. Live microphone VU meter (pre-gate, post-highpass + post-gain) so the
+    //    Settings meter always reflects the live mic level vs. gate threshold.
+    let smoothed_vu = compute_mic_vu_level(mic_frame, prev_vu);
+
+    // 4. Optional smooth noise gate with hysteresis before Mix and Mic encoding.
+    if noise_gate.is_enabled() {
+        noise_gate.process_stereo(mic_frame);
+    }
+
+    smoothed_vu
+}
+
 /// Smooth `tanh` soft clipper with a transparent linear region up to `|x| <= 0.9`.
 #[inline]
 fn soft_clip(x: f32) -> f32 {
@@ -1620,11 +2422,22 @@ fn compute_mic_vu_level(frame: &[f32; AAC_FRAME_FLOATS], prev_smoothed: f32) -> 
 // Main Audio Pipeline Entry Point (Mixer + Per-Track AAC Encoders)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackRole {
     Mix,
     System,
     Mic,
+}
+
+/// Compute encoder track roles matching `AudioCaptureConfig::track_names()` 1-to-1.
+fn track_roles_for_config(cfg: &AudioCaptureConfig) -> Vec<TrackRole> {
+    match (cfg.record_system, cfg.record_mic, cfg.separate_tracks) {
+        (false, false, _) => Vec::new(),
+        (true, false, _) => vec![TrackRole::System],
+        (false, true, _) => vec![TrackRole::Mic],
+        (true, true, false) => vec![TrackRole::Mix],
+        (true, true, true) => vec![TrackRole::Mix, TrackRole::System, TrackRole::Mic],
+    }
 }
 
 /// Run the WASAPI capture threads, QPC-synchronized mixer, and AAC-LC encoders until `stop` is set.
@@ -1659,15 +2472,7 @@ pub fn run(
     };
 
     // Match exact track ordering from `AudioCaptureConfig::track_names()`.
-    let mut track_roles = vec![TrackRole::Mix];
-    if cfg.separate_tracks {
-        if cfg.record_system {
-            track_roles.push(TrackRole::System);
-        }
-        if cfg.record_mic {
-            track_roles.push(TrackRole::Mic);
-        }
-    }
+    let track_roles = track_roles_for_config(&cfg);
 
     let mut encoders: Vec<AacEncoder> = Vec::with_capacity(track_roles.len());
     for idx in 0..track_roles.len() {
@@ -1680,23 +2485,19 @@ pub fn run(
         }
     }
 
-    let watch_render = cfg.record_system && cfg.system_device_id.is_empty();
-    let watch_capture = cfg.record_mic && cfg.mic_device_id.is_empty();
+    // Register endpoint notification watcher for both default-device tracking and preferred-device
+    // unplug/replug recovery (`OnDeviceStateChanged` / `OnDeviceAdded`).
     let render_changed = Arc::new(AtomicBool::new(false));
     let capture_changed = Arc::new(AtomicBool::new(false));
-    let _device_watcher = if watch_render || watch_capture {
-        match DeviceWatcherGuard::register(
-            Arc::clone(&render_changed),
-            Arc::clone(&capture_changed),
-        ) {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                log_info!("audio: failed to register default device watcher ({e})");
-                None
-            }
+    let _device_watcher = match DeviceWatcherGuard::register(
+        Arc::clone(&render_changed),
+        Arc::clone(&capture_changed),
+    ) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            log_info!("audio: failed to register audio device watcher ({e})");
+            None
         }
-    } else {
-        None
     };
 
     let mut origin_pts = clock::now() - MIX_DELAY_TICKS;
@@ -1717,7 +2518,7 @@ pub fn run(
 
     if let Some(ref buf) = sys_buf {
         let dev_id = cfg.system_device_id.clone();
-        let changed = watch_render.then(|| Arc::clone(&render_changed));
+        let changed = _device_watcher.is_some().then(|| Arc::clone(&render_changed));
         let buf = Arc::clone(buf);
         let thread_stop = Arc::clone(&local_stop);
         if let Ok(handle) = thread::Builder::new()
@@ -1730,7 +2531,7 @@ pub fn run(
 
     if let Some(ref buf) = mic_buf {
         let dev_id = cfg.mic_device_id.clone();
-        let changed = watch_capture.then(|| Arc::clone(&capture_changed));
+        let changed = _device_watcher.is_some().then(|| Arc::clone(&capture_changed));
         let buf = Arc::clone(buf);
         let thread_stop = Arc::clone(&local_stop);
         if let Ok(handle) = thread::Builder::new()
@@ -1744,6 +2545,8 @@ pub fn run(
     let mic_gain = cfg.mic_volume as f32 / 100.0;
     let mut mic_highpass = HighPass80Hz::new(AUDIO_SAMPLE_RATE as f32);
     let mut mic_noise_gate = NoiseGate::new(cfg.mic_noise_gate_db, AUDIO_SAMPLE_RATE as f32);
+    // Wave B (`sys-features`): replace `false` with `cfg.auto_duck` to enable sidechain ducking.
+    let mut auto_ducker = AutoDucker::with_defaults(false, AUDIO_SAMPLE_RATE as f32);
 
     if cfg.record_mic {
         log_info!(
@@ -1778,6 +2581,7 @@ pub fn run(
             mix_sample_cursor = 0;
             mic_highpass.reset();
             mic_noise_gate.reset();
+            auto_ducker.reset();
             if let Some(ref buf) = sys_buf
                 && let Ok(mut guard) = buf.lock()
             {
@@ -1809,6 +2613,14 @@ pub fn run(
                 sys_frame.fill(0.0);
             }
 
+            // Protect `TrackRole::System` (as well as `TrackRole::Mix`) against hard clipping
+            // from floating-point WASAPI peaks or multichannel downmix overshoots.
+            if cfg.record_system {
+                for s in sys_frame.iter_mut() {
+                    *s = soft_clip(*s);
+                }
+            }
+
             // Instant hot microphone mute: always drain `mic_buf` so timestamps stay locked,
             // while replacing samples with silence before mixing and separate-track encoding.
             let is_mic_muted = mic_muted.load(Ordering::Relaxed);
@@ -1826,51 +2638,21 @@ pub fn run(
                 mic_meter_smoothed = 0.0;
                 mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
             } else {
-                // 1. Apply microphone linear gain with smooth soft clipping.
-                if (mic_gain - 1.0).abs() > f32::EPSILON {
-                    for s in mic_frame.iter_mut() {
-                        *s = soft_clip(*s * mic_gain);
-                    }
-                }
-
-                // 2. Optional 80 Hz 2nd-order Butterworth high-pass filter.
-                if cfg.mic_highpass {
-                    mic_highpass.process_stereo(&mut mic_frame);
-                }
-
-                // 3. Live microphone VU meter (pre-gate, post-gain + post-highpass) so the
-                //    Settings meter always reflects the live mic level vs. gate threshold.
-                mic_meter_smoothed = compute_mic_vu_level(&mic_frame, mic_meter_smoothed);
+                mic_meter_smoothed = process_mic_dsp(
+                    &mut mic_frame,
+                    mic_gain,
+                    cfg.mic_highpass,
+                    &mut mic_highpass,
+                    &mut mic_noise_gate,
+                    mic_meter_smoothed,
+                );
                 mic_level.store(mic_meter_smoothed.to_bits(), Ordering::Relaxed);
-
-                // 4. Optional smooth noise gate with hysteresis before Mix and Mic encoding.
-                if mic_noise_gate.is_enabled() {
-                    mic_noise_gate.process_stereo(&mut mic_frame);
-                }
             }
 
-            // Build Track 0 (full mix with smooth tanh soft clipping above 0.9).
-            match (cfg.record_system, cfg.record_mic) {
-                (true, true) => {
-                    for ((dst, &s), &m) in mix_frame
-                        .iter_mut()
-                        .zip(sys_frame.iter())
-                        .zip(mic_frame.iter())
-                    {
-                        *dst = soft_clip(s + m);
-                    }
-                }
-                (true, false) => {
-                    for (dst, &s) in mix_frame.iter_mut().zip(sys_frame.iter()) {
-                        *dst = soft_clip(s);
-                    }
-                }
-                (false, true) => {
-                    for (dst, &m) in mix_frame.iter_mut().zip(mic_frame.iter()) {
-                        *dst = soft_clip(m);
-                    }
-                }
-                (false, false) => break,
+            // Build Mix track when both sources are active (with optional sidechain auto-ducking
+            // and smooth tanh soft clipping above 0.9, leaving `sys_frame` clean for `TrackRole::System`).
+            if cfg.record_system && cfg.record_mic {
+                auto_ducker.mix_ducked(&sys_frame, &mic_frame, &mut mix_frame);
             }
 
             for (track_idx, role) in track_roles.iter().copied().enumerate() {
@@ -2122,5 +2904,392 @@ mod tests {
             max_tail < 1e-4,
             "Quiet signal after release should be attenuated to ~0, got peak {max_tail}"
         );
+    }
+
+    #[test]
+    fn cubic_resampler_48khz_identity_and_small_packets() {
+        let mut rs = CubicResampler::new(AUDIO_SAMPLE_RATE);
+        let mut out = Vec::new();
+        let src = gen_stereo_sine(1000.0, 0.5, 480);
+        let pts = rs.process(&src, 1_000_000, &mut out);
+        assert_eq!(out.len(), src.len());
+        // 2-sample algorithmic latency at 48 kHz = 417 ticks (41.67 us).
+        let expected_pts = 1_000_000 - ((2.0 * clock::SECOND as f64) / AUDIO_SAMPLE_RATE as f64).round() as i64;
+        assert_eq!(pts, expected_pts);
+        // After the 2-sample startup boundary, samples are bit-exact identity at rate_adjust == 0.
+        for i in 2..480 {
+            assert!((out[i * 2] - src[(i - 2) * 2]).abs() < 1e-6);
+            assert!((out[i * 2 + 1] - src[(i - 2) * 2 + 1]).abs() < 1e-6);
+        }
+
+        // Edge case: 1-frame and 2-frame packets must never panic or lose continuity.
+        rs.reset();
+        for n in [1usize, 2, 1, 3, 2, 1] {
+            let chunk = vec![0.25f32; n * 2];
+            let _ = rs.process(&chunk, 2_000_000, &mut out);
+            assert_eq!(out.len(), n * 2);
+            for &s in &out {
+                assert!((s - 0.25).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_resampler_44100_to_48000_and_96khz_antialiasing() {
+        // 1. 44.1 kHz -> 48 kHz 1 kHz sine accuracy.
+        let src_sr = 44_100u32;
+        let mut rs = CubicResampler::new(src_sr);
+        let mut out = Vec::new();
+        let mut all_out = Vec::new();
+        let total_in = src_sr as usize / 2; // 0.5 s
+        let mut input = Vec::with_capacity(total_in * 2);
+        for i in 0..total_in {
+            let s = 0.7 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / src_sr as f32).sin();
+            input.push(s);
+            input.push(s);
+        }
+        for chunk in input.chunks(441 * 2) {
+            let _ = rs.process(chunk, 0, &mut out);
+            all_out.extend_from_slice(&out);
+        }
+        let out_frames = all_out.len() / 2;
+        let expected_frames = AUDIO_SAMPLE_RATE as usize / 2;
+        assert!(
+            (out_frames as isize - expected_frames as isize).abs() <= 4,
+            "Expected ~{expected_frames} frames, got {out_frames}"
+        );
+        let tail_rms = rms(&all_out[(out_frames / 2) * 2..]);
+        let expected_rms = 0.7 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (tail_rms - expected_rms).abs() < 0.01,
+            "44.1->48 kHz RMS mismatch: got {tail_rms}, expected ~{expected_rms}"
+        );
+
+        // 2. 96 kHz -> 48 kHz: 40 kHz alias tone must be heavily attenuated while 1 kHz passes.
+        let sr96 = 96_000u32;
+        let mut rs96 = CubicResampler::new(sr96);
+        assert!(rs96.anti_alias.is_some());
+        let n96 = sr96 as usize / 2;
+        let mut tone_40k = Vec::with_capacity(n96 * 2);
+        for i in 0..n96 {
+            let s = 0.8 * (2.0 * std::f32::consts::PI * 40_000.0 * i as f32 / sr96 as f32).sin();
+            tone_40k.push(s);
+            tone_40k.push(s);
+        }
+        let _ = rs96.process(&tone_40k, 0, &mut out);
+        let alias_rms = rms(&out[(out.len() / 2)..]);
+        let in_rms = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
+        let atten_db = -db_from_ratio(alias_rms / in_rms);
+        assert!(
+            atten_db > 35.0,
+            "96->48 kHz anti-aliasing should attenuate 40 kHz foldover > 35 dB, got {atten_db:.1} dB"
+        );
+
+        // 1 kHz passband through 96->48 kHz stays within ±0.5 dB.
+        rs96.reset();
+        let mut tone_1k = Vec::with_capacity(n96 * 2);
+        for i in 0..n96 {
+            let s = 0.8 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr96 as f32).sin();
+            tone_1k.push(s);
+            tone_1k.push(s);
+        }
+        let _ = rs96.process(&tone_1k, 0, &mut out);
+        let pass_rms = rms(&out[(out.len() / 2)..]);
+        let gain_db = db_from_ratio(pass_rms / in_rms);
+        assert!(
+            gain_db.abs() < 0.5,
+            "96->48 kHz 1 kHz passband expected within ±0.5 dB, got {gain_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn pi_drift_controller_tracks_clock_drift_and_handles_flags() {
+        for drift_ppm in [1000.0f64, -1000.0f64] {
+            // Simulate a 48 kHz device whose crystal is off by ±1000 ppm (±0.1%).
+            let origin = 10 * clock::SECOND;
+            let mut sb = SourceBuffer::new(origin);
+            let mut rs = CubicResampler::new(AUDIO_SAMPLE_RATE);
+            let mut resampled = Vec::new();
+            let pkt_frames = 480usize; // 10 ms nominal
+            let pkt_samples = vec![0.25f32; pkt_frames * 2];
+            let mut drain_cursor = 0i64;
+            let mut drain_frame = [0.0f32; AAC_FRAME_FLOATS];
+
+            let mut max_drift_ms = 0.0f64;
+            let mut final_drift_ms = 0.0f64;
+
+            // Run 50 seconds (5000 packets of 10 ms).
+            for k in 0..5000u64 {
+                // Hardware produces `pkt_frames` samples per `pkt_frames / (48000 * (1 + drift_ppm * 1e-6))` QPC seconds.
+                let actual_hw_rate = AUDIO_SAMPLE_RATE as f64 * (1.0 + drift_ppm * 1e-6);
+                let qpc_secs = (k * pkt_frames as u64) as f64 / actual_hw_rate;
+                let pkt_pts = origin + (qpc_secs * clock::SECOND as f64).round() as i64;
+
+                let out_pts = rs.process(&pkt_samples, pkt_pts, &mut resampled);
+                let rate_adj = sb.push(out_pts, &resampled);
+                rs.set_rate_adjust(rate_adj);
+
+                let expected_idx = sb.start_sample + (sb.samples.len() / 2) as i64;
+                let pkt_end_idx =
+                    ticks_to_samples(out_pts - origin) + (resampled.len() / 2) as i64;
+                let cur_drift_ms =
+                    ((pkt_end_idx - expected_idx).abs() as f64 / AUDIO_SAMPLE_RATE as f64) * 1000.0;
+                max_drift_ms = max_drift_ms.max(cur_drift_ms);
+                final_drift_ms = cur_drift_ms;
+
+                // Drain at exact QPC 48 kHz rate behind a 40 ms jitter buffer.
+                while (sb.samples.len() / 2) >= AAC_FRAME_SIZE + 1920 {
+                    sb.pop_frame(drain_cursor, &mut drain_frame, false);
+                    drain_cursor += AAC_FRAME_SIZE as i64;
+                }
+            }
+
+            assert!(
+                max_drift_ms < 50.0,
+                "PI drift ({drift_ppm} ppm) should stay well below 150 ms hard resync, peaked at {max_drift_ms:.2} ms"
+            );
+            assert!(
+                final_drift_ms < 2.0,
+                "PI drift ({drift_ppm} ppm) should converge to < 2 ms, ended at {final_drift_ms:.2} ms"
+            );
+        }
+
+        // Verify TIMESTAMP_ERROR does not poison QPC alignment or PI integral,
+        // and large gap (> 150 ms) triggers hard silence pad.
+        let origin = 5 * clock::SECOND;
+        let mut sb = SourceBuffer::new(origin);
+        let pkt = vec![0.5f32; 480 * 2];
+        let _ = sb.push(origin, &pkt);
+        assert_eq!(sb.samples.len(), 480 * 2);
+
+        // Bogus timestamp (+50 s) with `timestamp_error = true` must just append contiguously.
+        let rate_before = sb.drift_ctrl.rate_adjust;
+        let rate_after = sb.push_with_flags(origin + 50 * clock::SECOND, &pkt, false, true);
+        assert_eq!(sb.samples.len(), 960 * 2);
+        assert_eq!(rate_before, rate_after);
+
+        // Large 300 ms gap (> 150 ms hard threshold, <= 2 s max fill) pads silence.
+        let gap_pts = origin + samples_to_ticks(960) + 300 * clock::MILLISECOND;
+        let _ = sb.push(gap_pts, &pkt);
+        let expected_total = 960 + ticks_to_samples(300 * clock::MILLISECOND) as usize + 480;
+        assert_eq!(sb.samples.len() / 2, expected_total);
+    }
+
+    #[test]
+    fn wave_format_respects_channel_mask_and_valid_bits() {
+        // 1. 24-in-32 PCM WAVEFORMATEXTENSIBLE with non-zero garbage in lower 8 LSBs.
+        let ext_24_in_32 = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 48_000 * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 24,
+            },
+            dwChannelMask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+            SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+        };
+        let fmt = parse_wave_format(&ext_24_in_32.Format as *const WAVEFORMATEX)
+            .expect("valid 24-in-32 WAVEFORMATEXTENSIBLE");
+        assert_eq!(fmt.valid_bits, 24);
+        assert_eq!(fmt.downmix_mode, DownmixMode::StereoDirect);
+
+        // Left = 0x0000_00FF (only garbage in unused 8 LSBs -> must decode to exact 0.0!).
+        // Right = 0x4000_00AA (0.5 in top 24 bits + garbage 0xAA in bottom 8 bits -> exact 0.5!).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0000_00FFi32.to_le_bytes());
+        raw.extend_from_slice(&0x4000_00AAi32.to_le_bytes());
+        let mut out = Vec::new();
+        decode_to_stereo_f32(&raw, 1, &fmt, &mut out);
+        assert_eq!(out[0], 0.0, "Garbage LSBs outside wValidBitsPerSample must be masked");
+        assert!((out[1] - 0.5).abs() < 1e-6);
+
+        // 2. 4.0 Surround (`FL | FR | FC | BC`): center channels must feed L and R equally.
+        let fmt_4_0 = WaveFormatInfo::new(
+            48_000,
+            4,
+            SampleEncoding::F32,
+            32,
+            SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_BACK_CENTER,
+        );
+        let mut raw_fc = Vec::new();
+        for &v in &[0.0f32, 0.0, 1.0, 0.0] {
+            raw_fc.extend_from_slice(&v.to_le_bytes());
+        }
+        decode_to_stereo_f32(&raw_fc, 1, &fmt_4_0, &mut out);
+        assert!(out[0] > 0.3 && (out[0] - out[1]).abs() < 1e-6);
+
+        // 3. 2.1 (`FL | FR | LFE`): LFE should be excluded while FL/FR stay unity gain.
+        let fmt_2_1 = WaveFormatInfo::new(
+            48_000,
+            3,
+            SampleEncoding::F32,
+            32,
+            SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_LOW_FREQUENCY,
+        );
+        let mut raw_2_1 = Vec::new();
+        for &v in &[0.6f32, -0.4, 1.0] {
+            raw_2_1.extend_from_slice(&v.to_le_bytes());
+        }
+        decode_to_stereo_f32(&raw_2_1, 1, &fmt_2_1, &mut out);
+        assert!((out[0] - 0.6).abs() < 1e-6);
+        assert!((out[1] - (-0.4)).abs() < 1e-6);
+
+        // 4. 5.1 Side (`FL | FR | FC | LFE | SL | SR = 0x060F`): SL goes to L only, SR goes to R only.
+        let fmt_5_1_side = WaveFormatInfo::new(
+            48_000,
+            6,
+            SampleEncoding::F32,
+            32,
+            SPEAKER_FRONT_LEFT
+                | SPEAKER_FRONT_RIGHT
+                | SPEAKER_FRONT_CENTER
+                | SPEAKER_LOW_FREQUENCY
+                | SPEAKER_SIDE_LEFT
+                | SPEAKER_SIDE_RIGHT,
+        );
+        let mut raw_sl = Vec::new();
+        for &v in &[0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            raw_sl.extend_from_slice(&v.to_le_bytes());
+        }
+        decode_to_stereo_f32(&raw_sl, 1, &fmt_5_1_side, &mut out);
+        assert!(out[0] > 0.25 && out[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn mic_dsp_runs_highpass_before_gain_and_soft_clip() {
+        let mut hp = HighPass80Hz::new(TEST_SR);
+        let mut gate = NoiseGate::new(-60, TEST_SR); // disabled
+        let mut vu = 0.0f32;
+        let mut frame = [0.0f32; AAC_FRAME_FLOATS];
+
+        // Feed 0.5 s of (0.7 DC offset + 0.2 * 1 kHz sine) at 2.0x gain.
+        // With HighPass FIRST: DC is stripped before gain, leaving 0.2 * 2.0 = 0.4 peak (clean linear!).
+        // With old Gain+SoftClip FIRST: (0.7 + 0.2)*2.0 = 1.8 would slam into soft_clip and squash the sine!
+        let mut last_rms = 0.0f32;
+        for blk in 0..24usize {
+            for i in 0..AAC_FRAME_SIZE {
+                let idx = blk * AAC_FRAME_SIZE + i;
+                let s = 0.7 + 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * idx as f32 / TEST_SR).sin();
+                frame[i * 2] = s;
+                frame[i * 2 + 1] = s;
+            }
+            vu = process_mic_dsp(&mut frame, 2.0, true, &mut hp, &mut gate, vu);
+            last_rms = rms(&frame);
+        }
+
+        let expected_rms = 0.4 * std::f32::consts::FRAC_1_SQRT_2; // ~0.2828
+        assert!(
+            (last_rms - expected_rms).abs() < 0.015,
+            "HighPass before gain+soft_clip should preserve unclipped 0.4-peak 1 kHz sine (RMS ~{expected_rms:.4}), got {last_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn auto_ducker_bypass_attack_hold_release_and_mix_ducked() {
+        // 1. Disabled ducker is a pure bypass.
+        let mut off = AutoDucker::with_defaults(false, TEST_SR);
+        assert!(!off.is_enabled());
+        let orig = gen_stereo_sine(440.0, 0.6, 2048);
+        let loud_mic = gen_stereo_sine(1000.0, 0.5, 2048);
+        let mut sys = orig.clone();
+        off.process_stereo(&mut sys, &loud_mic);
+        assert_eq!(sys, orig);
+
+        // 2. Enabled ducker attacks within ~10 ms to ~-9 dB (~0.355x) when mic exceeds threshold.
+        let mut ducker = AutoDucker::with_defaults(true, TEST_SR);
+        assert!(ducker.is_enabled());
+        assert_eq!(ducker.current_gain(), 1.0);
+
+        let frames_15ms = (0.015 * TEST_SR) as usize;
+        let mut sys_attack = vec![0.8f32; frames_15ms * 2];
+        let mic_active = gen_stereo_sine(1000.0, 0.3, frames_15ms);
+        ducker.process_stereo(&mut sys_attack, &mic_active);
+        let target_gain = 10.0f32.powf(AUTO_DUCK_DEFAULT_DB / 20.0);
+        assert!(
+            (ducker.current_gain() - target_gain).abs() < 0.03,
+            "Expected gain near {target_gain:.3} (-9 dB) after 15 ms attack, got {:.3}",
+            ducker.current_gain()
+        );
+
+        // 3. Stays ducked during the ~80 ms hold window when mic goes silent.
+        let frames_50ms = (0.050 * TEST_SR) as usize;
+        let mut sys_hold = vec![0.8f32; frames_50ms * 2];
+        let mic_silent = vec![0.0f32; frames_50ms * 2];
+        ducker.process_stereo(&mut sys_hold, &mic_silent);
+        assert!(
+            ducker.current_gain() < 0.42,
+            "Ducker should hold attenuation during brief speech pauses, got {:.3}",
+            ducker.current_gain()
+        );
+
+        // 4. Releases smoothly over ~300 ms back toward unity gain.
+        let frames_200ms = (0.200 * TEST_SR) as usize;
+        let mut sys_mid_rel = vec![0.8f32; frames_200ms * 2];
+        let mic_silent_200 = vec![0.0f32; frames_200ms * 2];
+        ducker.process_stereo(&mut sys_mid_rel, &mic_silent_200);
+        assert!(
+            ducker.current_gain() > 0.5 && ducker.current_gain() < 0.95,
+            "Expected smooth mid-release gain, got {:.3}",
+            ducker.current_gain()
+        );
+
+        let frames_600ms = (0.600 * TEST_SR) as usize;
+        let mut sys_full_rel = vec![0.8f32; frames_600ms * 2];
+        let mic_silent_600 = vec![0.0f32; frames_600ms * 2];
+        ducker.process_stereo(&mut sys_full_rel, &mic_silent_600);
+        assert!(
+            ducker.current_gain() > 0.99,
+            "Expected full recovery to ~1.0 after release, got {:.3}",
+            ducker.current_gain()
+        );
+
+        // 5. `mix_ducked` ducks system audio inside `out_mix` without mutating `sys_stereo`.
+        ducker.reset();
+        let sys_const = vec![0.6f32; frames_15ms * 2];
+        let mic_dc = vec![0.2f32; frames_15ms * 2];
+        let mut out_mix = vec![0.0f32; frames_15ms * 2];
+        ducker.mix_ducked(&sys_const, &mic_dc, &mut out_mix);
+        let tail_val = out_mix[out_mix.len() - 1];
+        let expected_tail = soft_clip(0.6 * target_gain + 0.2);
+        assert!(
+            (tail_val - expected_tail).abs() < 0.03,
+            "mix_ducked tail expected ~{expected_tail:.3}, got {tail_val:.3}"
+        );
+    }
+
+    #[test]
+    fn track_roles_matches_track_names_for_all_combinations() {
+        for record_system in [false, true] {
+            for record_mic in [false, true] {
+                for separate_tracks in [false, true] {
+                    let cfg = AudioCaptureConfig {
+                        record_system,
+                        system_device_id: String::new(),
+                        record_mic,
+                        mic_device_id: String::new(),
+                        mic_volume: 100,
+                        mic_noise_gate_db: -60,
+                        mic_highpass: false,
+                        separate_tracks,
+                    };
+                    let names = cfg.track_names();
+                    let roles = track_roles_for_config(&cfg);
+                    assert_eq!(names.len(), roles.len());
+                    for (name, role) in names.iter().zip(roles.iter()) {
+                        match role {
+                            TrackRole::Mix => assert_eq!(name, "Mix"),
+                            TrackRole::System => assert_eq!(name, "System"),
+                            TrackRole::Mic => assert_eq!(name, "Microphone"),
+                        }
+                    }
+                }
+            }
+        }
     }
 }
