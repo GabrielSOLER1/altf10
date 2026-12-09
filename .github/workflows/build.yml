@@ -33,17 +33,22 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Report binary size
+      - name: Report binary size & generate SHA-256 checksum
         shell: pwsh
         run: |
           $bin = Get-Item target\release\altf10.exe
+          $hash = (Get-FileHash -Algorithm SHA256 $bin.FullName).Hash.ToLowerInvariant()
+          "$hash  altf10.exe" | Set-Content -NoNewline -Encoding ascii target\release\altf10.exe.sha256
           Write-Host ("altf10.exe size: {0:N0} bytes ({1:N1} KB)" -f $bin.Length, ($bin.Length / 1KB))
+          Write-Host ("altf10.exe SHA-256: {0}" -f $hash)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: altf10-windows-x64
-          path: target/release/altf10.exe
+          path: |
+            target/release/altf10.exe
+            target/release/altf10.exe.sha256
 
       - name: Publish latest release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -53,11 +58,12 @@ jobs:
         run: |
           $tag = "latest"
           $sha = "${{ github.sha }}".Substring(0, 7)
-          $notes = "Automated Windows x64 release build from commit ``$sha``.`n`nDownload ``altf10.exe`` and run it (no installer, no overlay)."
+          $binHash = (Get-FileHash -Algorithm SHA256 target\release\altf10.exe).Hash.ToLowerInvariant()
+          $notes = "Automated Windows x64 release build from commit ``$sha``.`n`nDownload ``altf10.exe`` and run it (no installer, no overlay).`n`n- ``altf10.exe`` SHA-256: ``$binHash``"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag target\release\altf10.exe --clobber
+            gh release upload $tag target\release\altf10.exe target\release\altf10.exe.sha256 --clobber
             gh release edit $tag --notes "$notes"
           } else {
-            gh release create $tag target\release\altf10.exe --title "altf10 (latest)" --notes "$notes"
+            gh release create $tag target\release\altf10.exe target\release\altf10.exe.sha256 --title "altf10 (latest)" --notes "$notes"
           }

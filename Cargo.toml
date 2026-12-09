@@ -1,6 +1,6 @@
 [package]
 name = "altf10"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Lightweight always-on Windows replay buffer in Rust (2m30 default, HEVC/H.264 hardware encoding, VFR idle skip, low RAM/CPU/GPU)"
 license = "MIT"

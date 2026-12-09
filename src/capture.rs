@@ -968,6 +968,10 @@ struct CapturedFrame {
     tex: ID3D11Texture2D,
     width: u32,
     height: u32,
+    /// Whether `tex` belongs to a persistent pool/canvas whose VPIV may be cached.
+    /// Must be `false` for ephemeral DXGI desktop textures (released before `ReleaseFrame`)
+    /// and for old WGC frames emitted right as the WGC pool is recreated on resize.
+    cache_view: bool,
     /// Optional DXGI `ReleaseFrame` guard for zero-copy direct desktop capture.
     /// MUST be declared AFTER `tex` so Rust's declaration-order field drop guarantees
     /// `tex` is released strictly BEFORE `IDXGIOutputDuplication::ReleaseFrame`.
@@ -983,11 +987,12 @@ impl CapturedFrame {
         converter: &mut VideoProcessorConverter,
     ) -> Result<ID3D11Texture2D> {
         let Self {
-            tex, dupl_guard, ..
+            tex,
+            cache_view,
+            dupl_guard,
+            ..
         } = self;
-        // Only cache the VPIV for persistent textures (WGC pool / DXGI composited canvas).
-        // Ephemeral DXGI acquired desktop textures must release every COM ref before ReleaseFrame.
-        let cache_view = dupl_guard.is_none();
+        let cache_view = cache_view && dupl_guard.is_none();
         let nv12_res = converter.convert(&tex, cache_view).cloned();
         drop(tex);
         drop(dupl_guard);
@@ -1085,7 +1090,11 @@ impl WgcBackend {
             );
         }
 
-        session.StartCapture()?;
+        if let Err(e) = session.StartCapture() {
+            let _ = session.Close();
+            let _ = frame_pool.Close();
+            return Err(e);
+        }
 
         Ok(Self {
             winrt_device,
@@ -1174,6 +1183,7 @@ impl WgcBackend {
             }
         };
 
+        let mut pool_recreated = false;
         if content_size.Width != self.pool_size.Width
             || content_size.Height != self.pool_size.Height
         {
@@ -1197,6 +1207,7 @@ impl WgcBackend {
             }
             self.pool_size = content_size;
             self.textures_invalidated = true;
+            pool_recreated = true;
         }
 
         let surface = match frame.Surface() {
@@ -1238,6 +1249,7 @@ impl WgcBackend {
             tex,
             width,
             height,
+            cache_view: !pool_recreated,
             dupl_guard: None,
         }))
     }
@@ -1459,7 +1471,8 @@ impl DxgiBackend {
                                         &self.cursor_shape_buf,
                                     )
                                 {
-                                    log_info!("GPU cursor upload failed ({e})");
+                                    log_info!("GPU cursor upload failed ({e}); clearing cursor shape");
+                                    self.clear_cursor_shape();
                                 }
                             }
                         }
@@ -1513,13 +1526,14 @@ impl DxgiBackend {
                     return CaptureEvent::Timeout;
                 }
 
-                match self.composite_cursor(desktop_updated || refreshed_desktop) {
+                match self.composite_cursor(refreshed_desktop) {
                     Ok(tex) => {
                         self.has_emitted_frame = true;
                         return CaptureEvent::Frame(CapturedFrame {
                             tex,
                             width: self.width,
                             height: self.height,
+                            cache_view: true,
                             dupl_guard: None,
                         });
                     }
@@ -1534,6 +1548,7 @@ impl DxgiBackend {
                             tex: clean_tex,
                             width: self.width,
                             height: self.height,
+                            cache_view: true,
                             dupl_guard: None,
                         });
                     }
@@ -1564,6 +1579,7 @@ impl DxgiBackend {
                         tex,
                         width: self.width,
                         height: self.height,
+                        cache_view: false,
                         dupl_guard: Some(release_guard),
                     });
                 }
@@ -1579,6 +1595,7 @@ impl DxgiBackend {
                         tex: clean_tex,
                         width: self.width,
                         height: self.height,
+                        cache_view: true,
                         dupl_guard: None,
                     });
                 }
@@ -1599,6 +1616,7 @@ impl DxgiBackend {
                 self.saved_patch_tex = None;
                 self.saved_patch_w = 0;
                 self.saved_patch_h = 0;
+                self.patch_staging = None;
                 self.prev_cursor_rect = None;
                 self.cursor_hidden_since = None;
                 self.textures_invalidated = true;

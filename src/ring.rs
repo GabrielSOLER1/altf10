@@ -344,17 +344,12 @@ impl RingBuffer {
         });
         self.bytes_used += len as usize;
 
-        if self.video.front().is_some() {
-            self.trim_audio_to_video_front();
+        if self.video.front().is_some() && self.max_bytes > 0 && self.bytes_used > self.max_bytes {
             // If audio pushed total bytes over `max_bytes`, drop oldest video GOPs first,
-            // then evict oldest audio if only 1 video GOP remains and budget is still exceeded.
-            if self.max_bytes > 0 && self.bytes_used > self.max_bytes {
-                self.trim_video();
-                self.trim_audio();
-            }
-        } else {
-            self.trim_audio();
+            // then `trim_audio()` evicts oldest audio if only 1 video GOP remains.
+            self.trim_video();
         }
+        self.trim_audio();
     }
 
     /// Push an owned compressed video packet into the ring buffer.
@@ -604,11 +599,26 @@ impl RingBuffer {
     }
 
     fn trim_audio(&mut self) {
+        let keep_ticks = i64::from(self.keep_seconds) * SECOND;
         if self.video.front().is_some() {
             self.trim_audio_to_video_front();
+            // Also bound audio age during long static-desktop / VFR idle sessions
+            // (keep_seconds + 10s GOP safety margin) so audio never bloats to max_bytes
+            // or grows unboundedly when max_bytes == 0.
+            let max_audio_age = keep_ticks.saturating_add(10 * SECOND);
+            for track in &mut self.audio {
+                let Some(newest) = track.back().map(|p| p.pts) else {
+                    continue;
+                };
+                let cutoff = newest.saturating_sub(max_audio_age);
+                while track.get(1).is_some_and(|p| p.pts < cutoff) {
+                    let pkt = track.pop_front().unwrap();
+                    self.bytes_used = self.bytes_used.saturating_sub(pkt.len as usize);
+                    self.slab.release(pkt);
+                }
+            }
         } else {
             // No video packets yet: trim each audio track against its own newest timestamp.
-            let keep_ticks = i64::from(self.keep_seconds) * SECOND;
             for track in &mut self.audio {
                 let Some(newest) = track.back().map(|p| p.pts) else {
                     continue;
@@ -1263,5 +1273,79 @@ mod tests {
         assert_eq!(snap.audio[1].len(), 1);
         assert_eq!(snap.slice(&snap.audio[0][0])[0], 0xC7);
         assert_eq!(snap.slice(&snap.audio[1][0])[0], 0xD7);
+    }
+
+    #[test]
+    fn stress_long_session_memory_bounded_and_reclaimed() {
+        // Simulate long recording + VFR static desktop + concurrent snapshots + full reclaim.
+        let max_bytes = 2 * 1024 * 1024; // 2 MiB cap
+        let mut ring = RingBuffer::new(15, max_bytes);
+        ring.set_format(sample_format(VideoCodec::Hevc, vec![0x01, 0x02]));
+        ring.reconfigure(
+            15,
+            max_bytes,
+            vec![
+                "Mix".to_string(),
+                "System".to_string(),
+                "Microphone".to_string(),
+            ],
+        );
+
+        let frame_step = SECOND / 30;
+        let audio_step = SECOND / 50;
+        let mut pts = 0i64;
+        let video_payload = vec![0xABu8; 4_096];
+        let audio_payload = vec![0xCDu8; 256];
+
+        // Phase 1: 600s (~10 minutes) of active 30fps video + 3-track audio + snapshots
+        for frame_idx in 0..18_000u64 {
+            let is_kf = frame_idx % 60 == 0;
+            ring.push_video_slice(pts, is_kf, &video_payload);
+            for track in 0..3 {
+                ring.push_audio_slice(track, pts, true, &audio_payload);
+            }
+            assert!(
+                ring.bytes_used() <= max_bytes,
+                "active bytes_used {} exceeded max_bytes {} at frame {}",
+                ring.bytes_used(),
+                max_bytes,
+                frame_idx
+            );
+            if frame_idx % 600 == 0 && frame_idx > 0 {
+                let snap = ring.snapshot(15).expect("snapshot during active phase");
+                assert!(!snap.video.is_empty());
+                assert!(!snap.audio[0].is_empty());
+                drop(snap);
+            }
+            pts += frame_step;
+        }
+
+        // Phase 2: 300s (5 minutes) static desktop (no new video frames) while audio continues.
+        // Audio must stay bounded by keep_seconds + 10s rather than bloating to max_bytes!
+        let bytes_before_idle = ring.bytes_used();
+        for _ in 0..15_000u64 {
+            for track in 0..3 {
+                ring.push_audio_slice(track, pts, true, &audio_payload);
+            }
+            assert!(ring.bytes_used() <= max_bytes);
+            pts += audio_step;
+        }
+        // Each track should hold at most ~26s of 50Hz audio (~1300 packets * 256B = ~332 KiB)
+        // across 3 tracks (~1 MiB), never unbounded growth.
+        for track in &ring.audio {
+            assert!(
+                track.len() <= 1_400,
+                "idle audio track grew unboundedly to {} packets (was before idle {}B)",
+                track.len(),
+                bytes_before_idle
+            );
+        }
+
+        // Phase 3: clear_and_shrink must release 100% of slab memory back to 0.
+        ring.clear_and_shrink();
+        assert_eq!(ring.bytes_used(), 0);
+        assert!(ring.video.is_empty());
+        assert!(ring.audio.iter().all(|t| t.is_empty()));
+        assert!(ring.slab.chunks.is_empty());
     }
 }

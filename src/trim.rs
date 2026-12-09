@@ -2241,7 +2241,7 @@ fn copy_sample_locations<W: Write>(
         reader.seek(SeekFrom::Start(run_start))?;
         let mut remaining = run_len;
         while remaining > 0 {
-            let to_read = (remaining as usize).min(copy_buf.len());
+            let to_read = remaining.min(copy_buf.len() as u64) as usize;
             reader.read_exact(&mut copy_buf[..to_read])?;
             writer.write_all(&copy_buf[..to_read])?;
             remaining -= to_read as u64;

@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::thread;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -193,6 +193,24 @@ struct TrimExportOutcome {
     copy_to_clipboard: bool,
 }
 
+static UPDATING_TRIM_EDITS: AtomicBool = AtomicBool::new(false);
+
+/// Guard that suppresses re-entrant `EN_CHANGE` handling while programmatically updating
+/// `IDC_TRIM_START` / `IDC_TRIM_END` so `trim_wnd_proc` returns before touching `GWLP_USERDATA`
+/// (preventing simultaneous `&mut TrimState` aliasing across synchronous `SetWindowTextW`).
+struct TrimEditGuard;
+impl TrimEditGuard {
+    fn enter() -> Self {
+        UPDATING_TRIM_EDITS.store(true, Ordering::Release);
+        Self
+    }
+}
+impl Drop for TrimEditGuard {
+    fn drop(&mut self) {
+        UPDATING_TRIM_EDITS.store(false, Ordering::Release);
+    }
+}
+
 struct TrimState {
     generation: u64,
     clip_path: PathBuf,
@@ -207,7 +225,6 @@ struct TrimState {
     drag_fine_mode: bool,
     drag_anchor_x: i32,
     drag_anchor_time: f64,
-    updating_edits: bool,
     exporting: bool,
     discord_badge: DiscordBadgeState,
     kf_snap_highlighted: bool,
@@ -752,7 +769,6 @@ pub unsafe fn open_trim_dialog(
             drag_fine_mode: false,
             drag_anchor_x: 0,
             drag_anchor_time: 0.0,
-            updating_edits: false,
             exporting: false,
             discord_badge: DiscordBadgeState::None,
             kf_snap_highlighted: false,
@@ -1023,22 +1039,30 @@ unsafe extern "system" fn trim_wnd_proc(
                     return LRESULT(0);
                 }
 
+                // Short-circuit programmatic edit updates BEFORE borrowing `&mut TrimState`
+                // so synchronous `SetWindowTextW` -> `EN_CHANGE` never aliases `&mut TrimState`.
+                if matches!(
+                    (id, code),
+                    (IDC_TRIM_START, EN_CHANGE) | (IDC_TRIM_END, EN_CHANGE)
+                ) && UPDATING_TRIM_EDITS.load(Ordering::Acquire)
+                {
+                    return LRESULT(0);
+                }
+
                 if let Some(st) = ptr.as_mut() {
                     match (id, code) {
                         (IDC_TRIM_START, EN_CHANGE) | (IDC_TRIM_END, EN_CHANGE) => {
-                            if !st.updating_edits {
-                                st.active_handle = if id == IDC_TRIM_START {
-                                    TimelineHandle::Start
-                                } else {
-                                    TimelineHandle::End
-                                };
-                                if let Some((start, end)) = read_valid_trim_range(hwnd, &st.info) {
-                                    st.range_start = start;
-                                    st.range_end = end;
-                                    invalidate_timeline(hwnd);
-                                }
-                                update_trim_estimate(hwnd, st);
+                            st.active_handle = if id == IDC_TRIM_START {
+                                TimelineHandle::Start
+                            } else {
+                                TimelineHandle::End
+                            };
+                            if let Some((start, end)) = read_valid_trim_range(hwnd, &st.info) {
+                                st.range_start = start;
+                                st.range_end = end;
+                                invalidate_timeline(hwnd);
                             }
+                            update_trim_estimate(hwnd, st);
                             return LRESULT(0);
                         }
                         (IDC_TRIM_PRESET_15, BN_CLICKED) => {
@@ -1485,21 +1509,19 @@ unsafe fn nudge_active_handle(
             let max_start = (st.range_end - min_gap).max(0.0);
             let raw = (st.range_start + delta_secs).clamp(0.0, max_start);
             st.range_start = ((raw * 10.0).round() / 10.0).clamp(0.0, max_start);
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_START, &format!("{:.1}", st.range_start));
             }
-            st.updating_edits = false;
         }
         TimelineHandle::End => {
             let min_end = (st.range_start + min_gap).min(dur);
             let raw = (st.range_end + delta_secs).clamp(min_end, dur);
             st.range_end = ((raw * 10.0).round() / 10.0).clamp(min_end, dur);
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_END, &format!("{:.1}", st.range_end));
             }
-            st.updating_edits = false;
         }
     }
     unsafe {
@@ -1521,11 +1543,10 @@ unsafe fn jump_active_handle(parent: HWND, timeline_hwnd: HWND, st: &mut TrimSta
             } else {
                 0.0
             };
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_START, &format!("{:.1}", st.range_start));
             }
-            st.updating_edits = false;
         }
         TimelineHandle::End => {
             st.range_end = if to_end {
@@ -1533,11 +1554,10 @@ unsafe fn jump_active_handle(parent: HWND, timeline_hwnd: HWND, st: &mut TrimSta
             } else {
                 (st.range_start + min_gap).min(dur)
             };
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_END, &format!("{:.1}", st.range_end));
             }
-            st.updating_edits = false;
         }
     }
     unsafe {
@@ -1572,20 +1592,18 @@ unsafe fn apply_timeline_drag_x(
         TimelineDrag::Start => {
             let max_start = (st.range_end - min_gap).max(0.0);
             st.range_start = snapped_t.min(max_start);
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_START, &format!("{:.1}", st.range_start));
             }
-            st.updating_edits = false;
         }
         TimelineDrag::End => {
             let min_end = (st.range_start + min_gap).min(dur);
             st.range_end = snapped_t.max(min_end);
-            st.updating_edits = true;
+            let _guard = TrimEditGuard::enter();
             unsafe {
                 set_text_id(parent, IDC_TRIM_END, &format!("{:.1}", st.range_end));
             }
-            st.updating_edits = false;
         }
         TimelineDrag::None | TimelineDrag::PendingOverlap => return,
     }
@@ -1969,10 +1987,11 @@ unsafe fn apply_loaded_clip(hwnd: HWND, st: &mut TrimState, new_path: PathBuf, i
         set_text_id(hwnd, IDC_TRIM_FILENAME, &fname);
         set_text_id(hwnd, IDC_TRIM_META, &meta_text);
 
-        st.updating_edits = true;
-        set_text_id(hwnd, IDC_TRIM_START, "0.0");
-        set_text_id(hwnd, IDC_TRIM_END, &format!("{:.1}", st.range_end));
-        st.updating_edits = false;
+        {
+            let _guard = TrimEditGuard::enter();
+            set_text_id(hwnd, IDC_TRIM_START, "0.0");
+            set_text_id(hwnd, IDC_TRIM_END, &format!("{:.1}", st.range_end));
+        }
 
         set_text_id(hwnd, IDC_TRIM_STATUS, default_trim_hint(fr));
         set_text_id(hwnd, IDC_TRIM_CANCEL, if fr { "Annuler" } else { "Cancel" });
@@ -2122,12 +2141,13 @@ unsafe fn apply_trim_last_preset(hwnd: HWND, st: &mut TrimState, last_secs: f64)
     st.range_start = start;
     st.range_end = end;
     st.active_handle = TimelineHandle::Start;
-    st.updating_edits = true;
-    unsafe {
-        set_text_id(hwnd, IDC_TRIM_START, &format!("{start:.1}"));
-        set_text_id(hwnd, IDC_TRIM_END, &format!("{end:.1}"));
+    {
+        let _guard = TrimEditGuard::enter();
+        unsafe {
+            set_text_id(hwnd, IDC_TRIM_START, &format!("{start:.1}"));
+            set_text_id(hwnd, IDC_TRIM_END, &format!("{end:.1}"));
+        }
     }
-    st.updating_edits = false;
     unsafe {
         update_trim_estimate(hwnd, st);
         invalidate_timeline(hwnd);
@@ -2170,16 +2190,17 @@ unsafe fn apply_trim_fit_10mb(hwnd: HWND, st: &mut TrimState) {
             st.range_start = start;
             st.range_end = end;
             st.active_handle = TimelineHandle::End;
-            st.updating_edits = true;
-            unsafe {
-                let end_str = if two_decimals {
-                    format!("{end:.2}")
-                } else {
-                    format!("{end:.1}")
-                };
-                set_text_id(hwnd, IDC_TRIM_END, &end_str);
+            {
+                let _guard = TrimEditGuard::enter();
+                unsafe {
+                    let end_str = if two_decimals {
+                        format!("{end:.2}")
+                    } else {
+                        format!("{end:.1}")
+                    };
+                    set_text_id(hwnd, IDC_TRIM_END, &end_str);
+                }
             }
-            st.updating_edits = false;
 
             let est = st.info.estimate_trimmed_bytes_exact(start, end);
             let size_str = format_bytes_human(est, fr);
@@ -2466,10 +2487,11 @@ unsafe fn handle_trim_export_done(hwnd: HWND, st: &mut TrimState, outcome: TrimE
                     st.range_end = st.info.duration_secs.max(0.0);
                     let meta_text = format_clip_meta(&st.info, fr);
                     set_text_id(hwnd, IDC_TRIM_META, &meta_text);
-                    st.updating_edits = true;
-                    set_text_id(hwnd, IDC_TRIM_START, "0.0");
-                    set_text_id(hwnd, IDC_TRIM_END, &format!("{:.1}", st.range_end));
-                    st.updating_edits = false;
+                    {
+                        let _guard = TrimEditGuard::enter();
+                        set_text_id(hwnd, IDC_TRIM_START, "0.0");
+                        set_text_id(hwnd, IDC_TRIM_END, &format!("{:.1}", st.range_end));
+                    }
                     update_trim_estimate(hwnd, st);
                     invalidate_timeline(hwnd);
                 }

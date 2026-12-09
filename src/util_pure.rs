@@ -227,10 +227,12 @@ pub fn clean_exe_stem(stem: &str) -> String {
         "_BE",
         "_EAC",
     ] {
+        let cut = s.len().saturating_sub(suffix.len());
         if s.len() > suffix.len()
-            && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && s.is_char_boundary(cut)
+            && s[cut..].eq_ignore_ascii_case(suffix)
         {
-            s.truncate(s.len() - suffix.len());
+            s.truncate(cut);
         }
     }
     let cleaned = s.trim_matches(|c: char| c == '-' || c == '_' || c.is_whitespace());
@@ -327,7 +329,8 @@ pub fn extract_release_commit_sha(json: &str) -> Option<String> {
             if let Some(end) = after.find('`') {
                 let candidate = after[..end].trim();
                 if candidate.len() >= 7
-                    && candidate[..7].chars().all(|c| c.is_ascii_hexdigit())
+                    && candidate.is_char_boundary(7)
+                    && candidate[..7].bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     return Some(candidate[..7].to_ascii_lowercase());
                 }
@@ -337,7 +340,10 @@ pub fn extract_release_commit_sha(json: &str) -> Option<String> {
 
     if let Some(target) = extract_json_string(json, "target_commitish") {
         let t = target.trim();
-        if t.len() >= 7 && t[..7].chars().all(|c| c.is_ascii_hexdigit()) {
+        if t.len() >= 7
+            && t.is_char_boundary(7)
+            && t[..7].bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Some(t[..7].to_ascii_lowercase());
         }
     }
@@ -1361,5 +1367,18 @@ mod tests {
         assert!(wav[44..].iter().any(|&b| b != 0));
         let last_sample = i16::from_le_bytes([wav[wav.len() - 2], wav[wav.len() - 1]]);
         assert_eq!(last_sample, 0);
+    }
+
+    #[test]
+    fn utf8_multibyte_boundaries_never_panic() {
+        // Byte index 7 lands inside the 2-byte UTF-8 char 'é' (bytes 6..8).
+        let json_body = r#"{"body":"commit `abcdefé123`","target_commitish":"abcdefé123"}"#;
+        assert_eq!(extract_release_commit_sha(json_body), None);
+
+        // `s.len() - suffix.len()` lands mid-codepoint for multi-byte UTF-8 game stems.
+        let cleaned = clean_exe_stem("aé12345");
+        assert_eq!(cleaned, "aé12345");
+        let cleaned2 = clean_exe_stem("Café-Win64");
+        assert_eq!(cleaned2, "Café");
     }
 }

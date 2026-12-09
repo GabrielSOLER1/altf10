@@ -1024,21 +1024,30 @@ unsafe extern "system" fn settings_wnd_proc(
                         if st.hotkeys.is_capturing() {
                             false
                         } else if is_save {
-                            let raw_dir = get_edit_text(hwnd, IDC_OUTPUT_DIR);
-                            match tab_clips::validate_output_dir(&raw_dir) {
-                                Ok(_) => {
-                                    let new_cfg = collect_config(hwnd, st);
-                                    (st.on_apply)(new_cfg);
-                                    true
+                            if let Some((_, slot_b)) = st.hotkeys.first_collision() {
+                                switch_tab(hwnd, st, 2);
+                                hotkey::refresh_hotkey_ui(hwnd, st);
+                                if let Ok(btn) = GetDlgItem(Some(hwnd), slot_b.control_id()) {
+                                    let _ = SetFocus(Some(btn));
                                 }
-                                Err(err) => {
-                                    switch_tab(hwnd, st, 2);
-                                    if let Ok(ed) = GetDlgItem(Some(hwnd), IDC_OUTPUT_DIR) {
-                                        let _ = SetFocus(Some(ed));
+                                false
+                            } else {
+                                let raw_dir = get_edit_text(hwnd, IDC_OUTPUT_DIR);
+                                match tab_clips::validate_output_dir(&raw_dir) {
+                                    Ok(_) => {
+                                        let new_cfg = collect_config(hwnd, st);
+                                        (st.on_apply)(new_cfg);
+                                        true
                                     }
-                                    err_lang = st.lang;
-                                    invalid_dir_err = Some(err);
-                                    false
+                                    Err(err) => {
+                                        switch_tab(hwnd, st, 2);
+                                        if let Ok(ed) = GetDlgItem(Some(hwnd), IDC_OUTPUT_DIR) {
+                                            let _ = SetFocus(Some(ed));
+                                        }
+                                        err_lang = st.lang;
+                                        invalid_dir_err = Some(err);
+                                        false
+                                    }
                                 }
                             }
                         } else {

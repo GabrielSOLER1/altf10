@@ -3,7 +3,7 @@
           xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <!-- Keep in sync with Cargo.toml [package].version (4-part Win32 assembly version). -->
   <assemblyIdentity
-    version="0.1.0.0"
+    version="0.6.0.0"
     processorArchitecture="*"
     name="altf10"
     type="win32"/>

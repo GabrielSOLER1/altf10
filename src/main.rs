@@ -36,7 +36,8 @@ fn main() {
     use altf10::config::{self, Config};
     use altf10::logging;
     use windows::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM,
+        WPARAM,
     };
     use windows::Win32::Media::MediaFoundation::{
         MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup,
@@ -67,7 +68,17 @@ fn main() {
         let already_running = last_error == ERROR_ALREADY_EXISTS
             || (mutex.is_err() && last_error == ERROR_ACCESS_DENIED)
             || matches!(&mutex, Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult());
-        let _mutex = mutex;
+        struct OwnedMutex(Option<HANDLE>);
+        impl Drop for OwnedMutex {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+        let _mutex = OwnedMutex(mutex.ok());
         if already_running {
             if let Ok(hwnd) = FindWindowW(app::WINDOW_CLASS, None) {
                 if cli.save {

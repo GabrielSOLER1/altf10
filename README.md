@@ -3,26 +3,36 @@
 A lightweight, always-on replay buffer for **Windows 10 / 11** written in **Rust**.
 Press **Alt+F10** at any time to save the last **2m30 (150 seconds)** of your screen and audio to an MP4 in milliseconds — without an in-game overlay, background bloat, or FFmpeg.
 
-Inspired by [veyzyn/bufferless](https://github.com/veyzyn/bufferless), redesigned with a focus on minimizing **GPU, CPU, and RAM** usage over longer replay windows (2m30+).
+Inspired by [veyzyn/bufferless](https://github.com/veyzyn/bufferless), redesigned from the ground up to keep **GPU, CPU, and RAM** usage minimal over longer replay windows (2m30+) without affecting in-game performance or input lag.
 
 ## Quick Install
 
 - **1-click download:** [**`altf10.exe` (latest Windows x64)**](https://github.com/gabbackx/altf10/releases/download/latest/altf10.exe)
-- Portable single `.exe` — no installer, no FFmpeg, no in-game overlay, and a built-in 1-click GitHub updater with **SHA-256 checksum verification** in the tray/Settings.
-- **Portable mode & CLI flags:** place `portable` / `portable.txt` / `config.toml` next to `altf10.exe` (or pass `--portable`) to keep config & logs beside the executable. Supports `--save` (trigger save on running instance), `--paused` (start paused), and `--open-settings`.
+- **Single portable executable:** no installer, no FFmpeg, no in-game overlay, and a built-in 1-click GitHub updater in the tray/Settings that verifies the downloaded `.exe` with a **SHA-256 checksum** before replacing it.
+- **Portable mode & CLI automation:** place a `portable`, `portable.txt`, or `config.toml` file next to `altf10.exe` (or run with `--portable`) to store all settings and logs beside the executable instead of `%APPDATA%`. Supports `--save` (triggers an instant save on the already-running instance — great for Stream Deck or mouse macros), `--paused` (starts paused), and `--open-settings`.
 
 ## Key Features & Optimizations
 
-- **Non-blocking async hardware AV1, HEVC (H.265) & H.264 + optional 10-bit (P010)** via Windows Media Foundation MFT (NVENC, AMD AMF, Intel QuickSync) with a **4-slot NV12/P010 surface pool** and wall-clock **VFR GOP keyframe pacing** — `Auto` picks HEVC with H.264 fallback, `AV1` unlocks 8th-gen hardware AV1 (RTX 40/50, RX 7000, Intel Arc), and optional 10-bit P010 eliminates color banding (with automatic 8-bit fallback). Supports up to **4K (`2160p`)** output.
-- **Zero-`CopyResource` DXGI capture & GPU thread priority `-7`** — skips the extra GPU copy when the cursor is hidden, performs lazy VRAM cleanup, and lowers capture/encode D3D11 GPU priority (`-7`) to preserve **Hardware: Independent Flip** and **VRR / G-Sync** in games.
-- **Precompiled DXBC GPU cursor shader with 64×64 patch backing** — HLSL cursor quad (`cursor_shader.hlsl`) compiled at build time into DXBC with zero runtime `d3dcompiler_47.dll` dependency, zero `Map(READ)` CPU readback stalls, and a compact **64×64 cursor patch** texture instead of a full-frame backup for minimal VRAM use (supports color, masked-color XOR, and monochrome cursors).
-- **Accurate BT.709 color & stretched 4:3 support** — embeds ISO BMFF `colr` (`nclx` BT.709) + Media Foundation VUI color metadata, and keeps stretched fullscreen resolutions (e.g. 1280×960 stretched) at native aspect ratio without resetting the replay buffer on Alt+Tab.
-- **Exact MP4 A/V sync (`edts`/`elst`) & upgraded pure-Rust Lossless Trim** — aligns video and audio timelines sample-accurately via ISO BMFF `edts`/`elst` edit lists, and includes an instant (~10 ms) zero-re-encode **Lossless Trim** window (`src/trim.rs`) with a keyboard-navigable timeline, **keyframe ticks** & snapped start readout, **exact GOP byte estimator**, 1-click **Fit < 10 MB** for Discord, live Discord size badge (10 MB / 50 MB / 500 MB), and **Save As…**.
-- **Zero-copy `Arc` ring snapshots, atomic saves & competitive thread priority** — 1 MiB `Arc<Vec<u8>>` ring chunks stream straight into `.mp4.tmp` then atomically rename to `.mp4` with **zero RAM spike**; video and EcoQoS save threads run at `BELOW_NORMAL` priority so games are never preempted, while audio stays `NORMAL` for glitch-free capture.
-- **Extra global hotkeys & Short Clip bookmark** — in addition to `Alt+F10` (full replay), bind optional global hotkeys for **Short Clip** (`5–120s`, default `30s`), **Toggle Mic Mute**, and **Toggle Pause / Resume**.
-- **VFR / Idle Frame Skipping, Auto-Pause & upgraded Games Only** — skips static frames, auto-pauses cleanly on `Win+L` / Sleep, optional *Games Only* mode (15s Alt+Tab grace period, **UWP / Xbox Game Pass** `ApplicationFrameHost` resolution, plus `games_include` / `games_exclude` lists in `config.toml`), manual **Pause** releasing 100% GPU & ring RAM (~5–10 MB idle, 0% GPU), and automatic primary-monitor tracking (`WM_DISPLAYCHANGE`) + drift-free 96-DPI scaling (`WM_DPICHANGED`).
-- **Event-driven WASAPI audio + Hermite PI drift-locked resampler & Mic DSP** — follows default output/mic device changes (`IMMNotificationClient`) without emptying the buffer, uses a **cubic Hermite resampler with PI clock-drift tracking** for rock-solid A/V sync, records separate tracks (Mix / System / Mic), and applies a local `f32` **80 Hz Butterworth high-pass filter**, smooth **Noise Gate with hysteresis** (live 20 Hz VU threshold marker), and optional **Auto-Ducking** (attenuates system audio while speaking).
-- **Live telemetry banner & bilingual FR/EN Windows 11 UI** — displays real-time actual FPS, real Mbps, and buffer RAM vs ceiling in a modular Settings UI (`src/settings/`), alongside dynamic System/Dark/Light theme switching, embedded `.ico` & `VERSIONINFO`, optional clipboard copy (`CF_HDROP`), smart game/Bureau folder detection, and 0 MB UI RAM when closed.
+- **Non-Blocking Async Hardware Encoding (AV1 / HEVC / H.264, Optional 10-bit P010, up to 4K `2160p`)**
+  Uses your GPU's dedicated hardware video encoder (NVENC, AMD AMF, Intel QuickSync) with a 4-slot surface pool and no per-frame waiting loop, so high-refresh capture (120/240 fps) stays smooth without stalling your game. `Auto` picks HEVC (smaller files, better quality) with automatic H.264 fallback; `AV1` unlocks next-gen compression on RTX 40/50, RX 7000, and Intel Arc; optional 10-bit P010 reduces color banding in dark scenes and gradients.
+- **Zero-`CopyResource` DXGI Capture & GPU Priority `-7` (`Hardware: Independent Flip` / VRR / G-Sync)**
+  Captures directly from Windows without injecting an overlay, skips extra full-screen GPU copies whenever the mouse cursor is hidden (releasing unused VRAM after 5 seconds), and runs at the lowest GPU priority (`-7`) so your games keep full FPS, **Hardware: Independent Flip**, **G-Sync / FreeSync**, and zero added input lag.
+- **Precompiled DXBC GPU Cursor Shader with 64×64 Patch Backing**
+  Draws the mouse cursor directly on the GPU using a precompiled shader (no `d3dcompiler_47.dll` loaded in RAM and no CPU readback stalls). Instead of keeping a second full-screen copy of your monitor in VRAM just to erase and redraw the cursor, it only backs up a tiny 64×64 patch under the cursor — cutting cursor compositing VRAM and memory bandwidth roughly in half.
+- **Accurate BT.709 Color & Stretched 4:3 Fullscreen Support**
+  Embeds standard BT.709 color metadata so clips look identical to your screen instead of washed out, and preserves stretched competitive resolutions (such as 1280×960 stretched to 16:9) without resetting the replay buffer when you Alt+Tab.
+- **Exact MP4 A/V Sync (`edts`/`elst`) & Pure-Rust Lossless Trim (`Fit < 10 MB` for Discord)**
+  Keeps video and audio locked together down to the sample (even across multi-track clips and external B-frame MP4s) and includes a built-in **Lossless Trim** editor that cuts clips in ~10 ms with zero quality loss. Features a keyboard-controlled timeline (`←`/`→`, `Shift`/`Ctrl`, `Home`/`End`, `[`/`]`), visible keyframe markers with exact snap readout, exact GOP-level file-size calculation, a 1-click **Fit < 10 MB** button for Discord Free, and **Save As…**.
+- **Zero-Copy `Arc` Ring Snapshots, Atomic Saves & EcoQoS Background I/O**
+  Stores compressed video and audio in compact 512 KiB chunks that stream directly to disk (`.mp4.tmp` → atomic rename to `.mp4`) when you save, with zero RAM spike and zero risk of corrupt half-written files. Video and disk-save threads run at `BELOW_NORMAL` / Windows 11 **EcoQoS** (efficiency cores + low I/O priority) so saving a clip never causes an in-game stutter.
+- **Extra Global Hotkeys & Short Clip Bookmark**
+  In addition to `Alt+F10` for the full replay buffer, you can bind optional global shortcuts for **Short Clip** (instantly saves only the last `5–120s`, default `30s`, without shortening your full 2m30 buffer), **Toggle Mic Mute**, and **Toggle Pause / Resume**.
+- **VFR Idle Frame Skipping, Auto-Pause & UWP-Aware Games Only Mode**
+  Skips encoding static frames when nothing moves on screen (while still placing regular keyframes on wall-clock intervals so clips seek and trim cleanly), auto-pauses on `Win+L` / Sleep, and offers a **Games Only** mode (with a 15-second Alt+Tab grace period, **Microsoft Store / Xbox Game Pass** detection, fullscreen video-player exclusions, and custom `games_include` / `games_exclude` lists in `config.toml`). Manual **Pause** frees 100% of GPU and ring RAM (~5–10 MB idle, 0% GPU).
+- **Event-Driven WASAPI Audio, Hermite PI Drift-Locked Resampler & Local Mic DSP**
+  Automatically follows Windows default speaker/mic changes without dropping the buffer and uses a smooth 4-tap cubic Hermite resampler with anti-aliasing (for 96/192 kHz devices) and continuous PI clock-drift tracking — preventing audio clicks, pops, or gradual desync on USB mics. Records separate tracks (Mix / System / Mic) and includes lightweight local `f32` mic processing: **80 Hz Butterworth high-pass filter** (removes desk rumble/plosives before gain), **Noise Gate with hysteresis** (with live threshold marker on the VU meter), and optional **Auto-Ducking** (gently lowers game audio while you speak).
+- **Modular Bilingual (FR/EN) Windows 11 UI & Live Telemetry**
+  Clean native Win32 Settings window (`0 MB` UI RAM when closed) showing live encoded FPS, real Mbps, and buffer RAM usage, with automatic Dark/Light theme switching, drift-free Per-Monitor DPI scaling, automatic primary monitor tracking (`WM_DISPLAYCHANGE`), optional instant clipboard copy (`Ctrl+V` straight into Discord), and automatic per-game folder sorting.
 
 ## Default Settings
 
@@ -38,7 +48,7 @@ Inspired by [veyzyn/bufferless](https://github.com/veyzyn/bufferless), redesigne
 | Idle frame skip (VFR) | Enabled |
 | Audio | System audio + Microphone (`AAC-LC` 48 kHz, 192 kbps) + separate tracks (Mix, System, Mic) |
 | Microphone DSP | 80 Hz high-pass enabled, Noise Gate off (`-60 dBFS`), Auto-Ducking off |
-| Output folder | `Videos\altf10\<Game or Bureau>\` (configurable in Settings) |
+| Output folder | `Videos\altf10\<Game or Bureau/Desktop>\` (configurable in Settings) |
 | Config & Logs | `%APPDATA%\altf10\config.toml` & `altf10.log` (or next to `.exe` in portable mode) |
 
 ## Building
@@ -58,7 +68,7 @@ cargo check --all-targets --target x86_64-pc-windows-msvc
 ```
 
 ### CI Build
-Push to GitHub to automatically run Clippy, unit tests, and build `altf10.exe` via [`.github/workflows/build.yml`](.github/workflows/build.yml).
+Push to GitHub to automatically run Clippy, unit tests, build `altf10.exe`, and generate `altf10.exe.sha256` via [`.github/workflows/build.yml`](.github/workflows/build.yml).
 
 ## Project Architecture
 
@@ -66,7 +76,7 @@ Push to GitHub to automatically run Clippy, unit tests, and build `altf10.exe` v
 src/
 ├── main.rs            # Single-instance mutex, CLI flags (--save/--paused/--open-settings/--portable), PerMonitorV2 DPI
 ├── lib.rs             # Library root separating cross-platform & Windows modules
-├── app.rs             # Win32 tray icon, global hotkeys, live tooltip, async EcoQoS clip save
+├── app.rs             # Win32 tray icon, global hotkeys, UIPI-safe CLI IPC, live tooltip, async EcoQoS clip save
 ├── settings/          # Modular Win32 settings (tabs, i18n, hotkey capture, 96-DPI layout) & lossless trim UI
 ├── pipeline.rs        # Video & audio worker thread lifecycle
 ├── capture.rs         # DXGI (primary, zero-CopyResource, GPU prio -7) + WGC fallback, VFR
@@ -75,7 +85,7 @@ src/
 ├── encoder.rs         # Non-blocking async MF hardware MFT (4-slot NV12/P010 pool, AV1/HEVC/H.264, wall-clock VFR GOP)
 ├── audio.rs           # Event-driven WASAPI loopback + mic & AAC-LC MFT wiring
 ├── audio_dsp.rs       # Cross-platform Hermite resampler, PI drift controller, 80 Hz HPF, Noise Gate, Auto-Ducking
-├── ring.rs            # Chunked 1 MiB slab ring buffer, GOP trimming, RAM cap
+├── ring.rs            # Chunked 512 KiB slab ring buffer, GOP trimming, RAM cap
 ├── nal.rs             # Annex-B / OBU parser for H.264, HEVC & AV1
 ├── mux.rs             # Zero-dep ISO BMFF MP4 muxer (av01/hvc1/avc1/mp4a, edts/elst sync, faststart)
 ├── trim.rs            # Pure-Rust lossless MP4 trimmer & exact GOP byte estimator (zero re-encoding, edts/elst sync)

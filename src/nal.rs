@@ -890,7 +890,7 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     let Some(chroma_format_idc) = br.read_ue() else {
         return out;
     };
-    out.chroma_format_idc = (chroma_format_idc as u8).min(3);
+    out.chroma_format_idc = chroma_format_idc.min(3) as u8;
 
     if chroma_format_idc == 3 && br.read_bits(1).is_none() {
         // separate_colour_plane_flag
@@ -921,8 +921,8 @@ fn parse_hevc_sps(sps_nal: &[u8]) -> ParsedHevcSps {
     let Some(chroma_bd) = br.read_ue() else {
         return out;
     };
-    out.bit_depth_luma_minus8 = (luma_bd as u8).min(7);
-    out.bit_depth_chroma_minus8 = (chroma_bd as u8).min(7);
+    out.bit_depth_luma_minus8 = luma_bd.min(7) as u8;
+    out.bit_depth_chroma_minus8 = chroma_bd.min(7) as u8;
 
     out
 }

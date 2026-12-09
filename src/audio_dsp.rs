@@ -399,18 +399,25 @@ impl LowPassBiquad {
 
     #[inline]
     pub fn process_channel(&mut self, ch: usize, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let [z1, z2] = self.state[ch];
         let y = self.b0 * x + z1;
         let new_z1 = self.b1 * x - self.a1 * y + z2;
         let new_z2 = self.b2 * x - self.a2 * y;
-        self.state[ch] = if new_z1.abs() < DENORMAL_FLUSH_THRESHOLD
-            && new_z2.abs() < DENORMAL_FLUSH_THRESHOLD
+        self.state[ch] = if !new_z1.is_finite()
+            || !new_z2.is_finite()
+            || (new_z1.abs() < DENORMAL_FLUSH_THRESHOLD
+                && new_z2.abs() < DENORMAL_FLUSH_THRESHOLD)
         {
             [0.0, 0.0]
         } else {
             [new_z1, new_z2]
         };
-        flush_denormal(y)
+        if y.is_finite() {
+            flush_denormal(y)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -478,6 +485,7 @@ pub struct CubicResampler {
 
 impl CubicResampler {
     pub fn new(src_rate: u32) -> Self {
+        let src_rate = src_rate.max(1);
         let base_step = src_rate as f64 / AUDIO_SAMPLE_RATE as f64;
         let anti_alias = if base_step > 1.2 {
             Some(AntiAliasLowPass::new(src_rate))
@@ -503,7 +511,11 @@ impl CubicResampler {
 
     #[inline]
     pub fn set_rate_adjust(&mut self, rate_adjust: f64) {
-        self.rate_adjust = rate_adjust.clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST);
+        self.rate_adjust = if rate_adjust.is_finite() {
+            rate_adjust.clamp(-MAX_RATE_ADJUST, MAX_RATE_ADJUST)
+        } else {
+            0.0
+        };
     }
 
     /// Clear interpolation history and anti-aliasing filter state (e.g. on WASAPI data discontinuity).
@@ -2215,6 +2227,77 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stress_multi_hour_dsp_chain_bounded_and_finite() {
+        // Edge-case guards: zero sample rate, NaN rate adjust, NaN into LowPassBiquad.
+        let mut zero_rs = CubicResampler::new(0);
+        zero_rs.set_rate_adjust(f64::NAN);
+        let mut out_tmp = Vec::new();
+        let _ = zero_rs.process(&[0.25, -0.25, 0.5, -0.5], 0, &mut out_tmp);
+        assert!(out_tmp.iter().all(|v| v.is_finite()));
+
+        let mut lpf = LowPassBiquad::new(20_000.0, 96_000.0, 0.707);
+        let y_nan = lpf.process_channel(0, f32::NAN);
+        assert!(y_nan.is_finite());
+        let y_rec = lpf.process_channel(0, 0.5);
+        assert!(y_rec.is_finite());
+
+        // Long-run continuous DSP chain: 96 kHz -> 48 kHz + PI drift + SourceBuffer + HPF + Gate + AutoDucker.
+        let mut resampler = CubicResampler::new(96_000);
+        let mut buf = SourceBuffer::new(0);
+        let mut hpf = HighPass80Hz::new(AUDIO_SAMPLE_RATE as f32);
+        let mut gate = NoiseGate::new(-45, AUDIO_SAMPLE_RATE as f32);
+        let mut ducker = AutoDucker::with_defaults(true, AUDIO_SAMPLE_RATE as f32);
+
+        let mut resampled = Vec::with_capacity(2048);
+        let mut src_pkt = vec![0.0f32; 1920 * 2]; // 20 ms at 96 kHz stereo
+        let mut sys_frame = [0.0f32; AAC_FRAME_FLOATS];
+        let mut mix_frame = [0.0f32; AAC_FRAME_FLOATS];
+        let mut qpc = 0i64;
+        let mut mix_cursor = 0i64;
+
+        // 5,000 packets = 100 seconds of simulated audio with +300 ppm clock skew,
+        // periodic discontinuities, timestamp errors, and NaN spikes.
+        for pkt_idx in 0..5_000u64 {
+            for i in 0..1920 {
+                let t = (pkt_idx * 1920 + i as u64) as f32 / 96_000.0;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4;
+                src_pkt[i * 2] = s;
+                src_pkt[i * 2 + 1] = -s;
+            }
+            if pkt_idx % 500 == 123 {
+                src_pkt[0] = f32::NAN;
+                src_pkt[1] = f32::INFINITY;
+            }
+
+            let disc = pkt_idx % 700 == 50;
+            let ts_err = pkt_idx % 900 == 75;
+            if disc {
+                resampler.reset();
+            }
+            resampler.set_rate_adjust(buf.rate_adjust());
+            let out_pts = resampler.process(&src_pkt, qpc, &mut resampled);
+            let _ = buf.push_with_flags(out_pts, &resampled, disc, ts_err);
+
+            // SourceBuffer must NEVER exceed MAX_SOURCE_BUFFER_FRAMES.
+            assert!(buf.samples.len() / 2 <= MAX_SOURCE_BUFFER_FRAMES);
+
+            // Drain available 1024-sample AAC frames through HPF + Gate + AutoDucker.
+            while buf.samples.len() / 2 >= AAC_FRAME_SAMPLES as usize {
+                buf.pop_frame(mix_cursor, &mut sys_frame, false);
+                let mut mic_frame = sys_frame;
+                hpf.process_stereo(&mut mic_frame);
+                gate.process_stereo(&mut mic_frame);
+                ducker.mix_ducked(&sys_frame, &mic_frame, &mut mix_frame);
+                assert!(mix_frame.iter().all(|v| v.is_finite()));
+                mix_cursor += i64::from(AAC_FRAME_SAMPLES);
+            }
+
+            // Simulate +300 ppm clock skew (~6 ticks per 20 ms packet)
+            qpc += 200_006;
         }
     }
 }

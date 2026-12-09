@@ -251,7 +251,7 @@ pub(crate) unsafe fn read_language(hwnd: HWND) -> LanguagePref {
 }
 
 pub(crate) unsafe fn start_settings_update_check(hwnd: HWND, st: &mut SettingsState) {
-    if st.checking_updates {
+    if st.checking_updates || st.installing_update {
         return;
     }
     st.checking_updates = true;
@@ -327,6 +327,9 @@ pub(crate) unsafe fn handle_settings_update_result(
     outcome: UpdateCheckResult,
 ) {
     st.checking_updates = false;
+    if st.installing_update {
+        return;
+    }
     let fr = is_fr(st.lang);
     unsafe {
         if let Ok(btn) = GetDlgItem(Some(hwnd), IDC_CHECK_UPDATES) {
